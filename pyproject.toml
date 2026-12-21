@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "0p-atlas"
+version = "0.1.0"
+description = "Interactive WebGL2 atlas of 2,026,453 AlphaFold DB protein structures built with zero-parameter (0p) structural search."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Ron Boger" }]
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "numpy>=1.26",
+    "msgpack>=1.0",
+    "zstandard>=0.22",
+    "brotli>=1.1",
+]
+
+[project.optional-dependencies]
+test = [
+    "httpx>=0.27",
+    "pytest>=8.0",
+]
+
+[tool.setuptools]
+py-modules = [
+    "atlas_export_reader",
+    "graph_metrics",
+    "meta_index",
+    "phylo_store",
+    "server",
+]

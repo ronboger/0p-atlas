@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AFDB-2M · Protein Universe Atlas</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="overlay"></canvas>
+
+<!-- §7 minimal HUD -->
+<header id="hud">
+  <button id="drawer-toggle" class="icon-btn" title="Toggle drawer (F)" aria-label="Toggle drawer">☰</button>
+  <div class="brand">
+    <span class="title">Protein Universe</span>
+    <span class="sub mono" id="hud-count">loading…</span>
+  </div>
+  <div class="search-wrap">
+    <input id="search" type="search" placeholder="Search protein, gene, organism, or UniProt ID  ( / )" aria-label="Search protein, gene, organism, or UniProt ID" autocomplete="off" spellcheck="false">
+    <div id="search-results" class="glass hidden"></div>
+  </div>
+</header>
+
+<nav id="views" class="glass seg" aria-label="Atlas view">
+  <button data-view="0" class="active" aria-pressed="true">Fold Map</button>
+  <button data-view="3" aria-pressed="false" aria-controls="phylo-workspace">Phylogeny &amp; MSAs</button>
+  <button data-view="1" aria-pressed="false">Network Roles</button>
+  <button data-view="2" aria-pressed="false">Continent Network</button>
+</nav>
+
+<div id="legend" class="glass"></div>
+<div id="status" role="status"></div>
+<div id="progress"><div id="progress-bar"></div></div>
+
+<!-- §7 collapsible glass drawer -->
+<aside id="drawer" class="glass">
+  <section>
+    <details id="map-guide">
+      <summary>How to read this map</summary>
+      <ul>
+        <li><b>Fold Map</b> groups proteins with similar shapes. Click a dot to see its closest matches.</li>
+        <li><b>Phylogeny &amp; MSAs</b> shows how proteins in a family are related. Compare which parts of their shapes and amino-acid sequences stay similar across the family.</li>
+        <li><b>Network Roles</b> shows how many close matches each protein has and how widely those matches are spread across continents.</li>
+        <li><b>Continent Network</b> shows which groups share similar structures. Click a line to see examples.</li>
+        <li><b>Neighborhood graph</b> in the protein inspector shows how a protein’s closest matches relate to one another.</li>
+        <li>Use Kingdom to color or filter by domain of life.</li>
+        <li>TM-score compares overall fold shape. lDDT compares how well distant parts of the structures line up. Both run from 0 to 1.</li>
+      </ul>
+    </details>
+  </section>
+  <section>
+    <h3>Continents <span class="muted">click to spotlight</span></h3>
+    <div id="clusters"></div>
+  </section>
+  <section>
+    <h3>Color</h3>
+    <div class="seg small" id="color-modes">
+      <button data-mode="0" class="active" aria-pressed="true">Continent</button>
+      <button data-mode="5" aria-pressed="false" title="Color by macro fold architecture (All-α, Transmembrane, α/β, Disordered)">Fold type</button>
+      <button data-mode="4" aria-pressed="false" title="Color by domain of life">Kingdom</button>
+      <button data-mode="1" aria-pressed="false">Length</button>
+      <button data-mode="3" id="mode-plddt" aria-pressed="false">Confidence</button>
+      <button data-mode="2" aria-pressed="false">Neighbors</button>
+    </div>
+  </section>
+  <section>
+    <h3>Filters</h3>
+    <div class="seg small" id="kingdom-filters" role="group" aria-label="Filter by domain of life">
+      <button data-kingdom="-1" class="active" aria-pressed="true">All</button>
+      <button data-kingdom="1" aria-pressed="false">Bacteria</button>
+      <button data-kingdom="2" aria-pressed="false">Archaea</button>
+      <button data-kingdom="3" aria-pressed="false">Eukaryota</button>
+      <button data-kingdom="9" aria-pressed="false">Human</button>
+    </div>
+    <label class="row">Length ≥ <span class="mono" id="v-lmin"></span>
+      <input type="range" id="f-lmin" min="0" max="100" value="0"></label>
+    <label class="row">Length ≤ <span class="mono" id="v-lmax"></span>
+      <input type="range" id="f-lmax" min="0" max="100" value="100"></label>
+    <label class="row" id="row-deg">Structural neighbors ≥ <span class="mono" id="v-deg"></span>
+      <input type="range" id="f-deg" min="0" max="500" value="0"></label>
+    <label class="row" id="row-plddt">Confidence ≥ <span class="mono" id="v-plddt"></span>
+      <input type="range" id="f-plddt" min="0" max="95" value="0"></label>
+  </section>
+  <section>
+    <details>
+      <summary>Display settings</summary>
+      <label class="row">Exposure <span class="mono" id="v-exp"></span>
+        <input type="range" id="f-exp" min="-30" max="30" value="0"></label>
+      <label class="row">Point size <span class="mono" id="v-size"></span>
+        <input type="range" id="f-size" min="5" max="60" value="18"></label>
+      <label class="row">Glow <span class="mono" id="v-glow"></span>
+        <input type="range" id="f-glow" min="0" max="100" value="35"></label>
+    </details>
+  </section>
+  <section>
+    <h3>Landmarks</h3>
+    <div id="bookmarks"></div>
+  </section>
+  <section>
+    <details>
+      <summary>Data &amp; technical details</summary>
+      <div id="sources" class="mono tiny"></div>
+    </details>
+  </section>
+  <section class="foot">
+    <button id="theme-toggle" class="btn">Light atlas</button>
+    <button id="reset-view" class="btn">Reset view</button>
+    <div class="tiny muted keys">1–4 views · F drawer · T theme · / search · Esc close</div>
+  </section>
+</aside>
+
+<!-- protein or continent inspector -->
+<aside id="detail" class="glass hidden" aria-labelledby="detail-title">
+  <button class="close icon-btn" id="detail-close" aria-label="Close inspector">×</button>
+  <div id="detail-body"></div>
+</aside>
+
+<section id="phylo-workspace" class="glass hidden" aria-label="Phylogeny &amp; MSAs">
+  <aside id="phylo-sidebar" aria-labelledby="phylo-heading">
+    <div class="phylo-sidebar-head">
+      <div class="phylo-sidebar-title">
+        <h2 id="phylo-heading">Phylogeny &amp; MSAs</h2>
+        <button id="phylo-theme" class="btn" type="button" aria-label="Switch to light theme" title="Switch theme">☼</button>
+      </div>
+      <div id="phylo-stats" class="mono"></div>
+      <input id="phylo-search" class="phylo-input" type="search" aria-label="Search families"
+        placeholder="Search Pfam, family, protein, or UniProt…" autocomplete="off" spellcheck="false">
+      <div id="phylo-feeds" role="group" aria-label="Discovery feeds"></div>
+    </div>
+    <div id="phylo-results">
+      <div id="phylo-results-meta" class="mono" role="status"></div>
+      <div id="phylo-families"></div>
+      <button id="phylo-more" class="btn hidden" type="button">Load more families</button>
+    </div>
+  </aside>
+  <main id="phylo-main" aria-label="Family analysis"></main>
+</section>
+
+<!-- §8 structure / superposition viewer -->
+<div id="viewer" class="glass hidden">
+  <div class="viewer-head">
+    <div id="viewer-title"></div>
+    <div class="seg small" id="viewer-color">
+      <button data-c="plddt" class="active">Confidence</button>
+      <button data-c="chain">Chain</button>
+      <button data-c="dist">Pair distance</button>
+    </div>
+    <button class="close icon-btn" id="viewer-close" aria-label="Close">×</button>
+  </div>
+  <canvas id="mol"></canvas>
+  <div id="viewer-stats" class="mono"></div>
+  <div id="viewer-links"></div>
+</div>
+
+<div id="ego-modal" class="glass hidden" role="dialog" aria-labelledby="ego-title">
+  <div class="viewer-head">
+    <h2 id="ego-title">Neighborhood graph</h2>
+    <div class="seg small" id="ego-color" role="group" aria-label="Color graph nodes by">
+      <button data-mode="0" class="active" aria-pressed="true">Continent</button>
+      <button data-mode="1" aria-pressed="false">Sub-cluster</button>
+    </div>
+    <button class="close icon-btn" id="ego-close" aria-label="Close neighborhood graph">×</button>
+  </div>
+  <canvas id="ego-canvas" tabindex="0" aria-label="Protein neighborhood graph. Use arrow keys to inspect nodes and Enter to open a neighbor."></canvas>
+  <div class="ego-inspect">
+    <div id="ego-node" class="hidden">
+      <div id="ego-description"></div>
+      <button id="ego-jump" class="btn">Open protein</button>
+      <button id="ego-superpose" class="btn">Superpose 3D</button>
+    </div>
+  </div>
+  <div id="ego-stats" class="mono" aria-live="polite"></div>
+</div>
+
+<div id="tooltip" class="glass mono hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

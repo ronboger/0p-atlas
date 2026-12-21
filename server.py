@@ -1,0 +1,2193 @@
+#!/usr/bin/env python3
+"""AFDB-2M Protein Universe Atlas server.
+
+Serves all 2,026,453 AlphaFold DB cluster representatives from the 0p careflect DB:
+  * packed binary point buffers for a WebGL2 renderer (preview + full),
+  * exact grid-indexed nearest-point picking,
+  * per-protein metadata + top-32 Stage-2 0p SW neighbours,
+  * protein term search, curated landmarks, local PDB streaming,
+  * pure-numpy structural superposition (TM-align-style DP + Kabsch).
+
+Optional arrays (coords, clusters, degree, top-32, pLDDT) are auto-detected. When an array is
+missing the server uses a clearly labelled fallback and keeps polling; the moment the real file
+lands (complete size, mtime settled) it swaps it in and bumps `data_version` so clients reload.
+
+Run:  python3 server.py --host 0.0.0.0 --port 8095
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import math
+import os
+import struct
+import threading
+import time
+import zlib
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, wait
+from copy import copy
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
+
+try:
+    import graph_metrics
+except Exception:
+    graph_metrics = None
+
+try:
+    from phylo_store import PhyloStore
+except Exception:
+    PhyloStore = None
+
+try:
+    from meta_index import MetaIndex, SUPERKINGDOM_NAMES
+except Exception:
+    MetaIndex = None
+    SUPERKINGDOM_NAMES = {0: "Unknown", 1: "Bacteria", 2: "Archaea", 3: "Eukaryota", 4: "Viruses"}
+
+try:  # optional: brotli is only advertised by browsers over HTTPS / localhost, gzip is the workhorse
+    import brotli
+except ImportError:  # pragma: no cover
+    brotli = None
+
+# --------------------------------------------------------------------------------------------
+# Paths
+# --------------------------------------------------------------------------------------------
+ROOT = Path(os.environ.get("AFDB_ROOT", "/data/ron/afdb_cluster_2m_0p_careflect"))
+META = Path(os.environ.get("AFDB_META", str(ROOT / "db" / "afdb_cluster_2m_0p_careflect.meta")))
+PLDDT = Path(os.environ.get("AFDB_PLDDT", str(ROOT / "db" / "afdb_cluster_2m_0p_careflect.plddt_stats.f32")))
+ATLAS = Path(os.environ.get("AFDB_ATLAS_DIR", str(ROOT / "atlas_data")))
+U32 = ATLAS / "u32_full2m_wnorm.npy"
+QUANT = ATLAS / "per_query_quantiles.npz"
+TOPO_RECEIPT = ATLAS / "full_2m_svd_topo_receipt.json"
+COORDS = ATLAS / "coords_6f32.bin"
+CLUSTERS = ATLAS / "spectral_cluster16.u8"
+CONTINENTS = ATLAS / "continent_annotations.json"
+DEG = ATLAS / "deg_snorm8.u32"
+TOP_TIDS = ATLAS / "top32_tids.u32"
+TOP_SCORES = ATLAS / "top32_scores.f32"
+TOP_TM_Q = ATLAS / "top32_tm_q.f32"
+TOP_LRLDDT_Q = ATLAS / "top32_lrlddt_q.f32"
+TOP_K_ALN = ATLAS / "top32_k.u16"
+TOP_KH_ALN = ATLAS / "top32_kh.u16"
+CONF_LOG = ROOT / "build_conf_u8.log"
+PDB_DIR = Path(os.environ.get("AFDB_PDB_DIR", "/data/ron/nsa_aligner/data/afdb_dalivec/pdb"))
+# Binary 0PDBv4 residue arrays (same 2,026,453 proteins, same order): planar [3, L] float32 CA per protein at
+# res_off*3 floats, 1 B/residue conf_u8 (ramp: clip((pLDDT-50)/30, 0, 1)*255) and 1 B/residue .aa (ARNDCQEGHILKMFPSTWYV).
+CA_DB = Path(os.environ.get("AFDB_CA_DB", "/data/ron/afdb_cluster_2m_0p_b37/db/afdb_cluster_2m_0p_b37"))
+SHARDS_3D = Path(os.environ.get("AFDB_SHARDS_3D", "/data/ron/afdb_cluster_2m_0p_b37/allvall_diag_conf_rescore3d_sfam_a005_k2000_bidir/shards"))
+PHYLO_DIR = Path(os.environ.get("AFDB_PHYLO_DIR", "/data/ron/afdb_phylo_atlas/prod_bidir3d"))
+SHARD3D_IDX = ATLAS / "shard3d_index.npz"
+NETWORK_ROLES = ATLAS / "network_roles_p_u8.bin"
+
+HERE = Path(__file__).resolve().parent
+STATIC = HERE / "static"
+CACHE = Path(os.environ.get("AFDB_CACHE_DIR", str(HERE / "cache")))
+CACHE.mkdir(parents=True, exist_ok=True)
+WIRE = CACHE / "wire"          # pre-compressed point buffers, content-addressed by raw-bytes hash
+WIRE.mkdir(exist_ok=True)
+GZIP_LEVEL = 6
+BR_QUALITY = int(os.environ.get("AFDB_BR_QUALITY", "9"))
+WIRE_FORMAT = "AFDBPTS2/morton0-v1"   # bump to invalidate every content_sig
+PREVIEW_V2_N = 60000
+PREVIEW_V2_HUBS = 2000
+PREVIEW_V2_SHIFT = 4      # preview positions on a 4096^2 grid (<= 0.25 px at boot zoom): 345 -> 283 KB gzip
+IMMUTABLE = "public, max-age=31536000, immutable"
+CONTINENT_STATS = ("count", "pct", "median_L", "mean_plddt", "pct_helix", "pct_strand", "pct_coil",
+                   "pct_tm_ge2", "median_top1_tm", "pct_uncharacterized")
+CONTINENT_TAXONOMY = ("pct_bacteria", "pct_archaea", "pct_eukaryota", "n_human", "median_cluster_size",
+                      "top_organisms", "pct_with_pfam", "pct_with_ec")
+
+K_TOP = 32
+MAX_NEIGHBORS_BROWSE = 100
+GRID = 256
+ROLES_GRID = 64
+COORD_LIM = 1.25          # all projections live in [-1.25, 1.25]
+SETTLE_S = 15.0           # a newly landed file must be unmodified this long before we trust it
+POLL_S = 20.0
+
+# view index -> (x column, y column) in coords_6f32.bin = [u2, u3, u4, u5, sphere_pc1, sphere_pc2]
+VIEWS = [
+    {"id": 0, "key": "sphere", "name": "Continent Sphere", "cols": (4, 5)},
+    {"id": 1, "key": "u23", "name": "Spectral u2-u3", "cols": (0, 1)},
+    {"id": 2, "key": "u45", "name": "Spectral u4-u5", "cols": (2, 3)},
+]
+
+# Well-known Cas13 accessions (LbuCas13a, LshCas13a, LwaCas13a, PbuCas13b, RfxCas13d/CasRx, ...).
+# Bookmarked only if present in this DB.
+CAS13_CANDIDATES = {
+    "C7NBY4": "LbuCas13a (Leptotrichia buccalis)",
+    "P0DOC6": "LshCas13a (Leptotrichia shahii)",
+    "U2PSH1": "LwaCas13a (Leptotrichia wadei)",
+    "A0A1C7NBY4": "Cas13a homolog",
+    "A0A2K8WZB6": "Cas13b homolog",
+    "A0A1I3RA49": "Cas13b homolog",
+    "A0A6M3QIB2": "RfxCas13d homolog",
+}
+ICONIC_PROTEINS = {
+    "Q99ZW2": "CRISPR-associated endonuclease Cas9 (SpCas9)",
+    **CAS13_CANDIDATES,
+    "P69905": "Hemoglobin subunit alpha",
+    "P68871": "Hemoglobin subunit beta",
+    "P01308": "Insulin",
+    "P02768": "Serum albumin",
+    "P61626": "Lysozyme C",
+}
+
+
+def log(msg: str) -> None:
+    print(f"[atlas {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def file_ready(path: Path, nbytes: int) -> bool:
+    """True if `path` has exactly `nbytes` and has not been modified for SETTLE_S seconds."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return st.st_size == nbytes and (time.time() - st.st_mtime) >= SETTLE_S
+
+
+def file_sig(path: Path) -> str:
+    st = path.stat()
+    return f"{st.st_size}-{int(st.st_mtime)}"
+
+
+def continent_sig() -> str | None:
+    try:
+        st = CONTINENTS.stat()
+    except OSError:
+        return None
+    return f"{st.st_ino}-{st.st_size}-{st.st_mtime_ns}"
+
+
+# --------------------------------------------------------------------------------------------
+# Static (never changes while running): meta, names, quantiles, spectral basis
+# --------------------------------------------------------------------------------------------
+class Base:
+    def __init__(self) -> None:
+        t0 = time.time()
+        mm = np.memmap(META, dtype=np.uint8, mode="r")
+        hdr = bytes(mm[:64])
+        (magic, n, n_align, dim, tier0_dim, total_res, max_L, hash_cap, names_bytes) = struct.unpack_from(
+            "<8sIIIIQIIQ", hdr, 0)
+        if magic[:6] != b"0PDBv4":
+            raise RuntimeError(f"bad meta magic {magic!r}")
+        self.N = int(n)
+        self.header = dict(magic=magic.rstrip(b"\0").decode(), n_doms=int(n), n_alignable=int(n_align), dim=int(dim),
+                           tier0_dim=int(tier0_dim), total_res=int(total_res), max_L=int(max_L),
+                           hash_cap=int(hash_cap), names_bytes=int(names_bytes))
+        dom_dt = np.dtype([("res_off", "<u8"), ("name_off", "<u4"), ("name_len", "<u2"), ("L", "<u2"),
+                           ("flags", "<u4"), ("pad0", "<u4"), ("pad1", "<u4"), ("pad2", "<u4")])
+        doms = np.frombuffer(mm, dtype=dom_dt, count=self.N, offset=64)
+        self.L = doms["L"].astype(np.uint16)
+        names_off = 64 + self.N * 32 + int(hash_cap) * 8
+        blob = np.asarray(mm[names_off:names_off + int(names_bytes)])
+        name_off = doms["name_off"].astype(np.int64)
+        name_len = doms["name_len"].astype(np.int64)
+        W = int(name_len.max())
+        self.name_width = W
+        # Vectorised gather of every name into a fixed-width (N, W) byte matrix -> 'S{W}' view.
+        cols = np.arange(W, dtype=np.int64)
+        idx = name_off[:, None] + cols[None, :]
+        valid = cols[None, :] < name_len[:, None]
+        idx = np.where(valid, np.minimum(idx, len(blob) - 1), 0)
+        mat = np.where(valid, blob[idx], 0).astype(np.uint8)
+        self.names = np.ascontiguousarray(mat).view(f"S{W}").reshape(self.N)
+        del mat, idx, valid
+        # Sorted prefix index (cached on disk keyed by meta signature).
+        sig = hashlib.sha1(f"{META}:{file_sig(META)}".encode()).hexdigest()[:12]
+        order_path = CACHE / f"name_order_{sig}.u32"
+        if order_path.exists() and order_path.stat().st_size == self.N * 4:
+            self.name_order = np.fromfile(order_path, dtype=np.uint32)
+        else:
+            self.name_order = np.argsort(self.names, kind="stable").astype(np.uint32)
+            self.name_order.tofile(order_path)
+        self.names_sorted = self.names[self.name_order]
+        # Per-query SW quantiles (uncompressed npz -> fast).
+        q = np.load(QUANT)
+        self.q = {k: np.asarray(q[k]) for k in q.files}
+        for k, v in self.q.items():
+            if len(v) != self.N:
+                raise RuntimeError(f"quantile {k} has length {len(v)} != {self.N}")
+        self.u32 = np.load(U32, mmap_mode="r")
+        self.topo = json.loads(TOPO_RECEIPT.read_text()) if TOPO_RECEIPT.exists() else {}
+        self.load_s = time.time() - t0
+        log(f"base: N={self.N:,} names W={W} in {self.load_s:.2f}s")
+
+    def name(self, i: int) -> str:
+        return self.names[i].decode()
+
+    def lookup(self, acc: str) -> int | None:
+        key = acc.strip().upper().encode()
+        pos = int(np.searchsorted(self.names_sorted, key))
+        if pos < self.N and self.names_sorted[pos] == key:
+            return int(self.name_order[pos])
+        return None
+
+    def prefix(self, pre: str, limit: int) -> np.ndarray:
+        key = pre.strip().upper().encode()
+        if not key:
+            return np.zeros(0, dtype=np.int64)
+        lo = int(np.searchsorted(self.names_sorted, key, side="left"))
+        hi = int(np.searchsorted(self.names_sorted, key + b"\xff", side="left"))
+        return self.name_order[lo:min(hi, lo + limit)].astype(np.int64)
+
+    def resolve(self, query: str) -> int:
+        s = query.strip()
+        if s.isdigit():
+            i = int(s)
+            if 0 <= i < self.N:
+                return i
+        i = self.lookup(s)
+        if i is None:
+            # tolerate AF-<acc>-F1 style ids
+            s2 = s.upper()
+            if s2.startswith("AF-"):
+                s2 = s2[3:].split("-")[0]
+                i = self.lookup(s2)
+        if i is None:
+            raise HTTPException(404, f"protein '{query}' not found among {self.N:,} representatives")
+        return i
+
+
+# --------------------------------------------------------------------------------------------
+# Fallbacks (exact replicas of bt analyses/atlas_export/export_top32_atlas.py where possible)
+# --------------------------------------------------------------------------------------------
+def unit16(base: Base) -> np.ndarray:
+    X = np.array(base.u32[:, :16], dtype=np.float32, copy=True)  # memmap view is read-only
+    X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-8)
+    return X
+
+
+def fallback_clusters_coords(base: Base) -> tuple[np.ndarray, np.ndarray]:
+    """Same seeds / steps as the bt export job, so fallback ~= the file that will land."""
+    sig = hashlib.sha1(f"{U32}:{file_sig(U32)}:v1".encode()).hexdigest()[:12]
+    cpath, lpath = CACHE / f"coords_fallback_{sig}.f32", CACHE / f"cluster16_fallback_{sig}.u8"
+    N = base.N
+    if cpath.exists() and lpath.exists() and cpath.stat().st_size == N * 24 and lpath.stat().st_size == N:
+        return np.fromfile(cpath, dtype=np.float32).reshape(N, 6), np.fromfile(lpath, dtype=np.uint8)
+    from scipy.cluster.vq import kmeans2
+    t0 = time.time()
+    log("fallback: computing k=16 spectral continents + 3 projections from u32 (one-time, cached)")
+    U = np.asarray(base.u32, dtype=np.float32)
+    X16 = unit16(base)
+    rng = np.random.default_rng(42)
+    sub = rng.choice(N, size=min(200000, N), replace=False)
+    cent, _ = kmeans2(X16[sub], 16, minit="points", iter=30, seed=42)
+    cent /= np.maximum(np.linalg.norm(cent, axis=1, keepdims=True), 1e-8)
+    labels = np.empty(N, dtype=np.uint8)
+    for i0 in range(0, N, 200000):
+        labels[i0:i0 + 200000] = np.argmax(X16[i0:i0 + 200000] @ cent.T, axis=1).astype(np.uint8)
+
+    def signed_log_norm(v):
+        s = np.sign(v) * np.log1p(np.abs(v) / (np.std(v) * 0.25 + 1e-9))
+        p995 = np.quantile(np.abs(s), 0.995) + 1e-9
+        return np.clip(s / p995, -COORD_LIM, COORD_LIM).astype(np.float32)
+
+    Xs = X16[sub]
+    _, _, Vt = np.linalg.svd(Xs - Xs.mean(0, keepdims=True), full_matrices=False)
+    pc2 = (X16 @ Vt[:2].T).astype(np.float32)
+    pc2 /= (np.quantile(np.abs(pc2), 0.995, axis=0, keepdims=True) + 1e-9)
+    pc2 = np.clip(pc2, -COORD_LIM, COORD_LIM)
+    coords = np.stack([signed_log_norm(U[:, 1]), signed_log_norm(U[:, 2]), signed_log_norm(U[:, 3]),
+                       signed_log_norm(U[:, 4]), pc2[:, 0], pc2[:, 1]], axis=1).astype(np.float32)
+    coords.tofile(cpath)
+    labels.tofile(lpath)
+    log(f"fallback: coords + clusters in {time.time() - t0:.1f}s -> {cpath.name}")
+    return coords, labels
+
+
+def fallback_degree(base: Base) -> np.ndarray:
+    """Estimate #neighbours with S_norm = SW/sqrt(Lq*Lt) >= 8 inside top-500 from the per-row SW
+    quantiles at ranks 1/10/100/1k/10k/100k, assuming L_t ~ L_q (threshold 8*L_q) and
+    log-rank-linear interpolation between quantile knots. Capped at 500 like the exact export."""
+    L = base.L.astype(np.float64)
+    T = 8.0 * L
+    ranks = np.log10(np.array([1, 10, 100, 1000, 10000, 100000], dtype=np.float64))
+    S = np.stack([base.q[k].astype(np.float64) for k in ("q_max", "q_r10", "q_r100", "q_r1000", "q_r10k", "q_min")], 1)
+    lr = np.zeros(base.N)
+    for a in range(5):
+        s0, s1 = S[:, a], S[:, a + 1]
+        inside = (s0 >= T) & (s1 < T)
+        frac = np.where(inside, (s0 - T) / np.maximum(s0 - s1, 1e-9), 0.0)
+        lr = np.where(inside, ranks[a] + frac * (ranks[a + 1] - ranks[a]), lr)
+    lr = np.where(S[:, -1] >= T, ranks[-1], lr)
+    deg = np.where(S[:, 0] >= T, np.floor(10 ** lr), 0.0)
+    return np.minimum(deg, 500).astype(np.uint32)
+
+
+# --------------------------------------------------------------------------------------------
+# Wire format v2: Morton-ordered, delta/byte-shuffled sections that gzip 3-4x better than raw
+# --------------------------------------------------------------------------------------------
+def quantize(coords: np.ndarray) -> np.ndarray:
+    """float coords in [-COORD_LIM, COORD_LIM] -> int16 (the exact formula of the v1 buffers)."""
+    return np.clip(np.rint(coords / COORD_LIM * 32767.0), -32767, 32767).astype(np.int16)
+
+
+def _part1by1(v: np.ndarray) -> np.ndarray:
+    x = v.astype(np.uint32) & np.uint32(0xFFFF)
+    x = (x | (x << 8)) & np.uint32(0x00FF00FF)
+    x = (x | (x << 4)) & np.uint32(0x0F0F0F0F)
+    x = (x | (x << 2)) & np.uint32(0x33333333)
+    x = (x | (x << 1)) & np.uint32(0x55555555)
+    return x
+
+
+def _compact1by1(x: np.ndarray) -> np.ndarray:
+    x = x.astype(np.uint32) & np.uint32(0x55555555)
+    x = (x | (x >> 1)) & np.uint32(0x33333333)
+    x = (x | (x >> 2)) & np.uint32(0x0F0F0F0F)
+    x = (x | (x >> 4)) & np.uint32(0x00FF00FF)
+    x = (x | (x >> 8)) & np.uint32(0x0000FFFF)
+    return x
+
+
+def morton_key(qx: np.ndarray, qy: np.ndarray) -> np.ndarray:
+    """2-D Z-order key of int16 coords (offset to uint16): x on even bits, y on odd bits."""
+    return _part1by1(qx.astype(np.int32) + 32768) | (_part1by1(qy.astype(np.int32) + 32768) << np.uint32(1))
+
+
+def morton_unkey(key: np.ndarray, shift: int = 0) -> np.ndarray:
+    """Inverse of morton_key; with `shift` s the key was coarsened by >> 2s and decodes to cell centres."""
+    k = key.astype(np.uint32)
+    half = (1 << (shift - 1)) if shift else 0
+    x = (_compact1by1(k).astype(np.int32) << shift) - 32768 + half
+    y = (_compact1by1(k >> np.uint32(1)).astype(np.int32) << shift) - 32768 + half
+    return np.stack([x, y], axis=1).astype(np.int16)
+
+
+def shuffle_bytes(a: np.ndarray) -> bytes:
+    """[n, ...] array -> byte planes (all byte-0s, all byte-1s, ...) for each trailing component."""
+    a = np.ascontiguousarray(a)
+    n = a.shape[0]
+    comps = int(np.prod(a.shape[1:])) if a.ndim > 1 else 1
+    v = a.reshape(n, comps).view(np.uint8).reshape(n, comps, a.dtype.itemsize)
+    return np.ascontiguousarray(v.transpose(1, 2, 0)).tobytes()   # comp-major, then byte plane
+
+
+WIRE_DTYPES = {"i16": np.int16, "u16": np.uint16, "u8": np.uint8, "u32": np.uint32}
+
+
+def unshuffle_bytes(b: bytes | memoryview, dtype, n: int, comps: int) -> np.ndarray:
+    dtype = WIRE_DTYPES.get(dtype, dtype)
+    it = np.dtype(dtype).itemsize
+    v = np.frombuffer(b, dtype=np.uint8, count=n * comps * it).reshape(comps, it, n)
+    out = np.ascontiguousarray(v.transpose(2, 0, 1)).view(dtype).reshape(n, comps)
+    return out if comps > 1 else out.reshape(n)
+
+
+def container(magic: bytes, meta: dict, sections: list[tuple[str, bytes, dict]]) -> bytes:
+    """magic(8) | u32 header_len | JSON header | 8-byte-aligned sections (offsets in header)."""
+    meta = dict(meta, sections={})
+    for _ in range(2):        # two-pass: header length depends on the offsets it contains
+        off = (12 + len(json.dumps(meta).encode()) + 7) // 8 * 8
+        for name, b, info in sections:
+            meta["sections"][name] = dict(info, offset=off, bytes=len(b))
+            off += (len(b) + 7) // 8 * 8
+    hdr = json.dumps(meta).encode()
+    head = magic + struct.pack("<I", len(hdr)) + hdr
+    parts = [head, b"\0" * ((8 - len(head) % 8) % 8)]
+    for _, b, _ in sections:
+        parts += [b, b"\0" * ((8 - len(b) % 8) % 8)]
+    first = next(iter(meta["sections"].values()))
+    assert first["offset"] == len(parts[0]) + len(parts[1]), "header offset mismatch"
+    return b"".join(parts)
+
+
+def read_container(buf: bytes) -> tuple[dict, dict]:
+    (hlen,) = struct.unpack_from("<I", buf, 8)
+    hdr = json.loads(buf[12:12 + hlen])
+    mv = memoryview(buf)
+    return hdr, {k: mv[s["offset"]:s["offset"] + s["bytes"]] for k, s in hdr["sections"].items()}
+
+
+def decode_points_v2(buf: bytes) -> tuple[dict, dict]:
+    """Reference decoder for AFDBPTS2 buffers (static/app.js implements the same transforms)."""
+    assert buf[:8] == b"AFDBPTS2", buf[:8]
+    hdr, raw = read_container(buf)
+    n = hdr["n"]
+    out = {}
+    for k, s in hdr["sections"].items():
+        enc = s["enc"]
+        if enc == "morton_delta_u32_shuffle4":
+            d = unshuffle_bytes(raw[k], np.uint32, n, 1)
+            key = np.cumsum(d, dtype=np.uint64).astype(np.uint32)  # wraps mod 2^32 exactly like JS >>> 0
+            out[k] = morton_unkey(key, s.get("pos_shift", 0))
+        elif enc == "shuffle":
+            out[k] = unshuffle_bytes(raw[k], s["dtype"], n, s["comps"])
+        else:
+            raise ValueError(f"unknown section encoding {enc}")
+    return hdr, out
+
+
+def parse_accept_encoding(h: str | None) -> set[str]:
+    ok = set()
+    for part in (h or "").split(","):
+        bits = [b.strip() for b in part.split(";")]
+        if not bits[0]:
+            continue
+        q = 1.0
+        for b in bits[1:]:
+            if b.startswith("q="):
+                try:
+                    q = float(b[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            ok.add(bits[0].lower())
+    return ok
+
+
+class Blob:
+    """Immutable response body + gzip/br variants, cached on disk by raw-bytes hash (restart = file read)."""
+    EXT = {"gzip": "gz", "br": "br"}
+
+    def __init__(self, name: str, raw: bytes) -> None:
+        self.name = name
+        self.raw = raw
+        self.hash = hashlib.sha1(raw).hexdigest()[:16]
+        self.enc: dict[str, bytes] = {}
+        self.lock = threading.Lock()
+        self.ms: dict[str, float] = {}
+
+    def path(self, enc: str) -> Path:
+        return WIRE / f"{self.name}_{self.hash}.{self.EXT[enc]}"
+
+    def etag(self, enc: str | None) -> str:
+        return f'"{self.hash}.{enc or "id"}"'
+
+    def ensure(self, enc: str) -> bytes | None:
+        if enc in self.enc:
+            return self.enc[enc]
+        if enc == "br" and brotli is None:
+            return None
+        with self.lock:
+            if enc in self.enc:
+                return self.enc[enc]
+            t0 = time.time()
+            p = self.path(enc)
+            b = None
+            if p.exists():
+                b = p.read_bytes()
+                if len(b) < 4 or (enc == "gzip" and b[:2] != b"\x1f\x8b"):
+                    b = None
+            src = "disk"
+            if b is None:
+                src = "computed"
+                if enc == "gzip":
+                    co = zlib.compressobj(GZIP_LEVEL, zlib.DEFLATED, 31)   # wbits=31 -> gzip container
+                    b = co.compress(self.raw) + co.flush()
+                else:
+                    b = brotli.compress(self.raw, quality=BR_QUALITY, lgwin=24)
+                tmp = p.with_suffix(p.suffix + f".tmp{os.getpid()}")
+                tmp.write_bytes(b)
+                os.replace(tmp, p)
+                for old in WIRE.glob(f"{self.name}_{'?' * 16}.{self.EXT[enc]}"):   # drop superseded versions
+                    if old != p:
+                        old.unlink(missing_ok=True)
+            self.enc[enc] = b
+            self.ms[enc] = round((time.time() - t0) * 1000, 1)
+            if src == "computed":
+                log(f"wire: {self.name} {enc} {len(self.raw):,} -> {len(b):,} B in {self.ms[enc]:.0f} ms")
+            return b
+
+    def sizes(self) -> dict:
+        return {"raw": len(self.raw), **{k: len(v) for k, v in self.enc.items()}}
+
+
+# --------------------------------------------------------------------------------------------
+# Binary CA / confidence / sequence store (0PDBv4 .ca planar [3, L] float32)
+# --------------------------------------------------------------------------------------------
+AA20 = "ARNDCQEGHILKMFPSTWYV"
+_AA_LUT = np.frombuffer((AA20 + "X" * (256 - 20)).encode(), dtype=np.uint8)
+
+
+class CaStore:
+    def __init__(self, base: Base, prefix: Path) -> None:
+        meta, ca, conf, aa = (Path(str(prefix) + e) for e in (".meta", ".ca", ".conf_u8", ".aa"))
+        for p in (meta, ca, conf):
+            if not p.exists():
+                raise FileNotFoundError(p)
+        mm = np.memmap(meta, dtype=np.uint8, mode="r")
+        magic, n = struct.unpack_from("<8sI", bytes(mm[:12]), 0)
+        total_res = struct.unpack_from("<Q", bytes(mm[:64]), 24)[0]
+        if magic[:6] != b"0PDBv4" or n != base.N:
+            raise RuntimeError(f"{meta}: magic {magic!r} N={n} != {base.N}")
+        dom_dt = np.dtype([("res_off", "<u8"), ("name_off", "<u4"), ("name_len", "<u2"), ("L", "<u2"),
+                           ("flags", "<u4"), ("pad0", "<u4"), ("pad1", "<u4"), ("pad2", "<u4")])
+        doms = np.frombuffer(mm, dtype=dom_dt, count=n, offset=64)
+        L = doms["L"].astype(np.int64)
+        if not np.array_equal(L, base.L.astype(np.int64)):
+            raise RuntimeError(f"{meta}: per-protein L differs from the atlas meta")
+        self.res_off = doms["res_off"].astype(np.int64)
+        if int(self.res_off[-1] + L[-1]) != total_res:
+            raise RuntimeError("res_off/L do not cover total_res")
+        if ca.stat().st_size != total_res * 12 or conf.stat().st_size != total_res:
+            raise RuntimeError(f".ca/.conf_u8 sizes do not match total_res={total_res}")
+        self.L = L
+        # os.pread (not memmap page faults): a cold HDD read takes ~20-50 ms and pread releases the GIL for it,
+        # whereas a numpy page fault would stall every other request thread for that long.
+        self.fd_ca = os.open(ca, os.O_RDONLY)
+        self.fd_conf = os.open(conf, os.O_RDONLY)
+        self.fd_aa = os.open(aa, os.O_RDONLY) if aa.exists() and aa.stat().st_size == total_res else None
+        self.prefix = str(prefix)
+        log(f"ca store: {prefix.name} N={n:,} total_res={total_res:,} (planar [3,L] float32)")
+
+    @staticmethod
+    def _pread(fd: int, n: int, off: int) -> bytes:
+        b = os.pread(fd, n, off)
+        while len(b) < n:              # short reads are legal; loop until complete
+            more = os.pread(fd, n - len(b), off + len(b))
+            if not more:
+                raise OSError(f"short read at {off}")
+            b += more
+        return b
+
+    def warm(self, ids) -> None:
+        """Pull the .ca/.conf_u8/.aa bytes of `ids` into the page cache (cold ~20 ms each -> ~0.05 ms later)."""
+        for i in ids:
+            o, n = int(self.res_off[i]), int(self.L[i])
+            self._pread(self.fd_ca, 12 * n, 12 * o)
+            self._pread(self.fd_conf, n, o)
+            if self.fd_aa is not None:
+                self._pread(self.fd_aa, n, o)
+
+    def chain(self, i: int) -> tuple[np.ndarray, np.ndarray, str | None]:
+        o, n = int(self.res_off[i]), int(self.L[i])
+        X = np.frombuffer(self._pread(self.fd_ca, 12 * n, 12 * o), dtype="<f4").astype(np.float64).reshape(3, n).T.copy()
+        conf = np.frombuffer(self._pread(self.fd_conf, n, o), dtype=np.uint8)
+        seq = None if self.fd_aa is None else _AA_LUT[np.frombuffer(self._pread(self.fd_aa, n, o), np.uint8)].tobytes().decode()
+        return X, conf, seq
+
+
+# --------------------------------------------------------------------------------------------
+# Dynamic state: rebuilt (and atomically swapped) whenever an optional array lands
+# --------------------------------------------------------------------------------------------
+class State:
+    def __init__(self, base: Base, version: int, meta=None) -> None:
+        t0 = time.time()
+        self.base = base
+        self.meta = meta
+        self.version = version
+        N = base.N
+        self.sources = {}
+        self.sigs = {}
+        # coords + clusters
+        need_fb = not (file_ready(COORDS, N * 24) and file_ready(CLUSTERS, N))
+        fb = fallback_clusters_coords(base) if need_fb else None
+        if file_ready(COORDS, N * 24):
+            self.coords = np.fromfile(COORDS, dtype=np.float32).reshape(N, 6)
+            self.sources["coords"] = "exact:coords_6f32.bin"
+            self.sigs["coords"] = file_sig(COORDS)
+        else:
+            self.coords = fb[0]
+            self.sources["coords"] = "fallback:recomputed_from_u32 (same recipe as bt export)"
+        if file_ready(CLUSTERS, N):
+            self.cluster = np.fromfile(CLUSTERS, dtype=np.uint8)
+            self.sources["cluster16"] = "exact:spectral_cluster16.u8"
+            self.sigs["cluster16"] = file_sig(CLUSTERS)
+        else:
+            self.cluster = fb[1]
+            self.sources["cluster16"] = "fallback:kmeans16_from_u32 (same recipe as bt export)"
+        # degree
+        if file_ready(DEG, N * 4):
+            self.deg = np.fromfile(DEG, dtype=np.uint32)
+            self.sources["deg_snorm8"] = "exact:deg_snorm8.u32"
+            self.sigs["deg_snorm8"] = file_sig(DEG)
+        else:
+            self.deg = fallback_degree(base)
+            self.sources["deg_snorm8"] = "estimate:quantile_interpolation (Lt~Lq)"
+        # top-32
+        if file_ready(TOP_TIDS, N * K_TOP * 4) and file_ready(TOP_SCORES, N * K_TOP * 4):
+            # fully resident (2 x 259 MB): random memmap rows cost 100+ ms each on a busy ZFS pool
+            self.top_t = np.fromfile(TOP_TIDS, dtype=np.uint32).reshape(N, K_TOP)
+            self.top_s = np.fromfile(TOP_SCORES, dtype=np.float32).reshape(N, K_TOP)
+            if file_ready(TOP_TM_Q, N * K_TOP * 4) and file_ready(TOP_LRLDDT_Q, N * K_TOP * 4):
+                self.top_tm_q = np.fromfile(TOP_TM_Q, dtype=np.float32).reshape(N, K_TOP)
+                self.top_lr_q = np.fromfile(TOP_LRLDDT_Q, dtype=np.float32).reshape(N, K_TOP)
+                self.top_k_aln = np.fromfile(TOP_K_ALN, dtype=np.uint16).reshape(N, K_TOP) if file_ready(TOP_K_ALN, N * K_TOP * 2) else None
+                self.top_kh_aln = np.fromfile(TOP_KH_ALN, dtype=np.uint16).reshape(N, K_TOP) if file_ready(TOP_KH_ALN, N * K_TOP * 2) else None
+                self.sources["top32"] = "exact:top32_3d (Stage-3 0p TM_ms Horn0 x lrLDDT)"
+                self.sigs["top32"] = file_sig(TOP_TIDS) + "/" + file_sig(TOP_SCORES) + "/" + file_sig(TOP_TM_Q)
+            else:
+                self.top_tm_q = self.top_lr_q = self.top_k_aln = self.top_kh_aln = None
+                self.sources["top32"] = "exact:top32_tids.u32+top32_scores.f32 (Stage-2 0p SW)"
+                self.sigs["top32"] = file_sig(TOP_TIDS) + "/" + file_sig(TOP_SCORES)
+            self.knn = None
+        else:
+            self.top_t = self.top_s = self.top_tm_q = self.top_lr_q = self.top_k_aln = self.top_kh_aln = None
+            self.sources["top32"] = "proxy:spectral_cosine_knn (exact SW top-32 not yet on disk)"
+            self.knn = None  # built lazily on first protein query
+        # pLDDT
+        if file_ready(PLDDT, N * 16):
+            self.plddt_stats = np.fromfile(PLDDT, dtype=np.float32).reshape(N, 4)
+            self.plddt = self.plddt_stats[:, 0]
+            self.sources["plddt"] = "exact:plddt_stats.f32"
+            self.sigs["plddt"] = file_sig(PLDDT)
+        else:
+            self.plddt_stats = None
+            self.plddt = None
+            self.sources["plddt"] = "building"
+        self.plddt_u8 = (np.full(N, 255, np.uint8) if self.plddt is None
+                         else np.clip(np.rint(np.nan_to_num(self.plddt, nan=255)), 0, 255).astype(np.uint8))
+        # spatial grid index per view (uint16 cell id -> radix argsort, O(N))
+        self.grid = []
+        for v in VIEWS:
+            cx, cy = v["cols"]
+            x = np.ascontiguousarray(self.coords[:, cx])
+            y = np.ascontiguousarray(self.coords[:, cy])
+            gx = np.clip(((x + COORD_LIM) / (2 * COORD_LIM) * GRID).astype(np.int32), 0, GRID - 1)
+            gy = np.clip(((y + COORD_LIM) / (2 * COORD_LIM) * GRID).astype(np.int32), 0, GRID - 1)
+            cell = (gy * GRID + gx).astype(np.uint16)
+            order = np.argsort(cell, kind="stable").astype(np.int32)
+            start = np.zeros(GRID * GRID + 1, dtype=np.int64)
+            np.cumsum(np.bincount(cell, minlength=GRID * GRID), out=start[1:])
+            self.grid.append({"x": x, "y": y, "order": order, "start": start,
+                              "xs": x[order], "ys": y[order]})
+        self.deg_u16 = np.minimum(self.deg, 65535).astype(np.uint16)
+        # hubs ordered by degree (desc) for O(limit) wide-viewport label queries
+        self.hub_order = np.argsort(-self.deg.astype(np.int64), kind="stable").astype(np.int32)
+        self.summary = {
+            "length": {"min": int(base.L.min()), "median": float(np.median(base.L)), "max": int(base.L.max())},
+            "deg": {"max": int(self.deg.max()), "median": float(np.median(self.deg)),
+                    "p99": float(np.quantile(self.deg, 0.99))},
+            "plddt_mean": None if self.plddt is None else float(np.nanmean(self.plddt)),
+        }
+        self.clusters = self._cluster_summary()
+        self._full_buf = None
+        self._prev_buf = None
+        self._bookmarks = None
+        self.q16 = quantize(self.coords)               # [N, 6] int16, shared by v1 + v2 buffers
+        self.content_sig = hashlib.sha1(json.dumps(
+            {"fmt": WIRE_FORMAT, "sources": self.sources, "sigs": self.sigs, "meta": file_sig(META),
+             "preview_n": PREVIEW_V2_N, "hubs": PREVIEW_V2_HUBS, "shift": PREVIEW_V2_SHIFT}, sort_keys=True).encode()).hexdigest()[:12]
+        self.kingdom_sig = self.taxonomy_signature()
+        self.load_continents(continent_sig())
+        self.morton = self._morton_order()
+        self.roles_p = None
+        self.roles_sig = None
+        self.continent_net = None
+        self._roles_grid = None
+        self._roles_lock = threading.Lock()
+        if graph_metrics is not None:
+            try:
+                roles = graph_metrics.load_network_roles(ATLAS, N)
+                if roles is not None:
+                    st = NETWORK_ROLES.stat()
+                    # The published bytes depend on both the source file and the point order.
+                    key = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{self.content_sig}"
+                    self.roles_sig = hashlib.sha1(key.encode()).hexdigest()[:16]
+                    self.roles_p = roles
+            except (OSError, ValueError) as e:
+                log(f"network roles unavailable: {e}")
+            try:
+                self.continent_net = graph_metrics.load_continent_network(ATLAS)
+            except (OSError, ValueError) as e:
+                log(f"continent network unavailable: {e}")
+        self.blobs: dict[str, Blob] = {}
+        self._blob_lock = threading.Lock()
+        self.preview_v2_idx = None
+        self.build_s = time.time() - t0
+        log(f"state v{version}: {self.sources} built in {self.build_s:.2f}s")
+
+    def load_continents(self, sig: str | None) -> None:
+        self.continent_annotations = None
+        self.continents = []
+        self._bookmarks = None
+        self.sigs = {k: v for k, v in self.sigs.items() if k != "continents"}
+        if sig is None:
+            return
+        self.sigs["continents"] = sig
+        try:
+            annotations = json.loads(CONTINENTS.read_text(encoding="utf-8"))
+            compact = [
+                {**{k: c[k] for k in ("id", "short_name", "arch_class", "summary", "top_families")},
+                 **({k: c[k] for k in ("top_pfam", "top_ec") if k in c}),
+                 "stats": {**{k: c["stats"][k] for k in CONTINENT_STATS},
+                           **{k: c["stats"][k] for k in CONTINENT_TAXONOMY if k in c["stats"]}},
+                 "landmarks": [{k: landmark[k] for k in ("uniprot", "title", "L", "plddt")}
+                               for landmark in c["landmarks"]]}
+                for c in annotations["continents"]
+            ]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"continent annotations unavailable: {e}")
+            return
+        self.continent_annotations = annotations
+        self.continents = compact
+
+    # ---------------- cluster summary + medoids ----------------
+    def _cluster_summary(self) -> list[dict]:
+        out = []
+        lab = self.cluster
+        counts = np.bincount(lab, minlength=16)
+        for c in range(16):
+            m = lab == c
+            n = int(counts[c])
+            if n == 0:
+                out.append({"id": c, "n": 0})
+                continue
+            Lc = self.base.L[m]
+            d = {"id": c, "n": n, "median_L": float(np.median(Lc)),
+                 "median_deg": float(np.median(self.deg[m])),
+                 "mean_plddt": None if self.plddt is None else float(np.nanmean(self.plddt[m])),
+                 "centroid": []}
+            sub = np.flatnonzero(m)
+            if len(sub) > 50000:
+                sub = sub[:: len(sub) // 50000]
+            for v in VIEWS:
+                cx, cy = v["cols"]
+                d["centroid"].append([float(np.median(self.coords[sub, cx])), float(np.median(self.coords[sub, cy]))])
+            out.append(d)
+        return out
+
+    def medoids(self) -> list[int]:
+        sig = hashlib.sha1((self.sources["cluster16"] + self.sigs.get("cluster16", "fb") + file_sig(U32)).encode()
+                           ).hexdigest()[:12]
+        path = CACHE / f"medoids_{sig}.json"
+        if path.exists():
+            return json.loads(path.read_text())
+        X = unit16(self.base)
+        med = []
+        for c in range(16):
+            idx = np.flatnonzero(self.cluster == c)
+            if len(idx) == 0:
+                med.append(-1)
+                continue
+            cen = X[idx].mean(0)
+            cen /= max(np.linalg.norm(cen), 1e-8)
+            med.append(int(idx[int(np.argmax(X[idx] @ cen))]))
+        path.write_text(json.dumps(med))
+        return med
+
+    # ---------------- v2 wire buffers (View-0 Morton order) ----------------
+    def _morton_order(self) -> np.ndarray:
+        """Permutation sorting all proteins by the View-0 Z-order key (stable on index), cached on disk."""
+        path = CACHE / f"morton0_{self.content_sig}.u32"
+        N = self.base.N
+        if path.exists() and path.stat().st_size == N * 4:
+            return np.fromfile(path, dtype=np.uint32).astype(np.int64)
+        cx, cy = VIEWS[0]["cols"]
+        key = morton_key(self.q16[:, cx], self.q16[:, cy])
+        order = np.argsort(key, kind="stable")
+        tmp = path.with_suffix(f".tmp{os.getpid()}")
+        order.astype(np.uint32).tofile(tmp)
+        os.replace(tmp, path)
+        for old in CACHE.glob("morton0_*.u32"):
+            if old != path:
+                old.unlink(missing_ok=True)
+        return order
+
+    def _v2_meta(self, kind: str, n: int) -> dict:
+        return {"magic": "AFDBPTS2", "format": WIRE_FORMAT, "kind": kind, "n": int(n), "n_total": self.base.N,
+                "version": self.version, "content_sig": self.content_sig, "coord_lim": COORD_LIM,
+                "order": "view0_morton_z (x even bits, y odd bits, ties by DB index)",
+                "views": [{"id": v["id"], "key": v["key"], "name": v["name"]} for v in VIEWS],
+                "plddt_available": self.plddt is not None, "sources": self.sources}
+
+    def _pack_v2_points(self, kind: str, idx: np.ndarray, pos_shift: int = 0) -> bytes:
+        """View-0 pos + per-point attributes for Morton-ordered `idx`.
+        pos0: sorted Morton keys -> uint32 deltas -> 4 byte planes (decodes to int16 [n,2] exactly when
+        pos_shift=0; the preview drops `pos_shift` low bits per axis = key >> 2*shift, max error 2^(shift-1));
+        len/deg: uint16 byte planes; cat: [cluster16, pLDDT_u8] as 2 planes."""
+        cx, cy = VIEWS[0]["cols"]
+        key = morton_key(self.q16[idx, cx], self.q16[idx, cy]) >> np.uint32(2 * pos_shift)
+        assert np.all(key[1:] >= key[:-1]), "idx is not Morton-sorted"
+        d = np.diff(key.astype(np.int64), prepend=0).astype(np.uint32)
+        cat = np.stack([self.cluster[idx], self.plddt_u8[idx]], axis=1).astype(np.uint8)
+        secs = [
+            ("pos0", shuffle_bytes(d), {"enc": "morton_delta_u32_shuffle4", "dtype": "u32", "comps": 1,
+                                        "pos_shift": pos_shift,
+                                        "decoded": {"dtype": "i16", "comps": 2, "normalized": True}}),
+            ("len", shuffle_bytes(self.base.L[idx].astype(np.uint16)), {"enc": "shuffle", "dtype": "u16", "comps": 1}),
+            ("deg", shuffle_bytes(self.deg_u16[idx]), {"enc": "shuffle", "dtype": "u16", "comps": 1}),
+            ("cat", shuffle_bytes(cat), {"enc": "shuffle", "dtype": "u8", "comps": 2}),
+        ]
+        return container(b"AFDBPTS2", self._v2_meta(kind, len(idx)), secs)
+
+    def _pack_v2_view(self, view: int) -> bytes:
+        cx, cy = VIEWS[view]["cols"]
+        pos = np.stack([self.q16[self.morton, cx], self.q16[self.morton, cy]], axis=1)
+        meta = self._v2_meta(f"view{view}", self.base.N)
+        meta["view"] = view
+        return container(b"AFDBPTS2", meta, [("pos", shuffle_bytes(pos), {"enc": "shuffle", "dtype": "i16", "comps": 2,
+                                                                          "view": view, "normalized": True})])
+
+    def preview_v2_indices(self) -> np.ndarray:
+        """~60k proteins stratified by continent (min 600 each) + the 2,000 strongest hubs, Morton-sorted."""
+        if self.preview_v2_idx is None:
+            N = self.base.N
+            rng = np.random.default_rng(7)
+            mask = np.zeros(N, dtype=bool)
+            counts = np.bincount(self.cluster, minlength=16)
+            for c in range(16):
+                idx = np.flatnonzero(self.cluster == c)
+                k = int(min(len(idx), max(600, round(PREVIEW_V2_N * counts[c] / N))))
+                if k:
+                    mask[rng.choice(idx, size=k, replace=False)] = True
+            hubs = np.argsort(-self.deg.astype(np.int64), kind="stable")[:PREVIEW_V2_HUBS]
+            mask[hubs] = True
+            self.preview_v2_idx = self.morton[mask[self.morton]]
+        return self.preview_v2_idx
+
+    def build_wire(self) -> None:
+        t0 = time.time()
+        self.blobs["preview_v2"] = Blob("preview_v2", self._pack_v2_points("preview_v2", self.preview_v2_indices(),
+                                                                           PREVIEW_V2_SHIFT))
+        self.blobs["full_v2"] = Blob("full_v2", self._pack_v2_points("full_v2", self.morton))
+        for v in (1, 2):
+            self.blobs[f"view_v2_{v}"] = Blob(f"view_v2_{v}", self._pack_v2_view(v))
+        self.wire_build_s = time.time() - t0
+
+    def taxonomy_signature(self) -> str:
+        digest = hashlib.sha256(f"kingdom_v2:{self.content_sig}".encode())
+        if self.meta is not None:
+            for array in (self.meta.superkingdom, self.meta.is_human):
+                digest.update(np.ascontiguousarray(array))
+        return digest.hexdigest()[:16]
+
+    def blob(self, name: str) -> Blob:
+        """Build legacy and optional point attributes on first use."""
+        b = self.blobs.get(name)
+        if b is None:
+            with self._blob_lock:
+                b = self.blobs.get(name)
+                if b is None:
+                    if name == "roles_v2":
+                        raw = self.roles_p[self.morton].tobytes()
+                    elif name in ("kingdom_v2", "human_v2"):
+                        if self.meta is None:
+                            raw = bytes(self.base.N)
+                        else:
+                            values = self.meta.is_human if name == "human_v2" else self.meta.superkingdom
+                            raw = values[self.morton].astype(np.uint8, copy=False).tobytes()
+                    else:
+                        raw = self.preview_buf() if name == "preview" else self.full_buf()
+                    b = Blob(name, raw)
+                    self.blobs[name] = b
+        return b
+
+    # ---------------- packed point buffers ----------------
+    def _pack(self, idx: np.ndarray | None) -> bytes:
+        sel = slice(None) if idx is None else idx
+        n = self.base.N if idx is None else len(idx)
+        pos = self.q16[sel]
+        L = self.base.L[sel].astype(np.uint16)
+        deg = self.deg_u16[sel]
+        cat = np.stack([self.cluster[sel], self.plddt_u8[sel]], axis=1).astype(np.uint8)
+        sections = [("pos", pos, "i16", 6), ("len", L, "u16", 1), ("deg", deg, "u16", 1), ("cat", cat, "u8", 2)]
+        if idx is not None:
+            sections.append(("idx", idx.astype(np.uint32), "u32", 1))
+        meta = {"magic": "AFDBPTS1", "n": int(n), "n_total": self.base.N, "version": self.version,
+                "coord_lim": COORD_LIM, "views": [{"id": v["id"], "key": v["key"], "name": v["name"],
+                                                   "pos_comp": list(v["cols"])} for v in VIEWS],
+                "plddt_available": self.plddt is not None, "sources": self.sources, "sections": {}}
+        # two-pass: compute header size with placeholder offsets, then fix offsets
+        for _ in range(2):
+            hdr = json.dumps(meta).encode()
+            off = 12 + len(hdr)
+            off = (off + 7) // 8 * 8
+            for name, arr, dt, comps in sections:
+                meta["sections"][name] = {"offset": off, "bytes": int(arr.nbytes), "dtype": dt, "comps": comps}
+                off += (arr.nbytes + 7) // 8 * 8
+        hdr = json.dumps(meta).encode()
+        head = b"AFDBPTS1" + struct.pack("<I", len(hdr)) + hdr
+        parts = [head, b"\0" * ((8 - len(head) % 8) % 8)]
+        for name, arr, dt, comps in sections:
+            b = np.ascontiguousarray(arr).tobytes()
+            parts.append(b)
+            parts.append(b"\0" * ((8 - len(b) % 8) % 8))
+        out = b"".join(parts)
+        assert meta["sections"]["pos"]["offset"] == len(parts[0]) + len(parts[1])
+        return out
+
+    def full_buf(self) -> bytes:
+        if self._full_buf is None:
+            self._full_buf = self._pack(None)
+        return self._full_buf
+
+    def preview_buf(self, n: int = 250000) -> bytes:
+        if self._prev_buf is None:
+            N = self.base.N
+            rng = np.random.default_rng(7)
+            # stratified by continent (proportional, min 2000 per continent) + the 2,000 strongest hubs
+            parts = []
+            counts = np.bincount(self.cluster, minlength=16)
+            for c in range(16):
+                idx = np.flatnonzero(self.cluster == c)
+                k = int(min(len(idx), max(2000, round(n * counts[c] / N))))
+                if k:
+                    parts.append(rng.choice(idx, size=k, replace=False))
+            parts.append(np.argpartition(self.deg, N - 2000)[N - 2000:])
+            idx = np.unique(np.concatenate(parts)).astype(np.int64)
+            self._prev_buf = self._pack(idx)
+        return self._prev_buf
+
+    # ---------------- picking ----------------
+    def candidates(self, view: int, x0: float, y0: float, x1: float, y1: float):
+        g = self.grid[view]
+        to = lambda v: int(np.clip((v + COORD_LIM) / (2 * COORD_LIM) * GRID, 0, GRID - 1))
+        gx0, gx1, gy0, gy1 = to(x0), to(x1), to(y0), to(y1)
+        st = g["start"]
+        sl = [(int(st[gy * GRID + gx0]), int(st[gy * GRID + gx1 + 1])) for gy in range(gy0, gy1 + 1)]
+        sl = [s for s in sl if s[1] > s[0]]
+        if not sl:
+            return np.zeros(0, np.int32), np.zeros(0, np.float32), np.zeros(0, np.float32)
+        pos = np.concatenate([np.arange(a, b) for a, b in sl]) if len(sl) > 1 else np.arange(*sl[0])
+        return g["order"][pos], g["xs"][pos], g["ys"][pos]
+
+    def count_in_box(self, view: int, x0: float, y0: float, x1: float, y1: float) -> int:
+        """Upper bound on #points in the bbox from the grid prefix sums (O(rows))."""
+        to = lambda v: int(np.clip((v + COORD_LIM) / (2 * COORD_LIM) * GRID, 0, GRID - 1))
+        gx0, gx1, gy0, gy1 = to(x0), to(x1), to(y0), to(y1)
+        st = self.grid[view]["start"]
+        rows = np.arange(gy0, gy1 + 1) * GRID
+        return int((st[rows + gx1 + 1] - st[rows + gx0]).sum())
+
+    def filter_mask(self, ids, min_len, max_len, min_deg, min_plddt, cluster, kingdom=-1):
+        m = np.ones(len(ids), dtype=bool)
+        if min_len > 0 or max_len < 65535:
+            Ls = self.base.L[ids]
+            m &= (Ls >= min_len) & (Ls <= max_len)
+        if min_deg > 0:
+            m &= self.deg[ids] >= min_deg
+        if min_plddt > 0 and self.plddt is not None:
+            m &= self.plddt[ids] >= min_plddt
+        if cluster is not None and cluster >= 0:
+            m &= self.cluster[ids] == cluster
+        if kingdom >= 0:
+            if self.meta is None:
+                m &= kingdom == 0
+            elif kingdom == 9:
+                m &= self.meta.is_human[ids]
+            else:
+                m &= self.meta.superkingdom[ids] == kingdom
+        return m
+
+    def pick(self, view, x, y, r, **flt):
+        candidates = self.candidates(view, x - r, y - r, x + r, y + r)
+        return self._nearest(candidates, x, y, r, **flt)
+
+    def _nearest(self, candidates, x, y, r, **flt):
+        ids, xs, ys = candidates
+        n_cand = len(ids)
+        if n_cand == 0:
+            return None, n_cand
+        d2 = (xs - x) ** 2 + (ys - y) ** 2
+        m = (d2 <= r * r) & self.filter_mask(ids, **flt)
+        if not m.any():
+            return None, n_cand
+        k = int(np.argmin(np.where(m, d2, np.inf)))
+        return (int(ids[k]), float(np.sqrt(d2[k]))), n_cand
+
+    def _build_roles_grid(self):
+        x = np.log1p(np.minimum(self.deg, 500).astype(np.float32)) / np.float32(np.log1p(500))
+        y = self.roles_p.astype(np.float32) / np.float32(255)
+        gx = np.minimum((x * ROLES_GRID).astype(np.int32), ROLES_GRID - 1)
+        gy = np.minimum((y * ROLES_GRID).astype(np.int32), ROLES_GRID - 1)
+        cell = (gy * ROLES_GRID + gx).astype(np.uint16)
+        order = np.argsort(cell, kind="stable").astype(np.int32)
+        start = np.zeros(ROLES_GRID ** 2 + 1, dtype=np.int64)
+        np.cumsum(np.bincount(cell, minlength=ROLES_GRID ** 2), out=start[1:])
+        return order, x[order], y[order], start
+
+    def pick_roles(self, x, y, r, **flt):
+        if self._roles_grid is None:
+            with self._roles_lock:
+                if self._roles_grid is None:
+                    self._roles_grid = self._build_roles_grid()
+        order, xs, ys, start = self._roles_grid
+        to = lambda v: min(ROLES_GRID - 1, max(0, int(v * ROLES_GRID)))
+        gx0, gx1, gy0, gy1 = to(x - r), to(x + r), to(y - r), to(y + r)
+        slices = []
+        for gy in range(gy0, gy1 + 1):
+            a, b = start[gy * ROLES_GRID + gx0], start[gy * ROLES_GRID + gx1 + 1]
+            if a < b:
+                slices.append(slice(a, b))
+        if not slices:
+            return None, 0
+        if len(slices) == 1:
+            candidates = tuple(arr[slices[0]] for arr in (order, xs, ys))
+        else:
+            candidates = tuple(np.concatenate([arr[sl] for sl in slices]) for arr in (order, xs, ys))
+        return self._nearest(candidates, x, y, r, **flt)
+
+    def bridge_score(self, i: int) -> float | None:
+        return None if self.roles_p is None else round(float(self.roles_p[i]) / 255.0, 3)
+
+    # ---------------- neighbours ----------------
+    def neighbours(self, i: int):
+        if self.top_t is not None:
+            t = np.asarray(self.top_t[i], dtype=np.int64)
+            s = np.asarray(self.top_s[i], dtype=np.float32)
+            ok = (t < self.base.N) & (t != i) & (s > 0)
+            t, s = t[ok], s[ok]
+            Lq = float(self.base.L[i])
+            sn = s / np.sqrt(Lq * self.base.L[t].astype(np.float32))
+            rec = (self.top_t[t] == i).any(axis=1)
+            if self.top_tm_q is not None:
+                tm = np.asarray(self.top_tm_q[i], dtype=np.float32)[ok]
+                lr = np.asarray(self.top_lr_q[i], dtype=np.float32)[ok]
+                ka = np.asarray(self.top_k_aln[i], dtype=np.uint16)[ok] if self.top_k_aln is not None else None
+                kha = np.asarray(self.top_kh_aln[i], dtype=np.uint16)[ok] if self.top_kh_aln is not None else None
+                return [{
+                    "rank": r + 1, "dom_id": int(j), "sw_score": float(s[r]), "s_norm": float(sn[r]),
+                    "tm_q": round(float(tm[r]), 3), "lrlddt_q": round(float(lr[r]), 3),
+                    "k_aln": int(ka[r]) if ka is not None else None,
+                    "kh_aln": int(kha[r]) if kha is not None else None,
+                    "reciprocal": bool(rec[r]),
+                } for r, j in enumerate(t)], "exact_3d"
+            return [{"rank": r + 1, "dom_id": int(j), "sw_score": float(s[r]), "s_norm": float(sn[r]),
+                     "reciprocal": bool(rec[r])} for r, j in enumerate(t)], "exact"
+        # proxy: cosine kNN in sigma-weighted top-32 spectral space
+        if self.knn is None:
+            with _knn_lock:
+                if self.knn is None:
+                    sig = np.array(self.base.topo.get("svd_wnorm_top500", {}).get("top256_sv", [1.0] * 32)[:32],
+                                   dtype=np.float32)
+                    X = np.asarray(self.base.u32, dtype=np.float32) * np.sqrt(sig)[None, :]
+                    X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-8)
+                    self.knn = X
+        X = self.knn
+        sims = X @ X[i]
+        sims[i] = -np.inf
+        top = np.argpartition(-sims, K_TOP)[:K_TOP]
+        top = top[np.argsort(-sims[top])]
+        return [{"rank": r + 1, "dom_id": int(j), "sw_score": None, "s_norm": None,
+                 "spectral_cos": float(sims[j]), "reciprocal": None} for r, j in enumerate(top)], "proxy"
+
+    def view_xy(self, i: int) -> list[list[float]]:
+        c = self.coords[i]
+        return [[float(c[v["cols"][0]]), float(c[v["cols"][1]])] for v in VIEWS]
+
+    def plddt_of(self, i: int):
+        if self.plddt is None:
+            return None
+        v = float(self.plddt[i])
+        return None if not np.isfinite(v) else round(v, 2)
+
+    def cached_meta(self, ids: list[int]) -> dict:
+        return {} if self.meta is None or not ids else self.meta.get_cached_meta(ids)
+
+    def brief(self, i: int, cached: dict | None = None) -> dict:
+        taxonomy = (self.meta.taxonomy_brief(i) if self.meta is not None else
+                    {"organism": None, "superkingdom": 0, "superkingdom_name": SUPERKINGDOM_NAMES[0],
+                     "is_human": False, "cluster_size": 0})
+        if cached is None:
+            cached = self.cached_meta([i]).get(i, {})
+        return {"dom_id": int(i), "uniprot": self.base.name(i), "L": int(self.base.L[i]),
+                "plddt": self.plddt_of(i), "cluster": int(self.cluster[i]), "deg_snorm8": int(self.deg[i]),
+                "coords": self.view_xy(i), **taxonomy,
+                "organism": cached.get("organism") or taxonomy.get("organism"), "title": cached.get("title") or None}
+
+    def briefs(self, ids: list[int]) -> list[dict]:
+        cached = self.cached_meta(ids)
+        return [self.brief(i, cached.get(i, {})) for i in ids]
+
+
+_knn_lock = threading.Lock()
+_zpool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wirez")   # zlib/brotli release the GIL
+_prefetch = ThreadPoolExecutor(max_workers=6, thread_name_prefix="pdbwarm")
+_description_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="pdbtitle")
+
+
+def _queue_ca_warm(store: CaStore, ids: list[int]) -> None:
+    for k in range(0, len(ids), 6):
+        _prefetch.submit(store.warm, ids[k:k + 6])
+
+
+def _warm_pdb(acc: str) -> None:
+    try:
+        parse_ca(acc)
+    except Exception:  # noqa: BLE001 - best-effort cache warm
+        pass
+
+
+# --------------------------------------------------------------------------------------------
+# PDB parsing + superposition
+# --------------------------------------------------------------------------------------------
+AA3 = {"ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C", "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H",
+       "ILE": "I", "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P", "SER": "S", "THR": "T", "TRP": "W",
+       "TYR": "Y", "VAL": "V", "SEC": "U", "PYL": "O", "MSE": "M"}
+_pdb_cache: "OrderedDict[str, dict]" = OrderedDict()
+_pdb_lock = threading.Lock()
+
+
+def safe_acc(acc: str) -> str:
+    a = acc.strip().upper()
+    if not a or len(a) > 16 or not a.replace("_", "").isalnum():
+        raise HTTPException(400, f"invalid accession '{acc}'")
+    return a
+
+
+def pdb_path(acc: str) -> Path:
+    p = PDB_DIR / f"{safe_acc(acc)}.pdb"
+    if not p.exists():
+        raise HTTPException(404, f"no local PDB for {acc}")
+    return p
+
+
+def clean_pdb_title(lines: list[str], acc: str) -> str | None:
+    title = " ".join(lines)
+    for prefix in ("ALPHAFOLD MONOMER V2.0 PREDICTION FOR ", "ALPHAFOLD V2.0 PREDICTION FOR "):
+        title = title.removeprefix(prefix)
+    title = title.replace(f"({acc})", "").strip()
+    return (title.title() if title.isupper() else title) or None
+
+
+def read_pdb_title(acc: str) -> str | None:
+    with _pdb_lock:
+        cached = _pdb_cache.get(acc)
+        if cached is not None:
+            return cached["title"]
+    title = []
+    try:
+        with pdb_path(acc).open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("TITLE "):
+                    title.append(line[10:80].strip())
+                elif line.startswith(("ATOM  ", "HETATM", "END")):
+                    break
+    except (OSError, HTTPException):
+        return None
+    return clean_pdb_title(title, acc)
+
+
+def parse_ca(acc: str) -> dict:
+    a = safe_acc(acc)
+    with _pdb_lock:
+        if a in _pdb_cache:
+            _pdb_cache.move_to_end(a)
+            return _pdb_cache[a]
+    ca, b, seq, title = [], [], [], []
+    with open(pdb_path(a), "r") as fh:
+        for line in fh:
+            if line.startswith("ATOM") and line[12:16] == " CA " and line[16] in (" ", "A"):
+                ca.append((float(line[30:38]), float(line[38:46]), float(line[46:54])))
+                b.append(float(line[60:66]))
+                seq.append(AA3.get(line[17:20], "X"))
+            elif line.startswith("TITLE"):
+                title.append(line[10:80].strip())
+            elif line.startswith("ENDMDL"):
+                break
+    d = {"uniprot": a, "ca": np.array(ca, dtype=np.float64).reshape(-1, 3), "plddt": np.array(b, dtype=np.float32),
+         "seq": "".join(seq), "title": clean_pdb_title(title, a) or ""}
+    with _pdb_lock:
+        _pdb_cache[a] = d
+        while len(_pdb_cache) > 256:
+            _pdb_cache.popitem(last=False)
+    return d
+
+
+def kabsch(P: np.ndarray, Q: np.ndarray):
+    """R, t minimising |P R^T + t - Q|."""
+    n = len(P)
+    pc, qc = P.sum(0) / n, Q.sum(0) / n
+    H = P.T @ Q - n * np.outer(pc, qc)
+    U, _, Vt = np.linalg.svd(H)
+    R = Vt.T @ U.T
+    if np.linalg.det(R) < 0:          # reflection -> flip the weakest axis
+        Vt = Vt.copy()
+        Vt[2] *= -1
+        R = Vt.T @ U.T
+    return R, qc - pc @ R.T
+
+
+def d0_of(L: int) -> float:
+    return max(0.5, 1.24 * np.cbrt(max(L, 19) - 15) - 1.8)
+
+
+def tm_superpose(A: np.ndarray, B: np.ndarray, d0: float, Lnorm: int, n_iter: int = 6, quick: bool = False):
+    """TM-score-style search for the rotation maximising sum 1/(1+(d/d0)^2) over aligned pairs.
+    quick=True (used for the gapless-threading scan) seeds from the full overlap + 3 half-length fragments."""
+    n = len(A)
+    best = (-1.0, np.eye(3), np.zeros(3))
+    if n < 3:
+        return best
+    seeds = [np.arange(n)]
+    if quick:
+        h = max(4, n // 2)
+        if h < n:
+            seeds.append(np.arange((n - h) // 2, (n - h) // 2 + h))
+    for frag in (() if quick else (max(4, n // 2), max(4, n // 4), max(4, min(n, 12)))):
+        if frag < n:
+            step = max(1, (n - frag) // 4)
+            seeds += [np.arange(s, s + frag) for s in range(0, n - frag + 1, step)]
+    dcut = max(d0, 1.5)
+    for sel in seeds:
+        for _ in range(n_iter):
+            if len(sel) < 3:
+                break
+            R, t = kabsch(A[sel], B[sel])
+            d = np.linalg.norm(A @ R.T + t - B, axis=1)
+            tm = float(np.sum(1.0 / (1.0 + (d / d0) ** 2)) / Lnorm)
+            if tm > best[0]:
+                best = (tm, R, t)
+            cut = dcut
+            new = np.flatnonzero(d < cut)
+            while len(new) < 3 and cut < 50:
+                cut += 0.5
+                new = np.flatnonzero(d < cut)
+            if np.array_equal(new, sel):
+                break
+            sel = new
+    return best
+
+
+def dp_align(A: np.ndarray, B: np.ndarray, d0: float, gap: float = -0.6) -> np.ndarray:
+    """Semi-global (free end gaps) linear-gap DP on S_ij = 1/(1+(d_ij/d0)^2), row-vectorised:
+    H[i,j] = max(H[i-1,j-1]+S, H[i-1,j]+g, H[i,j-1]+g); the in-row left term uses a cummax trick."""
+    L1, L2 = len(A), len(B)
+    D2 = (np.sum(A * A, 1)[:, None] + np.sum(B * B, 1)[None, :] - 2.0 * A @ B.T).astype(np.float32)
+    S = 1.0 / (1.0 + np.maximum(D2, 0) / np.float32(d0 * d0))
+    ptr = np.zeros((L1 + 1, L2 + 1), dtype=np.int8)  # 0 diag, 1 up (i only), 2 left (j only)
+    Hprev = np.zeros(L2 + 1, dtype=np.float32)
+    lastcol = np.zeros(L1 + 1, dtype=np.float32)
+    gk = (gap * np.arange(L2 + 1)).astype(np.float32)
+    g = np.float32(gap)
+    for i in range(1, L1 + 1):
+        diag = Hprev[:-1] + S[i - 1]
+        up = Hprev[1:] + g
+        T = np.empty(L2 + 1, dtype=np.float32)
+        T[0] = 0.0
+        T[1:] = np.maximum(diag, up)
+        src = np.zeros(L2 + 1, dtype=np.int8)
+        src[1:] = np.where(diag >= up, 0, 1)
+        V = T - gk
+        C = np.maximum.accumulate(V)
+        H = C + gk
+        left = C > V + 1e-6
+        left[0] = False
+        src[left] = 2
+        ptr[i] = src
+        Hprev = H
+        lastcol[i] = H[L2]
+    j_best = int(np.argmax(Hprev))
+    i_best = int(np.argmax(lastcol))
+    i, j = (L1, j_best) if Hprev[j_best] >= lastcol[i_best] else (i_best, L2)
+    pairs = []
+    while i > 0 and j > 0:
+        p = ptr[i, j]
+        if p == 0:
+            pairs.append((i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif p == 1:
+            i -= 1
+        else:
+            j -= 1
+    pairs.reverse()
+    return np.array(pairs, dtype=np.int64).reshape(-1, 2)
+
+
+def load_chain(acc: str, exact: bool = False) -> dict:
+    """CA trace for one accession. Coordinates come from the binary .ca mmap (~1 ms, identical to the PDB to
+    float32 precision); per-residue pLDDT/title come from the PDB only if it is already parsed in memory (or
+    `exact`), otherwise pLDDT is decoded from .conf_u8 (ramp => exact inside 50-80, clipped outside) and the
+    PDB is warmed in the background so a follow-up `?exact=1` call is fast."""
+    a = safe_acc(acc)
+    i = BASE.lookup(a) if (CA is not None and not exact) else None
+    if i is None:
+        p = parse_ca(a)
+        return {**p, "plddt_source": "pdb", "coord_source": "pdb", "title_pending": False}
+    X, conf, seq = CA.chain(i)
+    with _pdb_lock:
+        cached = _pdb_cache.get(a)
+    if cached is not None and len(cached["plddt"]) == len(X):
+        plddt, title, src, pending = cached["plddt"], cached["title"], "pdb", False
+        seq = cached["seq"] if seq is None else seq
+    else:
+        plddt = (50.0 + 30.0 * conf.astype(np.float32) / 255.0).astype(np.float32)
+        title, src, pending = "", "conf_u8_ramp (pLDDT exact in 50-80, clipped outside)", True
+        _prefetch.submit(_warm_pdb, a)
+    return {"uniprot": a, "ca": X, "plddt": plddt, "seq": seq or "X" * len(X), "title": title,
+            "plddt_source": src, "coord_source": "binary:" + Path(CA.prefix).name + ".ca", "title_pending": pending}
+
+
+def superpose(acc1: str, acc2: str, exact: bool = False) -> dict:
+    t0 = time.time()
+    p1, p2 = load_chain(acc1, exact), load_chain(acc2, exact)
+    X, Y = p1["ca"], p2["ca"]
+    L1, L2 = len(X), len(Y)
+    if L1 < 5 or L2 < 5:
+        raise HTTPException(422, "structures too short to superpose")
+    Lmin = min(L1, L2)
+    d0 = d0_of(Lmin)
+    # 1) gapless threading seeds on a coarse shift grid
+    stride = max(1, (L1 + L2) // 96)
+    min_ov = max(5, Lmin // 3)
+    seeds = []
+    for sh in range(-(L2 - min_ov), L1 - min_ov + 1, stride):
+        i0, j0 = max(0, sh), max(0, -sh)
+        n = min(L1 - i0, L2 - j0)
+        if n < min_ov:
+            continue
+        ia, jb = np.arange(i0, i0 + n), np.arange(j0, j0 + n)
+        tm, R, t = tm_superpose(X[ia], Y[jb], d0, Lmin, n_iter=2, quick=True)
+        seeds.append((tm, R, t))
+    seeds.sort(key=lambda s: -s[0])
+    big = L1 * L2 > 2_000_000
+    best = None
+    for tm0, R, t in seeds[: (2 if big else 3)]:
+        for _ in range(2 if big else 3):
+            pairs = dp_align(X @ R.T + t, Y, d0)
+            if len(pairs) < 3:
+                break
+            tm, R2, t2 = tm_superpose(X[pairs[:, 0]], Y[pairs[:, 1]], d0, Lmin)
+            if best is None or tm > best[0]:
+                best = (tm, R2, t2, pairs)
+            if tm <= tm0 + 1e-4:
+                break
+            tm0, R, t = tm, R2, t2
+    if best is None:
+        raise HTTPException(500, "superposition failed")
+    tm, R, t, pairs = best
+    Xs = X @ R.T + t
+    d = np.linalg.norm(Xs[pairs[:, 0]] - Y[pairs[:, 1]], axis=1)
+    close = d < 5.0
+    cen = Y.mean(0)
+    ident = sum(1 for a, b in pairs if p1["seq"][a] == p2["seq"][b] and p1["seq"][a] != "X")
+    return {
+        "a": {"uniprot": p1["uniprot"], "title": p1["title"], "L": L1, "plddt": np.round(p1["plddt"], 1).tolist(),
+              "ca": np.round(Xs - cen, 3).ravel().tolist(), "plddt_source": p1["plddt_source"],
+              "coord_source": p1["coord_source"]},
+        "b": {"uniprot": p2["uniprot"], "title": p2["title"], "L": L2, "plddt": np.round(p2["plddt"], 1).tolist(),
+              "ca": np.round(Y - cen, 3).ravel().tolist(), "plddt_source": p2["plddt_source"],
+              "coord_source": p2["coord_source"]},
+        "pairs": pairs.tolist(),
+        "pair_dist": np.round(d, 2).tolist(),
+        "n_aligned": int(len(pairs)), "n_close_5A": int(close.sum()),
+        "rmsd_close_5A": float(np.sqrt(np.mean(d[close] ** 2))) if close.any() else None,
+        "rmsd_aligned": float(np.sqrt(np.mean(d ** 2))),
+        "tm_score_norm_a": float(np.sum(1 / (1 + (d / d0_of(L1)) ** 2)) / L1),
+        "tm_score_norm_b": float(np.sum(1 / (1 + (d / d0_of(L2)) ** 2)) / L2),
+        "tm_score_norm_min": float(tm),
+        "seq_identity": float(ident / max(1, len(pairs))),
+        "method": "numpy TM-style: gapless threading seeds -> iterative DP(S=1/(1+(d/d0)^2), gap -0.6) + Kabsch",
+        "elapsed_ms": round((time.time() - t0) * 1000, 1),
+    }
+
+
+# --------------------------------------------------------------------------------------------
+# App
+# --------------------------------------------------------------------------------------------
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    _startup()
+    yield
+
+
+class PrivateAtlasAuth:
+    def __init__(self, app, password: str, username: str | None):
+        self.app = app
+        self.password = password.encode()
+        self.username = username.encode() if username is not None else None
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        scheme, _, token = Headers(scope=scope).get("authorization", "").partition(" ")
+        valid = False
+        if scheme.lower() == "basic":
+            try:
+                username, colon, password = base64.b64decode(token, validate=True).partition(b":")
+                password_ok = hmac.compare_digest(password, self.password)
+                username_ok = self.username is None or hmac.compare_digest(username, self.username)
+                valid = bool(colon) and password_ok and username_ok
+            except ValueError:
+                pass
+        if not valid:
+            response = Response("Unauthorized", status_code=401, headers={
+                "WWW-Authenticate": 'Basic realm="AFDB-2M Protein Universe Atlas"', "Cache-Control": "no-store",
+            })
+            await response(scope, receive, send)
+            return
+
+        async def private_response(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                cache = headers.get("cache-control")
+                headers["Cache-Control"] = cache.replace("public, ", "private, ") if cache and cache.startswith("public, ") else "private, no-cache"
+                headers.add_vary_header("Authorization")
+            await send(message)
+
+        await self.app(scope, receive, private_response)
+
+
+def configure_private_auth(app: FastAPI) -> None:
+    if password := os.environ.get("ATLAS_PASSWORD"):
+        app.add_middleware(PrivateAtlasAuth, password=password, username=os.environ.get("ATLAS_USER"))
+
+
+app = FastAPI(title="AFDB-2M Protein Universe Atlas", version="1.0", lifespan=_lifespan)
+# JSON + static text. Point buffers set Content-Encoding themselves (pre-compressed), which this skips.
+app.add_middleware(GZipMiddleware, minimum_size=512, compresslevel=GZIP_LEVEL)
+configure_private_auth(app)
+BASE: Base | None = None
+META_IDX: MetaIndex | None = None
+STATE: State | None = None
+CA: "CaStore | None" = None
+SHARD3D: "Shard3DStore | None" = None
+PHYLO: PhyloStore | None = None
+_state_lock = threading.Lock()
+_started = time.time()
+
+
+def state() -> State:
+    if STATE is None:
+        raise HTTPException(503, "atlas still loading")
+    return STATE
+
+
+def current_sigs() -> dict:
+    N = BASE.N
+    s = {}
+    if file_ready(COORDS, N * 24):
+        s["coords"] = file_sig(COORDS)
+    if file_ready(CLUSTERS, N):
+        s["cluster16"] = file_sig(CLUSTERS)
+    if file_ready(DEG, N * 4):
+        s["deg_snorm8"] = file_sig(DEG)
+    if file_ready(TOP_TIDS, N * K_TOP * 4) and file_ready(TOP_SCORES, N * K_TOP * 4):
+        s["top32"] = file_sig(TOP_TIDS) + "/" + file_sig(TOP_SCORES)
+        if file_ready(TOP_TM_Q, N * K_TOP * 4) and file_ready(TOP_LRLDDT_Q, N * K_TOP * 4):
+            s["top32"] += "/" + file_sig(TOP_TM_Q)
+    if file_ready(PLDDT, N * 16):
+        s["plddt"] = file_sig(PLDDT)
+    if (sig := continent_sig()) is not None:
+        s["continents"] = sig
+    return s
+
+
+def maybe_reload(force: bool = False) -> bool:
+    global STATE
+    with _state_lock:
+        if STATE is not None and not force:
+            sigs = current_sigs()
+            if sigs == STATE.sigs:
+                return False
+            if {k: v for k, v in sigs.items() if k != "continents"} == {
+                k: v for k, v in STATE.sigs.items() if k != "continents"
+            }:
+                # Keep the point version, buffers and immutable URLs for annotation-only edits.
+                new = copy(STATE)
+                new.load_continents(sigs.get("continents"))
+                STATE = new
+                return True
+        v = 1 if STATE is None else STATE.version + 1
+        new = State(BASE, v, META_IDX)
+        new.build_wire()
+        t0 = time.time()
+        # gzip of the v2 buffers is what browsers fetch over http:// -> have it before the swap (disk-cached:
+        # a restart just reads ~10 MB); legacy v1 gzip + all brotli variants finish in the background.
+        list(_zpool.map(lambda b: b.ensure("gzip"), list(new.blobs.values())))
+        new.wire_gzip_s = time.time() - t0
+        STATE = new
+
+        def _background(st: State) -> None:
+            for k in ("preview", "full"):
+                st.blob(k).ensure("gzip")
+            if brotli is not None:
+                for k in ("preview_v2", "full_v2", "view_v2_1", "view_v2_2", "preview", "full"):
+                    _zpool.submit(st.blob(k).ensure, "br")
+        threading.Thread(target=_background, args=(new,), daemon=True).start()
+        log(f"wire v{v}: content_sig {new.content_sig}; raw build {new.wire_build_s:.2f}s, v2 gzip ready in "
+            f"{new.wire_gzip_s:.2f}s")
+        return True
+
+
+def watcher() -> None:
+    while True:
+        time.sleep(POLL_S)
+        try:
+            if maybe_reload():
+                log(f"reloaded -> v{STATE.version}")
+        except Exception as e:  # keep serving the previous state
+            log(f"watcher error: {e!r}")
+
+
+def _open_ca_store() -> None:
+    global CA
+    try:
+        CA = CaStore(BASE, CA_DB)
+    except Exception as e:  # noqa: BLE001 - fall back to PDB parsing
+        CA = None
+        log(f"ca store unavailable ({e!r}); /api/ca + /api/superpose read PDB files")
+
+
+class Shard3DStore:
+    """Zero-RAM-bloat random-access reader for all 2.70B conformal Stage-3 3D alignments (32 shards)."""
+
+    def __init__(self, shards_dir: Path, idx_path: Path):
+        self.shards_dir = shards_dir
+        z = np.load(idx_path)
+        self.shard_of = z["shard_of"]
+        self.off_of = z["off_of"]
+        self.cnt_of = z["cnt_of"]
+        self.total_edges = int(z["total_edges"])
+        self._fds: dict[tuple[int, str], int] = {}
+        self._lock = threading.Lock()
+
+    def _fd(self, sid: int, suffix: str) -> int:
+        key = (sid, suffix)
+        fd = self._fds.get(key)
+        if fd is not None:
+            return fd
+        with self._lock:
+            fd = self._fds.get(key)
+            if fd is None:
+                fd = os.open(self.shards_dir / f"shard_{sid:02d}.{suffix}", os.O_RDONLY)
+                self._fds[key] = fd
+        return fd
+
+    def _read_arr(self, sid: int, suffix: str, dtype, off: int, n: int) -> np.ndarray:
+        if n <= 0:
+            return np.empty(0, dtype=dtype)
+        itemsize = np.dtype(dtype).itemsize
+        raw = os.pread(self._fd(sid, suffix), n * itemsize, off * itemsize)
+        return np.frombuffer(raw, dtype=dtype).copy()
+
+    def count(self, dom_id: int) -> int:
+        return int(self.cnt_of[dom_id]) if int(self.shard_of[dom_id]) < 32 else 0
+
+    def summary(self, dom_id: int) -> tuple[int, int, list[float]]:
+        sid = int(self.shard_of[dom_id])
+        if sid >= 32:
+            return 0, 0, []
+        off, cnt = int(self.off_of[dom_id]), int(self.cnt_of[dom_id])
+        tm = self._read_arr(sid, "tm.f32", np.float32, off, cnt)
+        n_ge05 = int(np.count_nonzero(tm >= 0.5))
+        if cnt <= 64:
+            prof = [round(float(x), 3) for x in tm]
+        else:
+            idx = np.linspace(0, cnt - 1, 64, dtype=np.int32)
+            prof = [round(float(tm[k]), 3) for k in idx]
+        return cnt, n_ge05, prof
+
+    def slice_neighbors(self, dom_id: int, offset: int, limit: int, base: Base, s: "State") -> tuple[list[dict], int]:
+        sid = int(self.shard_of[dom_id])
+        if sid >= 32:
+            return [], 0
+        off, cnt = int(self.off_of[dom_id]), int(self.cnt_of[dom_id])
+        a = max(0, min(offset, cnt))
+        n = max(0, min(limit, cnt - a))
+        if n == 0:
+            return [], cnt
+        base_off = off + a
+        tids = self._read_arr(sid, "tids.u32", np.uint32, base_off, n)
+        scores = self._read_arr(sid, "scores3d.f32", np.float32, base_off, n)
+        tm_q = self._read_arr(sid, "tm.f32", np.float32, base_off, n)
+        tm_t = self._read_arr(sid, "tm_t.f32", np.float32, base_off, n)
+        ld_q = self._read_arr(sid, "lddt.f32", np.float32, base_off, n)
+        k_aln = self._read_arr(sid, "k.u16", np.uint16, base_off, n)
+        lq = float(base.L[dom_id])
+        out = []
+        for idx in range(n):
+            tid = int(tids[idx])
+            lt = float(base.L[tid])
+            sc = float(scores[idx])
+            rec = bool(s.top_t is not None and dom_id in s.top_t[tid])
+            out.append({
+                "rank": a + idx + 1, "dom_id": tid, "score": sc,
+                "s_norm": round(sc / (max(lq * lt, 1.0) ** 0.5), 3),
+                "tm_q": round(float(tm_q[idx]), 3),
+                "tm_t": round(float(tm_t[idx]), 3),
+                "lrlddt_q": round(float(ld_q[idx]), 3),
+                "k_aln": int(k_aln[idx]),
+                "reciprocal": rec,
+            })
+        return out, cnt
+
+def _open_shard3d_store() -> None:
+    global SHARD3D
+    if SHARD3D_IDX.exists() and (SHARDS_3D / "shard_00.tm.f32").exists():
+        try:
+            SHARD3D = Shard3DStore(SHARDS_3D, SHARD3D_IDX)
+            log(f"shard3d store: {SHARD3D.total_edges:,} exact 3D alignments indexed across 32 shards")
+        except Exception as e:
+            log(f"shard3d store unavailable: {e!r}")
+            SHARD3D = None
+
+
+def _startup() -> None:
+    global BASE, META_IDX, PHYLO
+    t0 = time.time()
+    BASE = Base()
+    META_IDX = None
+    if MetaIndex is not None:
+        try:
+            META_IDX = MetaIndex(ATLAS, PDB_DIR, BASE)
+        except Exception as e:
+            log(f"protein metadata unavailable: {e!r}")
+    _open_ca_store()
+    _open_shard3d_store()
+    PHYLO = None
+    if PhyloStore is not None:
+        try:
+            PHYLO = PhyloStore(PHYLO_DIR)
+            phylo_counts(PHYLO)
+        except Exception as e:
+            PHYLO = None
+            log(f"phylogeny unavailable: {e!r}")
+    maybe_reload(force=True)
+    log(f"ready in {time.time() - t0:.2f}s")
+    threading.Thread(target=watcher, daemon=True).start()
+
+    def _warm():
+        try:
+            bookmarks()
+        except Exception as e:
+            log(f"bookmark warm-up failed: {e!r}")
+    threading.Thread(target=_warm, daemon=True).start()
+
+
+def blob_response(request: Request, blob: Blob, s: State, v: str | None, sig: str | None = None) -> Response:
+    """Pre-compressed binary body. `?v=<content_sig>` (current) -> immutable for a year; otherwise no-cache +
+    ETag revalidation. br if accepted, else gzip, else identity; 304 on a matching If-None-Match."""
+    ae = parse_accept_encoding(request.headers.get("accept-encoding"))
+    enc = "br" if ("br" in ae and brotli is not None and "br" in blob.enc) else ("gzip" if "gzip" in ae else None)
+    if enc == "gzip" and "gzip" not in blob.enc and len(blob.raw) > (4 << 20):
+        enc = None              # big legacy buffer still compressing in the background: never block a request
+    body = blob.raw if enc is None else blob.ensure(enc)
+    sig = s.content_sig if sig is None else sig
+    headers = {"Cache-Control": IMMUTABLE if v == sig else "no-cache",
+               "Vary": "Accept-Encoding", "ETag": blob.etag(enc), "X-Atlas-Version": str(s.version),
+               "X-Content-Sig": sig, "X-Raw-Bytes": str(len(blob.raw)),
+               "Access-Control-Expose-Headers": "X-Raw-Bytes, X-Content-Sig, X-Atlas-Version"}
+    inm = request.headers.get("if-none-match")
+    if inm:
+        tags = {t.strip().removeprefix("W/") for t in inm.split(",")}
+        if "*" in tags or any(t.startswith(f'"{blob.hash}.') for t in tags):
+            return Response(status_code=304, headers=headers)
+    if enc is not None:
+        headers["Content-Encoding"] = enc
+    return Response(content=body, media_type="application/octet-stream", headers=headers)
+
+
+@app.get("/api/points/preview")
+def points_preview(request: Request, v: str | None = None):
+    s = state()
+    return blob_response(request, s.blob("preview"), s, v)
+
+
+@app.get("/api/points/full")
+def points_full(request: Request, v: str | None = None):
+    s = state()
+    return blob_response(request, s.blob("full"), s, v)
+
+
+@app.get("/api/points/preview_v2")
+def points_preview_v2(request: Request, v: str | None = None):
+    """View-0 only: ~62k stratified proteins + top-2k hubs, Morton-sorted, delta/byte-shuffled (AFDBPTS2)."""
+    s = state()
+    return blob_response(request, s.blob("preview_v2"), s, v)
+
+
+@app.get("/api/points/full_v2")
+def points_full_v2(request: Request, v: str | None = None):
+    """View-0 only: all 2,026,453 proteins in View-0 Morton order (AFDBPTS2)."""
+    s = state()
+    return blob_response(request, s.blob("full_v2"), s, v)
+
+
+@app.get("/api/points/view_v2/{view_id}")
+def points_view_v2(view_id: int, request: Request, v: str | None = None):
+    """int16 [N, 2] positions of view 1 or 2 in exactly the full_v2 (View-0 Morton) vertex order."""
+    if view_id not in (1, 2):
+        raise HTTPException(400, "view_id must be 1 or 2 (view 0 is inside full_v2)")
+    s = state()
+    return blob_response(request, s.blob(f"view_v2_{view_id}"), s, v)
+
+
+@app.get("/api/points/kingdom_v2")
+def points_kingdom_v2(request: Request, v: str | None = None, human: bool = False):
+    """One taxonomy byte per full_v2 point. The optional human mask keeps domain codes intact."""
+    s = state()
+    return blob_response(request, s.blob("human_v2" if human else "kingdom_v2"), s, v, s.kingdom_sig)
+
+
+@app.get("/api/points/roles_v2")
+def points_roles_v2(request: Request, v: str | None = None):
+    s = state()
+    if s.roles_p is None:
+        raise HTTPException(404, "network roles unavailable")
+    return blob_response(request, s.blob("roles_v2"), s, v, s.roles_sig)
+
+
+@app.get("/api/pick_roles")
+def pick_roles(x: float = 0.0, y: float = 0.0, r: float = 0.01, min_len: int = 0, max_len: int = 65535,
+               min_deg: int = 0, min_plddt: float = 0.0, cluster: int = -1, kingdom: int = -1):
+    s = state()
+    if s.roles_p is None:
+        raise HTTPException(404, "network roles unavailable")
+    if not all(math.isfinite(v) for v in (x, y, r)) or not (0 <= x <= 1 and 0 <= y <= 1):
+        raise HTTPException(400, "coordinates must be between 0 and 1 and radius must be finite")
+    r = min(max(r, 1e-5), 0.25)
+    t0 = time.perf_counter()
+    hit, n_cand = s.pick_roles(x, y, r, min_len=min_len, max_len=max_len, min_deg=min_deg, min_plddt=min_plddt,
+                               cluster=cluster, kingdom=kingdom)
+    out = None
+    if hit is not None:
+        i, dist = hit
+        out = {**s.brief(i), "dist": dist, "bridge_p": s.bridge_score(i)}
+    return {"hit": out, "n_candidates": n_cand, "ms": round((time.perf_counter() - t0) * 1000, 3),
+            "version": s.version}
+
+
+@app.get("/api/pick")
+def pick(view: int = 0, x: float = 0.0, y: float = 0.0, r: float = 0.01, min_len: int = 0, max_len: int = 65535,
+         min_deg: int = 0, min_plddt: float = 0.0, cluster: int = -1, kingdom: int = -1):
+    s = state()
+    if not 0 <= view < len(VIEWS):
+        raise HTTPException(400, "view must be 0, 1 or 2")
+    r = float(min(max(r, 1e-5), 0.25))
+    t0 = time.perf_counter()
+    hit, n_cand = s.pick(view, x, y, r, min_len=min_len, max_len=max_len, min_deg=min_deg, min_plddt=min_plddt,
+                         cluster=cluster, kingdom=kingdom)
+    ms = (time.perf_counter() - t0) * 1000
+    if hit is None:
+        return {"hit": None, "n_candidates": n_cand, "ms": round(ms, 3), "version": s.version}
+    i, dist = hit
+    out = s.brief(i)
+    out["dist"] = dist
+    return {"hit": out, "n_candidates": n_cand, "ms": round(ms, 3), "version": s.version}
+
+
+@app.get("/api/labels")
+def labels(view: int = 0, x0: float = -1.25, y0: float = -1.25, x1: float = 1.25, y1: float = 1.25,
+           limit: int = 24, min_len: int = 0, max_len: int = 65535, min_deg: int = 0, min_plddt: float = 0.0,
+           cluster: int = -1, kingdom: int = -1):
+    """Strongest hubs inside a viewport (semantic-zoom star labels)."""
+    s = state()
+    if not 0 <= view < len(VIEWS):
+        raise HTTPException(400, "view must be 0, 1 or 2")
+    limit = int(min(max(limit, 1), 200))
+    flt = dict(min_len=min_len, max_len=max_len, min_deg=min_deg, min_plddt=min_plddt, cluster=cluster, kingdom=kingdom)
+    g = s.grid[view]
+    if s.count_in_box(view, x0, y0, x1, y1) > 60000:
+        # wide view: walk hubs in degree order, stop once `limit` pass the bbox + filters
+        picked, n_seen, CH = [], 0, 65536
+        while n_seen < s.base.N and len(picked) < limit:
+            ids = s.hub_order[n_seen:n_seen + CH]
+            n_seen += len(ids)
+            CH = min(CH * 2, 1 << 20)
+            xs, ys = g["x"][ids], g["y"][ids]
+            m = (xs >= x0) & (xs <= x1) & (ys >= y0) & (ys <= y1) & s.filter_mask(ids, **flt)
+            picked.extend(ids[m][: limit - len(picked)].tolist())
+        return {"labels": s.briefs(picked), "n_in_view": None, "mode": "hub_scan"}
+    ids, xs, ys = s.candidates(view, x0, y0, x1, y1)
+    if len(ids) == 0:
+        return {"labels": []}
+    m = (xs >= x0) & (xs <= x1) & (ys >= y0) & (ys <= y1) & s.filter_mask(ids, **flt)
+    ids = ids[m]
+    if len(ids) == 0:
+        return {"labels": []}
+    d = s.deg[ids]
+    top = ids[np.argsort(-d, kind="stable")[:limit]] if len(ids) > limit else ids[np.argsort(-d)]
+    return {"labels": s.briefs(top.tolist()), "n_in_view": int(len(ids))}
+
+
+@app.get("/api/protein/{query}")
+def protein(query: str, background_tasks: BackgroundTasks):
+    s = state()
+    i = BASE.resolve(query)
+    t0 = time.perf_counter()
+    nb, mode = s.neighbours(i)
+    ids = [i] + [d["dom_id"] for d in nb]
+    cached = s.cached_meta(ids)
+    for d in nb:
+        d.update(s.brief(d["dom_id"], cached.get(d["dom_id"], {})))
+    entry = cached.get(i, {})
+    out = s.brief(i, entry)
+    acc = out["uniprot"]
+    phylo_summary = None
+    if PHYLO is not None:
+        # Reuse the inspector's metadata batch for family representatives already
+        # among its neighbors. Other representatives still use the normal cache.
+        inspected = set(ids)
+        phylo_state = copy(s)
+
+        def phylo_meta(wanted):
+            local = {j: cached[j] for j in wanted if j in cached}
+            missing = [j for j in wanted if j not in inspected]
+            return local | s.cached_meta(missing)
+
+        phylo_state.cached_meta = phylo_meta
+        phylo_summary = PHYLO.protein_phylo_summary(i, phylo_state)
+    out.update({
+        "gene": entry.get("gene"), "function_note": entry.get("function_note"), "bridge_p": s.bridge_score(i),
+        "id": i, "max_s": float(BASE.q["q_max"][i]), "c_row": float(BASE.q["q_min"][i]),
+        "sw_quantiles": {k: float(BASE.q[k][i]) for k in ("q_max", "q_r10", "q_r100", "q_r1000", "q_r10k", "q_min")},
+        "plddt_stats": None if s.plddt_stats is None else dict(zip(
+            ["mean_plddt", "frac_ge70", "frac_lt50", "mean_conf"], [float(v) for v in s.plddt_stats[i]])),
+        "neighbors": nb, "neighbor_mode": mode, "neighbor_source": s.sources["top32"],
+        "deg_source": s.sources["deg_snorm8"],
+        "afdb_url": f"https://alphafold.ebi.ac.uk/entry/{acc}",
+        "uniprot_url": f"https://www.uniprot.org/uniprotkb/{acc}",
+        "has_pdb": (PDB_DIR / f"{acc}.pdb").exists(),
+        "phylo": phylo_summary,
+    })
+    if SHARD3D is not None:
+        tot3d, n_tm05, tm_prof = SHARD3D.summary(i)
+        out["total_3d_alignments"] = tot3d
+        out["n_tm_ge_05"] = n_tm05
+        out["tm_profile"] = tm_prof
+    else:
+        out["total_3d_alignments"] = len(nb)
+        out["n_tm_ge_05"] = sum(1 for d in nb if (d.get("tm_q") or 0) >= 0.5)
+        out["tm_profile"] = [round(float(d["tm_q"]), 3) for d in nb if d.get("tm_q") is not None]
+    out["browse_cap"] = MAX_NEIGHBORS_BROWSE
+    out["has_more"] = SHARD3D is not None and len(nb) < min(out["total_3d_alignments"], MAX_NEIGHBORS_BROWSE)
+    if CA is not None:
+        background_tasks.add_task(_queue_ca_warm, CA, ids)
+    out["ms"] = round((time.perf_counter() - t0) * 1000, 2)
+    return out
+
+
+DiscoveryKind = Literal["luca", "nesting", "invisible_sites", "ultra_stasis", "fusions", "novel", "largest"]
+
+
+def phylo_store() -> PhyloStore:
+    if PHYLO is None:
+        raise HTTPException(503, "Phylogeny data is unavailable")
+    return PHYLO
+
+
+@app.get("/api/phylo/discoveries")
+def phylo_discoveries(kind: DiscoveryKind = "luca", limit: int = 40, offset: int = Query(0, ge=0)):
+    store = phylo_store()
+    return store.list_discoveries(kind=kind, limit=min(max(limit, 1), 100), offset=offset, s=state())
+
+
+@app.get("/api/phylo/search")
+def phylo_search(q: str = Query(..., min_length=1), limit: int = 25):
+    store = phylo_store()
+    return store.search_families(q.strip(), limit=min(max(limit, 1), 60), s=state()) if q.strip() else []
+
+
+@app.get("/api/phylo/family/{family_id}")
+def phylo_family(family_id: str, highlight: str | None = None):
+    store = phylo_store()
+    s = state()
+    dom_id = BASE.resolve(highlight) if highlight is not None else None
+    try:
+        family = store.get_family(family_id, s, highlight_dom_id=dom_id)
+    except KeyError:
+        family = None
+    if family is None:
+        raise HTTPException(404, "Structural family not found")
+    return family
+
+
+@app.get("/api/phylo/protein/{query}")
+def phylo_protein(query: str):
+    store = phylo_store()
+    s = state()
+    dom_id = BASE.resolve(query)
+    summary = store.protein_phylo_summary(dom_id, s)
+    nearest = summary.get("nearest_family")
+    target_fid = summary["family_id"] or (nearest["family_id"] if nearest else None)
+    return {
+        "protein": s.brief(dom_id, s.cached_meta([dom_id]).get(dom_id, {})),
+        "phylo": summary,
+        "family": store.get_family(target_fid, s, highlight_dom_id=dom_id) if target_fid else None,
+    }
+
+
+@app.get("/api/protein/{query}/neighbors")
+def protein_neighbors(query: str, offset: int = Query(32, ge=0), limit: int = Query(100, ge=1, le=500)):
+    s = state()
+    i = BASE.resolve(query)
+    offset = min(offset, MAX_NEIGHBORS_BROWSE)
+    limit = min(limit, MAX_NEIGHBORS_BROWSE - offset)
+    nb, total = ([], 0) if SHARD3D is None else SHARD3D.slice_neighbors(i, offset, limit, BASE, s)
+    cached = s.cached_meta([d["dom_id"] for d in nb])
+    for d in nb:
+        d.update(s.brief(d["dom_id"], cached.get(d["dom_id"], {})))
+    return {"neighbors": nb, "offset": offset, "limit": limit, "total": total, "browse_cap": MAX_NEIGHBORS_BROWSE,
+            "has_more": (offset + len(nb)) < min(total, MAX_NEIGHBORS_BROWSE)}
+
+
+@app.get("/api/protein/{query}/ego_graph")
+def protein_ego_graph(query: str, limit: int = 32):
+    s = state()
+    i = BASE.resolve(query)
+    if graph_metrics is None or s.top_tm_q is None:
+        raise HTTPException(404, "neighborhood graph unavailable")
+    graph = graph_metrics.build_ego_graph(i, s, max_nodes=min(max(limit, 8), 32))
+    if graph is None:
+        raise HTTPException(404, "neighborhood graph unavailable")
+    return graph
+
+
+@app.get("/api/continent_network")
+def continent_network():
+    net = state().continent_net
+    if net is None:
+        raise HTTPException(404, "continent network unavailable")
+    return net
+
+
+@app.get("/api/descriptions")
+def descriptions(ids: str = Query(..., max_length=1024)):
+    s = state()
+    tokens = [token.strip() for token in ids.split(",") if token.strip()]
+    if len(tokens) > 40:
+        raise HTTPException(400, "request descriptions for at most 40 proteins")
+    resolved = {}
+    for token in tokens:
+        try:
+            i = s.base.resolve(token)
+        except HTTPException:  # one missing protein must not discard the other descriptions
+            continue
+        resolved[i] = s.base.name(i)
+    if not resolved:
+        return {"items": {}}
+    if s.meta is not None:
+        entries = s.meta.get_descriptions(list(resolved), max_pdb_reads=36, timeout_s=0.6)
+    else:
+        jobs = {_description_pool.submit(read_pdb_title, acc): i for i, acc in resolved.items()}
+        done, pending = wait(jobs, timeout=0.6)
+        for job in pending:
+            job.cancel()
+        entries = {jobs[job]: {"title": job.result()} for job in done}
+    fields = ("title", "gene", "organism", "superkingdom_name", "function_note")
+    return {"items": {acc: {field: entry.get(field) for field in fields}
+                      for i, acc in resolved.items() if (entry := entries.get(i))}}
+
+
+@app.get("/api/uniprot/{uniprot}")
+def uniprot_entry(uniprot: str):
+    s = state()
+    acc = safe_acc(uniprot)
+    i = s.base.lookup(acc)
+    if i is None:
+        raise HTTPException(404, "protein not found in the atlas")
+    if s.meta is None:
+        return {"title": None, "gene": None, "organism": None, "function_note": None, "source": None}
+    return s.meta.fetch_uniprot_entry(i, acc, timeout_s=2.5)
+
+
+@app.get("/api/search")
+def search(q: str = Query(..., min_length=1), limit: int = 20):
+    s = state()
+    limit = int(min(max(limit, 1), 200))
+    t0 = time.perf_counter()
+    term = q.strip()
+    if not term:
+        results = []
+    elif term.isdigit() and len(term) <= 16 and 0 <= int(term) < BASE.N:
+        results = s.briefs([int(term)])
+    elif s.meta is not None:
+        hits = s.meta.search(term, limit=limit)
+        results = [{**s.brief(int(hit["dom_id"]), hit),
+                    **{k: hit[k] for k in ("title", "gene", "organism", "superkingdom",
+                                          "superkingdom_name", "match_source") if hit.get(k) is not None}}
+                   for hit in hits]
+    else:
+        results = s.briefs(BASE.prefix(term, limit).tolist())
+    return {"q": q, "results": results, "ms": round((time.perf_counter() - t0) * 1000, 3)}
+
+
+@app.get("/api/bookmarks")
+def bookmarks():
+    s = state()
+    if s._bookmarks is not None:
+        return s._bookmarks
+    out = []
+
+    def add(group, i, label, note):
+        if i is None or i < 0:
+            return
+        d = s.brief(int(i))
+        d.update({"group": group, "label": label, "note": note})
+        out.append(d)
+
+    for acc, label in ICONIC_PROTEINS.items():
+        add("Iconic & CRISPR proteins", BASE.lookup(acc), label, acc)
+    for i in s.hub_order[:6]:
+        add("Most common fold hubs", i, BASE.name(i), f"{s.deg[i]:,} structural neighbors · {BASE.L[i]:,} aa")
+    if s.plddt is not None:
+        good = np.flatnonzero((BASE.L >= 600) & (s.plddt >= 90))
+        for i in good[np.argsort(-BASE.L[good].astype(np.int32), kind="stable")[:4]]:
+            add("Well-modeled large proteins", i, BASE.name(i),
+                f"{BASE.L[i]:,} aa · {s.plddt[i]:.1f} confidence")
+    names = {continent["id"]: continent["short_name"] for continent in s.continents}
+    for c, i in enumerate(s.medoids()):
+        add("Continent representatives", i, names.get(c, f"Continent {c + 1}"),
+            f"{s.clusters[c]['n']:,} proteins")
+    s._bookmarks = {"bookmarks": out, "cas13_checked": list(CAS13_CANDIDATES),
+                    "cas13_found": [b["uniprot"] for b in out if b["uniprot"] in CAS13_CANDIDATES
+                                    and b["group"] == "Iconic & CRISPR proteins"], "version": s.version}
+    return s._bookmarks
+
+
+@app.get("/api/pdb/{uniprot}")
+def pdb(uniprot: str):
+    return FileResponse(pdb_path(uniprot), media_type="chemical/x-pdb", filename=f"{safe_acc(uniprot)}.pdb")
+
+
+@app.get("/api/ca/{uniprot}")
+def ca_trace(uniprot: str, exact: bool = False):
+    """Fast path: binary .ca mmap (no ZFS PDB read). `exact=1` waits for the PDB (exact pLDDT + title)."""
+    t0 = time.perf_counter()
+    p = load_chain(uniprot, exact)
+    cen = p["ca"].mean(0) if len(p["ca"]) else np.zeros(3)
+    return {"uniprot": p["uniprot"], "title": p["title"], "L": int(len(p["ca"])),
+            "ca": np.round(p["ca"] - cen, 3).ravel().tolist(), "plddt": np.round(p["plddt"], 1).tolist(),
+            "seq": p["seq"], "plddt_source": p["plddt_source"], "coord_source": p["coord_source"],
+            "title_pending": p["title_pending"], "ms": round((time.perf_counter() - t0) * 1000, 2)}
+
+
+@app.get("/api/superpose/{u1}/{u2}")
+def superpose_ep(u1: str, u2: str, exact: bool = False):
+    return superpose(u1, u2, exact)
+
+
+def conf_progress() -> str | None:
+    try:
+        lines = CONF_LOG.read_text(errors="replace").strip().splitlines()
+        return lines[-1][:200] if lines else None
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=1)
+def phylo_counts(store: PhyloStore) -> dict:
+    # The store is an immutable snapshot for this process.
+    return store.stats()
+
+
+@app.get("/api/stats")
+def stats(compact: bool = False):
+    s = state()
+    clusters = s.clusters
+    phylo_stats = None if PHYLO is None else phylo_counts(PHYLO)
+    if compact:
+        # The browser uses [count, fold map x, fold map y], indexed by continent ID.
+        clusters = [[c["n"], *(round(v, 6) for v in c["centroid"][0])] if c["n"] else [0] for c in clusters]
+        if phylo_stats is not None:
+            phylo_stats = {k: phylo_stats[k] for k in ("n_families", "n_placed_total", "discovery_counts")}
+    result = {
+        "n_proteins": BASE.N, "version": s.version, "uptime_s": round(time.time() - _started, 1),
+        "total_pairs_screened": int(BASE.N) * int(BASE.N),
+        "total_local_alignments": int(BASE.N) * 100_000,
+        "total_3d_alignments": None if SHARD3D is None else SHARD3D.total_edges,
+        "roles_available": s.roles_p is not None, "roles_sig": s.roles_sig,
+        "continent_network_available": s.continent_net is not None,
+        "phylo_available": PHYLO is not None, "phylo_stats": phylo_stats,
+        "base_load_s": round(BASE.load_s, 3), "state_build_s": round(s.build_s, 3),
+        "meta_header": BASE.header, "total_residues": BASE.header["total_res"],
+        "plddt_status": "ready" if s.plddt is not None else "building",
+        "plddt_progress": None if s.plddt is not None else conf_progress(),
+        "plddt_mean": s.summary["plddt_mean"],
+        "sources": s.sources, "views": [{k: v for k, v in vv.items() if k != "cols"} for vv in VIEWS],
+        "clusters": clusters,
+        "continents": s.continents,
+        "continent_method": (s.continent_annotations or {}).get("method"),
+        "continent_sig": s.sigs.get("continents"),
+        "length": s.summary["length"], "deg": s.summary["deg"],
+        "grid": {"cells": GRID * GRID, "coord_lim": COORD_LIM},
+        "content_sig": s.content_sig,
+        "kingdom_sig": s.kingdom_sig,
+        "kingdom_available": s.meta is not None,
+        "wire": {"format": WIRE_FORMAT, "n_preview_v2": int(len(s.preview_v2_indices())),
+                 "sizes": {k: b.sizes() for k, b in list(s.blobs.items())}},
+        "ca_store": None if CA is None else CA.prefix,
+    }
+    if compact:
+        for key in ("meta_header", "views", "grid", "wire", "ca_store", "base_load_s", "state_build_s", "uptime_s",
+                    "total_residues", "deg", "plddt_mean"):
+            result.pop(key)
+    else:
+        topo = BASE.topo
+        rec = topo.get("reciprocity_and_asymmetry", {}).get("reciprocity", {})
+        result.update({
+            "percolation_snorm": [
+                {k: p[k] for k in ("threshold_snorm", "giant_frac", "n_components", "n_singletons")}
+                for p in topo.get("topology", {}).get("percolation_snorm", [])
+            ],
+            "reciprocity": {k: v.get("reciprocity_rate") for k, v in rec.items()},
+            "global_stats": {k: v for k, v in topo.get("global_stats", {}).items() if not k.startswith("hist")},
+        })
+    return result
+
+
+@app.get("/api/continents")
+def continents():
+    annotations = state().continent_annotations
+    if annotations is None:
+        raise HTTPException(404, "continent annotations unavailable")
+    return JSONResponse(annotations, headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/reload")
+@app.get("/api/reload")
+def reload_ep(force: bool = False):
+    changed = maybe_reload(force=force)
+    return {"reloaded": changed, "version": state().version, "sources": state().sources}
+
+
+_asset_hash: dict[str, tuple[float, str]] = {}
+
+
+def asset_hash(name: str) -> str:
+    p = STATIC / name
+    m = p.stat().st_mtime
+    hit = _asset_hash.get(name)
+    if hit is None or hit[0] != m:
+        hit = (m, hashlib.sha1(p.read_bytes()).hexdigest()[:10])
+        _asset_hash[name] = hit
+    return hit[1]
+
+
+@app.get("/")
+def index():
+    """index.html with content-hashed asset URLs (immutable) and the point-buffer signature inlined, so the
+    browser starts the preview download in parallel with /api/stats and repeat visits are 0-byte cache hits."""
+    html = (STATIC / "index.html").read_text()
+    sig = STATE.content_sig if STATE is not None else ""
+    html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={asset_hash("style.css")}"')
+    html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={asset_hash("app.js")}"')
+    pre = f'/api/points/preview_v2?v={sig}' if sig else '/api/points/preview_v2'
+    html = html.replace("</head>", f'<meta name="atlas-sig" content="{sig}">\n'
+                                   f'<link rel="preload" href="{pre}" as="fetch" crossorigin="anonymous">\n</head>', 1)
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+
+class AtlasStatic(StaticFiles):
+    """`?v=<hash>` asset URLs are immutable; bare URLs revalidate (ETag / Last-Modified from StaticFiles)."""
+
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        if resp.status_code in (200, 304):
+            resp.headers["Cache-Control"] = IMMUTABLE if b"v=" in scope.get("query_string", b"") else "no-cache"
+        return resp
+
+
+app.mount("/static", AtlasStatic(directory=STATIC), name="static")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8095)
+    a = ap.parse_args()
+    uvicorn.run(app, host=a.host, port=a.port, log_level="warning", access_log=False)

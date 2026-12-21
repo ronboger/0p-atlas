@@ -1,0 +1,124 @@
+# 0p Atlas — AFDB-2M Protein Universe Atlas
+
+Interactive web application and data-preparation tools for exploring all **2,026,453** AlphaFold DB cluster representatives (AFDB-2M) aligned with zero-parameter (`0p`) structural search ([ronboger/zerop](https://github.com/ronboger/zerop)).
+
+## What is in the site
+
+- **Fold Map**: WebGL2 density-compensated HDR splatting of all 2,026,453 proteins across 16 spectral continents, with dark and light ("scientific atlas") themes, progressive Morton-sorted wire streaming (`AFDBPTS2/morton0-v1`), smooth GPU view morphs, continent spotlighting, semantic zoom hub labels, and Bezier neighbor arcs.
+- **Phylogeny & MSAs**: Structural family browser with joint/structural/distance Newick trees, column-wise structural conservation ($C_c$), occupancy, amino-acid entropy, and pLDDT tracks, profile sequence logos, multi-domain fusion architectures, and discovery feeds (LUCA candidates, cross-domain nesting, sequence-invisible conserved sites, ultra-stasis, fusion hubs, and novel unannotated families).
+- **Network Roles & Continent Network**: Guimera–Amaral TM-weighted participation coefficient vs. neighbor degree view, interactive 16-continent structural bridge graph, and per-protein 2-hop ego neighborhood graphs.
+- **3D Structure & Superposition Viewer**: Instanced WebGL2 Cα tube renderer with per-pixel depth occlusion and on-the-fly structural superposition (TM-align-style DP + Kabsch) directly from local binary Cα stores or PDB files.
+- **Search & Metadata**: Full-text search over protein titles, genes, organisms, Pfam/PGAP annotations, and UniProt accessions backed by SQLite FTS5, NCBI taxonomy arrays, and lazy UniProt REST lookup.
+
+See [DESIGN_ADVICE.md](DESIGN_ADVICE.md) for the rendering, color, typography, and interaction architecture.
+
+## Quickstart
+
+### 1. Install Python dependencies
+
+```bash
+python3 -m pip install -r requirements.txt
+```
+
+### 2. Point to the atlas data directories
+
+Configure paths with environment variables (defaults match the local build layout):
+
+| Variable | Purpose |
+| --- | --- |
+| `AFDB_ROOT` | Base directory containing `db/*.meta`, `db/*.plddt_stats.f32`, and `atlas_data/` |
+| `AFDB_ATLAS_DIR` | Directory containing exported binary arrays (`coords_6f32.bin`, `spectral_cluster16.u8`, `top32_*.bin`, `continent_annotations.json`, `protein_meta.sqlite`, etc.). Defaults to `$AFDB_ROOT/atlas_data`. |
+| `AFDB_META` | Override path to the `0PDBv4` `.meta` index file |
+| `AFDB_PLDDT` | Override path to per-protein `plddt_stats.f32` |
+| `AFDB_CA_DB` | Prefix of the binary `0PDBv4` Cα / confidence / sequence store (fast 3D viewer) |
+| `AFDB_PDB_DIR` | Directory of `<UNIPROT>.pdb` files (exact pLDDT / header fallback) |
+| `AFDB_SHARDS_3D` | Directory of 3D rescore shards (for deep neighbor browsing) |
+| `AFDB_PHYLO_DIR` | Phylogeny export root (`atlas_export/`, `placements/`, `profile_drop/`, `discovery/`) |
+| `AFDB_TAXONOMY_NPZ` | Per-protein taxonomy `.npz` (`afdb_2m_taxonomy.npz`) |
+| `AFDB_TAXDUMP_DIR` | NCBI taxdump directory (`names.dmp`) |
+| `AFDB_PROFILE_CACHE` | Optional continent profile cache JSON used to seed metadata |
+| `AFDB_CACHE_DIR` | Cache directory for pre-compressed wire buffers and sorted name index (default: `./cache`) |
+| `AFDB_BR_QUALITY` | Brotli compression quality for wire buffers (default: `9`) |
+| `ATLAS_USER`, `ATLAS_PASSWORD` | Optional HTTP Basic Auth credentials (enables auth middleware when `ATLAS_PASSWORD` is set) |
+
+Optional data layers (phylogeny store, 3D shards, network roles, continent network, pLDDT stats, PDB directory) are auto-detected at startup and degrade cleanly if omitted.
+
+### 3. Run the server
+
+```bash
+# Foreground on http://localhost:8095/
+./scripts/run_atlas.sh
+
+# Background (logs in logs/atlas_8095.log, PID in logs/atlas.pid)
+./scripts/run_atlas.sh --bg
+./scripts/run_atlas.sh --stop
+
+# Or run uvicorn/FastAPI directly
+python3 server.py --host 0.0.0.0 --port 8095
+```
+
+To expose a temporary password-protected HTTPS preview via Cloudflare Quick Tunnel:
+
+```bash
+./scripts/share_private.sh
+```
+
+## Verification
+
+Run the end-to-end FastAPI test suite (in-process via `TestClient`, no open port required):
+
+```bash
+python3 tests/test_atlas.py
+# Or skip writing a JSON receipt into logs/:
+ATLAS_TEST_NO_RECEIPT=1 python3 tests/test_atlas.py
+```
+
+Optional Playwright browser smoke and cold/warm boot benchmarks live in `tests/browser/`:
+
+```bash
+cd tests/browser && npm install
+node smoke.mjs http://127.0.0.1:8095 /tmp/atlas_shots
+node boot_perf.mjs http://127.0.0.1:8095 /tmp/atlas_shots
+```
+
+## Site data-preparation tools
+
+- **`graph_metrics.py`**: Computes `network_roles_p_u8.bin`, `network_roles_summary.json`, and `continent_network.json`, and provides runtime ego-graph construction for `server.py`.
+  ```bash
+  python3 graph_metrics.py build --atlas "$AFDB_ATLAS_DIR"
+  ```
+- **`meta_index.py`**: Builds/updates `protein_meta.sqlite` (SQLite + FTS5) from scanned PDB titles and enriches `continent_annotations.json` with whole-continent taxonomy statistics.
+  ```bash
+  python3 meta_index.py ingest pdb_titles_2m.tsv --atlas-dir "$AFDB_ATLAS_DIR"
+  python3 meta_index.py enrich-continents --atlas-dir "$AFDB_ATLAS_DIR"
+  ```
+- **`tools/build_pdb_titles.cpp`**: Multithreaded C++17 inode-order PDB header scanner (reads only the first 2 KB per PDB file).
+  ```bash
+  make scan_pdb_titles
+  ./bin/scan_pdb_titles --out pdb_titles_2m.tsv --meta "$AFDB_META" --pdb-dir "$AFDB_PDB_DIR"
+  ```
+- **`tools/annotate_atlas_continents.py`**: Empirically profiles the 16 spectral continents (length, pLDDT, secondary structure, PDB header terms) and writes `continent_annotations.json`.
+
+## Repository layout
+
+```text
+.
+├── server.py                      # FastAPI server, binary wire buffers, grid picking, 3D superposition
+├── phylo_store.py                 # Structural families, placements, profiles, logos, discovery feeds
+├── atlas_export_reader.py         # Self-contained O(1) reader for zstd+msgpack family exports
+├── meta_index.py                  # Taxonomy arrays, SQLite FTS5 cache, UniProt fallback
+├── graph_metrics.py               # Participation coefficient, continent network, 2-hop ego graphs
+├── static/                        # WebGL2 + Canvas2D frontend (index.html, app.js, style.css)
+├── tools/                         # Continent annotator & C++ PDB header title scanner
+├── scripts/                       # Local launch, private tunnel share, and HPC array sync scripts
+├── tests/                         # FastAPI end-to-end test suite & Playwright browser checks
+├── DESIGN_ADVICE.md               # Visual & rendering design notes
+├── Makefile
+├── pyproject.toml
+├── requirements.txt
+└── LICENSE
+```
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

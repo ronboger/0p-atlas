@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Runtime caches, logs, local builds, secrets
+cache/
+logs/
+bin/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.env
+
+# Browser test artifacts
+tests/browser/node_modules/
+tests/browser/profile_*/
+tests/browser/shots/
+
+# OS / editors
+.DS_Store
+*.swp
+*.swo
