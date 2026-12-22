@@ -1981,7 +1981,7 @@ self.onmessage = async (e) => {
     ['U2UMQ6', 'AsCas12a', 'AsCas12a (U2UMQ6) — open Shared Domains to see TnpB, RuvC, and Ydc2 homologs'],
     ['Q99ZW2', 'SpCas9', 'SpCas9 (Q99ZW2) — 3D Homolog MSA & standalone HNH / PAM-interacting domains'],
     ['A0A7C5SD50', 'Cas13an13', 'Cas13an13 (A0A7C5SD50) — ancestral Type VI RNase (Yoon et al., Science 2024)'],
-    ['C9SE96', 'AROM fusion', 'Pentafunctional AROM polypeptide (C9SE96) — classic 5-enzyme fusion'],
+    ['A0A7X9E5P7', 'Carbonic anhydrase', 'Carbonic anhydrase (A0A7X9E5P7) — Bacteria + Eukaryota enzyme family #3070'],
   ];
   const TREE_SOURCES = [['joint_ml', 'Structure + Seq ML'], ['struct_ml', 'Structure ML'], ['struct_dist', '3D Distance']];
   const phylo = {
