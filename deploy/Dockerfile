@@ -2,7 +2,7 @@ FROM python:3.12-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY tools/fast_star_msa.c tools/build_pdb_titles.cpp ./tools/
-RUN mkdir bin && gcc -O3 -fPIC -shared -o bin/libfast_star_msa.so tools/fast_star_msa.c && \
+RUN mkdir bin && gcc -O3 -fPIC -shared -o bin/libfast_star_msa.so tools/fast_star_msa.c -lm && \
     g++ -O3 -std=c++17 -pthread -o bin/scan_pdb_titles tools/build_pdb_titles.cpp
 
 FROM python:3.12-slim
