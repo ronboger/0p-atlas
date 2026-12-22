@@ -56,15 +56,19 @@ canvas#overlay { pointer-events: none; }
   pointer-events: none; z-index: 20; }
 #hud > * { pointer-events: auto; }
 .brand {
-  display: flex; flex-direction: column; line-height: 1.15;
-  padding: 6px 12px; border: 1px solid var(--line); border-radius: 10px;
+  display: flex; flex-direction: column; gap: 1px; line-height: 1.15; max-height: 44px; overflow: hidden;
+  padding: 5px 12px; border: 1px solid var(--line); border-radius: 10px;
   background: var(--glass);
   /* A second glass layer keeps the subtitle legible over the brightest parts of the map. */
   background-image: linear-gradient(var(--glass), var(--glass));
   backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
 }
-.brand .title { font-size: 15px; font-weight: 600; letter-spacing: .02em; }
+.brand-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.brand .title { flex: none; font-size: 15px; font-weight: 600; letter-spacing: .02em; }
 .brand .sub { font-size: 11px; color: color-mix(in srgb, var(--fg) 72%, var(--muted)); }
+#hud-tagline { min-width: 0; padding-left: 8px; border-left: 1px solid var(--line);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#hud-count { white-space: nowrap; }
 .search-wrap { margin-left: auto; position: relative; width: 340px; min-width: 0; }
 #search { width: 100%; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--glass); color: var(--fg); font: 12px var(--sans); outline: none;
@@ -111,11 +115,11 @@ canvas#overlay { pointer-events: none; }
 #progress-bar { height: 100%; width: 0; background: linear-gradient(90deg, transparent, var(--accent)); transition: width .15s, opacity .6s; }
 
 /* ---------- drawer ---------- */
-#drawer { position: fixed; top: 62px; left: 14px; max-height: min(73dvh, calc(100dvh - 132px));
+#drawer { position: fixed; top: 72px; left: 14px; max-height: calc(100dvh - 90px);
   width: min(var(--drawer-w), calc(100vw - 28px)); overflow-y: auto; padding: 6px 12px 14px;
   z-index: 18; transition: transform .35s cubic-bezier(.2,.8,.2,1), opacity .35s; scrollbar-width: thin; }
 body.drawer-closed #drawer { transform: translateX(calc(-100% - 30px)); opacity: 0; pointer-events: none; }
-#drawer section { padding: 12px 0; border-bottom: 1px solid var(--line); }
+#drawer section { padding: 9px 0; border-bottom: 1px solid var(--line); }
 #drawer section:last-child { border-bottom: 0; }
 #drawer h3 { margin: 0 0 8px; font-size: 10.5px; letter-spacing: .12em; text-transform: uppercase; font-weight: 600; color: var(--muted); }
 #drawer h3 .muted { text-transform: none; letter-spacing: 0; opacity: .7; }
@@ -148,13 +152,15 @@ input[type=range]::-moz-range-track { height: 2px; background: var(--line); }
 input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; border-radius: 50%; margin-top: -5px;
   background: var(--fg); border: 0; box-shadow: 0 0 0 3px var(--glass-strong); }
 input[type=range]::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--fg); border: 0; }
-#clusters { display: grid; gap: 2px; }
+#clusters { display: grid; gap: 2px; max-height: min(250px, 32dvh); overflow-y: auto;
+  scrollbar-width: thin; padding-right: 4px; }
 .cl { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 6px;
-  padding: 4px; border: 0; border-radius: 7px; background: transparent; color: var(--fg);
-  cursor: pointer; font: 500 11.5px/1.25 var(--sans); text-align: left; }
+  padding: 3px 5px; border: 0; border-radius: 7px; background: transparent; color: var(--fg);
+  cursor: pointer; font: 500 11.5px/1.25 var(--sans); text-align: left; white-space: nowrap; }
 .cl:hover { background: var(--line); }
 .cl.on { background: var(--line); box-shadow: inset 0 0 0 1px var(--accent); }
 .cl:disabled { opacity: .45; cursor: default; }
+.cl .cl-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cont-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; vertical-align: 1px; }
 .cl .arch { color: var(--muted); font-size: 10.5px; }
 .cl .n { min-width: 4ch; grid-column: 4; color: var(--muted); font: 10.5px var(--mono); text-align: right; }
@@ -170,7 +176,7 @@ input[type=range]::-moz-range-thumb { width: 12px; height: 12px; border-radius: 
 .keys { width: 100%; margin-top: 4px; }
 
 /* ---------- detail panel ---------- */
-#detail { position: fixed; top: 62px; right: 14px; bottom: 70px; width: min(380px, calc(100vw - 28px));
+#detail { position: fixed; top: 72px; right: 14px; bottom: 70px; width: min(380px, calc(100vw - 28px));
   overflow-y: auto; padding: 12px 14px; z-index: 18; scrollbar-width: thin;
   background: var(--glass-strong); animation: slidein .35s cubic-bezier(.2,.8,.2,1); }
 @keyframes slidein { from { transform: translateX(30px); opacity: 0; } }
@@ -285,6 +291,7 @@ input[type=range]::-moz-range-thumb { width: 12px; height: 12px; border-radius: 
   :root { --drawer-w: 252px; }
   #views button { padding: 6px 8px; font-size: 11px; }
   #drawer-toggle { flex: none; }
+  #drawer { max-height: calc(100dvh - 132px); }
   .brand { min-width: 0; }
   .brand .title, .brand .sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .search-wrap { width: clamp(150px, 52vw, 340px); }
@@ -702,9 +709,10 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .deep-map-card { padding: 12px 14px; }
 .deep-map-key { display: flex; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
 .deep-map-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
-.deep-map-axis { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin: 6px 0 4px 212px; padding-right: 118px; }
-.deep-map-list { display: flex; flex-direction: column; gap: 3px; max-height: 290px; overflow-y: auto; padding-right: 2px; }
-.deep-map-row { display: grid; grid-template-columns: 204px 1fr 112px; align-items: center; gap: 8px; width: 100%; padding: 4px 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--fg); text-align: left; cursor: pointer; font: inherit; font-size: 11.5px; }
+.deep-map-explainer { margin: 4px 0 6px; line-height: 1.4; }
+.deep-map-axis { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin: 4px 0 4px 212px; padding-right: 178px; }
+.deep-map-list { display: flex; flex-direction: column; gap: 2px; max-height: 580px; overflow-y: auto; padding-right: 2px; }
+.deep-map-row { display: grid; grid-template-columns: 204px 1fr 172px; align-items: center; gap: 8px; width: 100%; padding: 3px 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--fg); text-align: left; cursor: pointer; font: inherit; font-size: 11.5px; }
 .deep-map-row:hover { background: var(--hover, rgba(255,255,255,.06)); border-color: var(--line, rgba(255,255,255,.14)); }
 .deep-map-id { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .deep-map-track { position: relative; height: 10px; border-radius: 5px; background: rgba(128,128,128,.18); overflow: hidden; }
@@ -743,7 +751,7 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .about-links { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line, rgba(255, 255, 255, .12)); font-size: 12.5px; }
 .about-links a { color: var(--accent, #60a5fa); text-decoration: none; }
 .about-links a:hover { text-decoration: underline; }
-@media (max-width: 720px) { #hud-tagline { display: none; } }
+@media (width < 720px) { #hud-tagline { display: none; } }
 
 /* Phylogeny Try-an-example pills */
 .phylo-examples { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 6px 0 2px; }

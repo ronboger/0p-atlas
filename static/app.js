@@ -1770,9 +1770,11 @@ self.onmessage = async (e) => {
   function renderClusters() {
     $('clusters').innerHTML = S.stats.clusters.map((c) => {
       const a = S.continents.get(c.id), selected = S.spot === c.id;
+      const name = contName(c.id), summary = contSummary(c.id);
+      const fullTitle = summary ? `${name} — ${summary}` : name;
       return `<button class="cl${selected ? ' on' : ''}" data-c="${c.id}" aria-pressed="${selected}" ${c.n ? '' : 'disabled'}
-        title="${esc(contSummary(c.id) || contName(c.id))}">
-        ${contDot(c.id)}<span class="cl-name">${esc(contName(c.id))}</span>
+        title="${esc(fullTitle)}">
+        ${contDot(c.id)}<span class="cl-name">${esc(name)}</span>
         ${a?.arch_class ? `<span class="arch" aria-label="${esc(a.arch_class)}">${esc(ARCH_TAG[a.arch_class] || a.arch_class)}</span>` : ''}
         <span class="n">${a?.stats.pct != null ? fixed(a.stats.pct, 1, '%') : kfmt(c.n)}</span></button>`;
     }).join('');
@@ -1980,10 +1982,10 @@ self.onmessage = async (e) => {
   const PHYLO_FEED_API_KIND = { dark: 'novel' };
   const phyloFeedApiKind = (kind) => PHYLO_FEED_API_KIND[kind] || kind;
   const PHYLO_EXAMPLES = [
-    ['U2UMQ6', 'AsCas12a', 'AsCas12a (U2UMQ6) — open Shared Domains to see TnpB, RuvC, and Ydc2 homologs'],
-    ['Q99ZW2', 'SpCas9', 'SpCas9 (Q99ZW2) — 3D Homolog MSA & standalone HNH / PAM-interacting domains'],
-    ['A0A7C5SD50', 'Cas13an13', 'Cas13an13 (A0A7C5SD50) — ancestral Type VI RNase (Yoon et al., Science 2024)'],
-    ['A0A3D4F8Q1', 'Protein kinase', 'Protein kinase (A0A3D4F8Q1) — family 4 · 545 members across domains with a rich Structure+Seq ML tree & conservation logo'],
+    ['U2UMQ6', 'AsCas12a · Deep MSA', 'AsCas12a (U2UMQ6) — Deep Shared Domains MSA recovering TnpB (IS605 OrfB / IS891), Cas12f, and RuvC resolvases', 'deep'],
+    ['A0A7C5SD50', 'Cas13an13', 'Cas13an13 (A0A7C5SD50) — ancestral Type VI RNase bridging Cas13a, HEPN, and Abi relatives (Yoon et al., Science 2024)', 'auto'],
+    ['A0A3D4F8Q1', 'Protein kinase', 'Protein kinase (A0A3D4F8Q1) — 545-member family with Structure + Seq ML tree & conservation logo', 'auto'],
+    ['A0A7X9E5P7', 'Carbonic anhydrase', 'Carbonic anhydrase (A0A7X9E5P7) — Bacteria + Eukaryota enzyme family #3070', 'auto'],
   ];
   const TREE_METHOD_DESCRIPTIONS = {
     joint_ml: 'Maximum-likelihood tree using both 3D structure and amino-acid sequence — best balance of deep fold and fine divergence.',
@@ -2042,12 +2044,12 @@ self.onmessage = async (e) => {
   function renderPhyloExamples() {
     const box = $('phylo-examples');
     if (!box || box.childElementCount) return;
-    box.innerHTML = `<span class="tiny muted">Try:</span>` + PHYLO_EXAMPLES.map(([acc, label, tip]) =>
-      `<button type="button" class="phylo-example-pill" data-example-acc="${acc}" title="${esc(tip)}">${esc(label)}</button>`
+    box.innerHTML = `<span class="tiny muted">Try:</span>` + PHYLO_EXAMPLES.map(([acc, label, tip, mode]) =>
+      `<button type="button" class="phylo-example-pill" data-example-acc="${acc}" data-example-mode="${mode || 'auto'}" title="${esc(tip)}">${esc(label)}</button>`
     ).join('');
     box.onclick = (e) => {
       const btn = e.target.closest('[data-example-acc]');
-      if (btn) openProteinPhylo(btn.dataset.exampleAcc);
+      if (btn) openProteinPhylo(btn.dataset.exampleAcc, null, btn.dataset.exampleMode === 'deep' ? 'deep' : null);
     };
   }
   function initPhyloWorkspace() {
@@ -2200,12 +2202,12 @@ self.onmessage = async (e) => {
     chip.textContent = `Opened from Fold Map: ${protein.uniprot}${name ? ' · ' + name : ''}`;
     head.insertBefore(chip, $('phylo-search'));
   }
-  function openProteinPhylo(query, fromMap = null) {
+  function openProteinPhylo(query, fromMap = null, preferMode = null) {
     setView(3);
     phylo.feedActive = false;
     renderPhyloFeeds();
     setPhyloMapChip(fromMap);
-    loadPhyloSelection(`protein/${encodeURIComponent(query)}`, true);
+    loadPhyloSelection(`protein/${encodeURIComponent(query)}`, true, null, preferMode);
   }
   function selectPhyloCard(fid) {
     phylo.feedActive = true;
@@ -2223,19 +2225,26 @@ self.onmessage = async (e) => {
     const params = highlight == null ? '' : `?highlight=${encodeURIComponent(highlight)}`;
     loadPhyloSelection(`family/${encodeURIComponent(fid)}${params}`, false, context);
   }
-  async function loadPhyloSelection(path, protein, context = null) {
+  async function loadPhyloSelection(path, protein, context = null, preferMode = null) {
     phylo.familyRequest?.abort();
     const request = new AbortController();
     phylo.familyRequest = request;
-    phyloMessage(protein ? 'Finding structural families for this protein…' : 'Loading tree and alignment…');
+    phyloMessage(protein ? (preferMode === 'deep' ? 'Computing deep Shared Domains MSA & trees…' : 'Finding structural families for this protein…') : 'Loading tree and alignment…');
     try {
+      const deepPromise = (protein && preferMode === 'deep' && path.startsWith('protein/'))
+        ? phyloFetch(`deep/${path.slice('protein/'.length)}`, request.signal).catch(() => null)
+        : null;
       const response = await phyloFetch(path, request.signal);
       if (request.signal.aborted) return;
       if (protein) {
+        const deepResp = deepPromise ? await deepPromise : null;
+        if (request.signal.aborted) return;
         phylo.context = { protein: response.protein, summary: response.phylo,
-          family: response.family, neighborhood: response.neighborhood, deep: null };
-        phylo.family = response.default_mode === 'neighborhood' && response.neighborhood
-          ? response.neighborhood : response.family;
+          family: response.family, neighborhood: response.neighborhood, deep: deepResp };
+        phylo.family = (preferMode === 'deep' && deepResp)
+          ? deepResp
+          : (response.default_mode === 'neighborhood' && response.neighborhood
+            ? response.neighborhood : response.family);
       } else {
         phylo.context = context;
         phylo.family = response;
@@ -2338,7 +2347,7 @@ self.onmessage = async (e) => {
     const Lq = Math.max(1, qRow?.L || f.msa_tracks?.msa_width || 1);
     if (!rows.length) return '';
     const sorted = [...rows].sort((a, b) => (a.blocks[0].q_start - b.blocks[0].q_start) || (b.blocks.reduce((s, x) => s + x.n_aligned, 0) - a.blocks.reduce((s, x) => s + x.n_aligned, 0)));
-    const roleLabel = { compact_domain: 'Compact', larger_host: 'Host', distant_homolog: 'Distant' };
+    const roleLabel = { compact_domain: 'Shorter', larger_host: 'Larger', distant_homolog: 'Similar length' };
     const htmlRows = sorted.map((r) => {
       const blocks = r.blocks;
       const spanLo = blocks[0].q_start, spanHi = blocks[blocks.length - 1].q_end;
@@ -2351,26 +2360,27 @@ self.onmessage = async (e) => {
       }).join('');
       const tmBest = r.role === 'compact_domain' ? r.tm_t : r.role === 'larger_host' ? r.tm_q : Math.max(r.tm_q || 0, r.tm_t || 0);
       const tmText = Number.isFinite(tmBest) ? `TM ${tmBest.toFixed(2)}` : 'Placement';
+      const lenText = Number.isFinite(r.L) ? `${fmt(r.L)} aa` : '';
       const spans = blocks.map((b) => `${b.q_start}–${b.q_end}`).join(', ');
       const tip = `${r.uniprot} (${r.L} aa) · ${r.title || 'Uncharacterized'} · aligned on query aa ${spans} · TM q/t ${phyloNumber(r.tm_q)}/${phyloNumber(r.tm_t)} · click to superpose in 3D`;
       return `<button type="button" class="deep-map-row" data-deep-superpose="${esc(r.uniprot)}" title="${esc(tip)}">
         <span class="deep-map-id"><b class="mono">${esc(r.uniprot)}</b> <span class="muted">${esc((r.title || 'Uncharacterized').slice(0, 34))}</span></span>
         <span class="deep-map-track">${conn}${segs}</span>
-        <span class="deep-map-meta mono"><span class="deep-role-tag role-${esc(r.role || 'compact_domain')}">${roleLabel[r.role] || 'Match'}</span> ${tmText}</span>
+        <span class="deep-map-meta mono"><span class="deep-role-tag role-${esc(r.role || 'compact_domain')}">${roleLabel[r.role] || 'Match'}</span> ${lenText ? `${lenText} · ` : ''}${tmText}</span>
       </button>`;
     }).join('');
     return `<section class="phylo-arch deep-map-card" aria-label="Shared domain coverage map">
       <div class="phylo-arch-head">
         <strong>Where ${fmt(rows.length)} structural relatives align on ${esc(f.query_uniprot || 'query')}</strong>
         <span class="deep-map-key">
-          <span><i class="deep-map-dot role-compact_domain"></i>Shorter domain</span>
-          <span><i class="deep-map-dot role-larger_host"></i>Larger fusion host</span>
-          <span><i class="deep-map-dot role-distant_homolog"></i>Distant homolog</span>
+          <span><i class="deep-map-dot role-compact_domain"></i>Shorter (&lt;75% length)</span>
+          <span><i class="deep-map-dot role-larger_host"></i>Larger (&gt;135% length)</span>
+          <span><i class="deep-map-dot role-distant_homolog"></i>Similar length</span>
         </span>
       </div>
+      <div class="tiny muted deep-map-explainer">Each bar maps to the exact residue columns in the Structural MSA below (thin grey lines bridge split domains across insertions). Click any row to superpose in 3D.</div>
       <div class="deep-map-axis mono"><span>1 aa</span><span>${fmt(Math.round(Lq / 2))} aa</span><span>${fmt(Lq)} aa</span></div>
       <div class="deep-map-list">${htmlRows}</div>
-      <div class="tiny muted deep-map-hint">Click any protein to superpose its 3D structure against ${esc(f.query_uniprot || 'query')}.</div>
     </section>`;
   }
   function renderDeepProvenance({ caveat, retrieval }) {
@@ -2901,9 +2911,9 @@ self.onmessage = async (e) => {
   function renderDeepMsaLabel(row, queryLength) {
     const roles = {
       query: 'Query',
-      compact_domain: 'Compact',
-      larger_host: 'Larger host',
-      distant_homolog: 'Distant',
+      compact_domain: 'Shorter',
+      larger_host: 'Larger',
+      distant_homolog: 'Similar length',
     };
     const role = Object.hasOwn(roles, row.role) ? row.role : row.is_query ? 'query' : 'distant_homolog';
     const direction = { outgoing: 'out', incoming: 'in' }[row.direction] ?? row.direction ?? '—';
