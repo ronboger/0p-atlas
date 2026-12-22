@@ -47,7 +47,11 @@ Optional data layers (phylogeny store, 3D shards, network roles, continent netwo
 
 Leave `ATLAS_WORKBENCH_URL` unset for a standalone atlas. A configured workbench must accept `?add=1` to open its protein input, `?view=roles&list=1&basis=supported&screen=distinct` to browse proteins with distinct regions, and `?q=<accession>&panel=regions` to choose a region. Links open on demand. The workbench handles files, searches and its own grouping of proteins. Only the accession or view settings travel in the link.
 
+When a query range is selected, the workbench link also includes `range=<start>-<end>` in one-based inclusive query coordinates. The workbench should open with the range selected and wait for the user to start the search.
+
 The pair inspector uses fresh full-chain fits by default. **Check all** loads only the selected protein’s listed neighbors, with up to two requests at once. Stopping prevents new fits from starting. Failed fits are excluded from the count and can be retried.
+
+From the alignment, **Check 3D distances** uses the displayed residue pairs. Once all hits paired at the selected site have been fitted (at least two), show their distances across the query without refitting. The same hits count at every column, including gaps. A shared stretch has at least three consecutive query positions where every fitted Cα distance returned by the server is below 5 Å. Range identity counts identical residues over aligned pairs only, with X treated as a mismatch. These are descriptive measures. Shared links restore the pin and range. The checked fits stay local to the current protein in the tab.
 
 A deployment that already has matching 0p paths can opt in by returning `"graph_paths": true` on the protein response and serving `GET /api/graph-paths/{accession}`. Return `{ "query": "Q", "hits": [{ "uniprot": "H", "pairs": [[0, 2], [2, 3], [3, 4]] }] }` with the same query, sequences and exact neighbor set as the protein endpoint. Indices are zero-based and strictly increasing on both chains. The browser validates the set, uses the stored pairs for residue counts, and sends a selected path to the existing fixed-pair endpoint for display. The default server requires no additional files or service.
 

@@ -87,7 +87,12 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       } else if (list.mode!=='full') parts.push(list.mode);
     }
     const hash='#'+parts.join('/');
-    if (hash!==location.hash) history[push?'pushState':'replaceState'](null,'',location.pathname+location.search+hash);
+    // Use a local lookup key, never serialize coordinates or trigger fits from a link.
+    const atlasFits=q.profile?.key;
+    if (hash!==location.hash || atlasFits!==history.state?.atlasFits) {
+      const state={...history.state,atlasFits};
+      history[push && hash!==location.hash?'pushState':'replaceState'](state,'',location.pathname+location.search+hash);
+    }
   }
   function page(name) {
     if (S.inspectionPage==='family') {
@@ -123,7 +128,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   }
   function map(save=true) {
     const was=S.inspectionPage;
-    if (q) q.domain=q.projected=q.returnMSA=q.interval=null;
+    if (q) q.domain=q.projected=q.returnMSA=q.interval=q.profile=null;
     page('');
     if (save) writeRoute();
     if (q && was) $(was==='pair'?'inspect-pairs':'inspect-family').focus({preventScroll:true});
@@ -177,6 +182,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
 
   function restore(route) {
     if (!q) return;
+    q.profile=null;
     q.projected=null;
     if (!route) {map(false);return;}
     const i=byId(q,route.target), [token,range]=String(route.position).split(':'), pos=Number(token);
@@ -187,6 +193,8 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     q.mode=route.method==='graph' && q.p.graph_paths?'graph':'full';
     q.domain=/^(domains|multiple|dom_[1-9]\d*)$/.test(route.method) ? route.method : '';
     const mapped=route.method==='msa' || !!q.domain;
+    const saved=q.profiles?.get(history.state?.atlasFits);
+    if (saved && saved.scope===q.domain && (route.panel==='family' || mapped)) q.profile=saved;
     q.returnMSA=mapped && route.panel==='family' && route.target!=='-' ? route.target : null;
     if (route.panel==='pair' && mapped) {
       family(false,route.target);
@@ -270,7 +278,16 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const ready=measured.length;
     if (document.activeElement===checkDistances && ready===paired.length) $('hit-heading').focus({preventScroll:true});
     checkDistances.hidden=!paired.length || ready===paired.length;
+    $('show-profile').hidden=!!checking || ready<2 || ready!==paired.length;
+    if (paired.length) {
+      const site=aa(q.ca.seq,q.pin);
+      $('show-profile').textContent='Show '+paired.length+' fits at '+site+' on alignment →';
+      $('show-profile').title='Show distances for every hit paired at '+site+', including filtered rows';
+    }
     checkDistances.textContent=checking?'Stop':ready?'Check remaining distances':'Check 3D distances';
+    if (!checking && $('filter-hits').value.trim() && paired.length) {
+      checkDistances.textContent='Check distances for all '+paired.length+' paired hits';
+    }
     text('check-progress',checking ? ready+' of '+paired.length+' fitted' :
       ready===paired.length && ready ? measured.filter(d=>d<5).length+' of '+ready+' site Cα distances under 5 Å' :
       list?.failed ? ready+' of '+paired.length+' fitted. Some fits are unavailable.' : '');
@@ -305,6 +322,28 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     await Promise.all([load(),load()]);
     if (current()) { checking=null; updateDistances(); }
   };
+  // Keep the set of fitted hits fixed at the original site. Other points on
+  // the profile must have the same denominator, even if some rows have gaps.
+  $('show-profile').onclick=()=>{
+    const list=q.projected, fits=new Map();
+    for (const h of list.hits) {
+      if (h.target_index[q.pin]<0) continue;
+      const d=q.distances.get(list.mode+'/'+h.uniprot);
+      if (!Number.isFinite(d?.[q.pin])) return;
+      fits.set(h.uniprot,d);
+    }
+    if (fits.size<2) return;
+    const scope=q.domain || '', anchor=aa(q.ca.seq,q.pin);
+    const key=[q.p.uniprot,scope,anchor].join('/');
+    q.profile={fits,anchor,scope,key};
+    q.profiles ||= new Map();
+    q.profiles.set(key,q.profile);
+    family(false);
+  };
+  $('clear-profile').onclick=()=>{
+    q.profile=null;
+    family(false);
+  };
   function choose(pairedOnly=false) {
     const counts=partnerSummary(), show=!!(counts?.complete && q.ca);
     const subject = q.pin!=null && q.ca ? aa(q.ca.seq,q.pin) : label(q.p);
@@ -313,7 +352,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     $('partner-filter').hidden=!show || !!q.projected && counts.paired===counts.total;
     $('only-partners').checked=show && pairedOnly && counts.paired>0;
     if (show) {
-      const source=q.projected?'neighbors':q.mode==='graph'?'stored 0p alignments':'full-chain fits';
+      const source=q.projected?(q.domain?'domain hits':'neighbors'):q.mode==='graph'?'stored 0p alignments':'full-chain fits';
       $('partner-filter').querySelector('span').textContent='Hits paired at '+aa(q.ca.seq,q.pin)+' · '+counts.paired+' of '+counts.total+' '+source;
       $('only-partners').disabled=counts.paired===0;
     }
@@ -434,7 +473,12 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
           j.pairs.length!==j.pair_dist.length || !j.query_frame) throw Error('Inconsistent pair');
       const a=buildMap(j.a.L,j.pairs,0), b=buildMap(j.b.L,j.pairs,1);
       const d=new Float32Array(j.a.L).fill(NaN);
-      j.pairs.forEach(([i,k],p)=>{if (a[i]!==k || b[k]!==i) throw Error('Inconsistent residue mapping'); d[i]=j.pair_dist[p];});
+      j.pairs.forEach(([i,k],p)=>{
+        if (a[i]!==k || b[k]!==i) throw Error('Inconsistent residue mapping');
+        const value=j.pair_dist[p];
+        if (!Number.isFinite(value) || value<0) throw Error('Invalid residue distance');
+        d[i]=value;
+      });
       if (mode!=='full' && a.some((target,i)=>target!==ctx.maps.get(key)[i])) {
         throw Error('The fit changed the supplied residue pairs');
       }
@@ -836,6 +880,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (!q || (S.inspectionPage === 'family' && push && scope === q.domain)) return;
     const ctx = q, deep = !!scope, switching = scope !== (ctx.domain || '');
     if (switching) {
+      ctx.profile = null;
       if (!ctx.domain) ctx.previousMSA = ctx.returnMSA;
       ctx.returnMSA = deep ? null : ctx.previousMSA;
     }
@@ -902,11 +947,13 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
         $('back-match').title = 'Compare with the first structural neighbor';
         writeRoute();
       }
+      // A fresh full-chain fit would not represent the highlighted alignment.
+      if (ctx.profile && !ctx.returnMSA) $('back-match').hidden = true;
       if (list) {
         for (const h of list.hits) ctx.maps.set(list.mode + '/' + h.uniprot, h.target_index);
       }
       const n = alignment.open({
-        data, query, chain, hit, state, pin:ctx.pin, interval:ctx.interval,
+        data, query, chain, hit, state, pin:ctx.pin, interval:ctx.interval, profile:ctx.profile,
         pinSite(pos, interval) {
           if (deep && pos !== ctx.pin) closeAnalysis();
           ctx.interval = interval;
@@ -961,6 +1008,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     }
     if (closeAnalysis(true)) return true;
     if (S.inspectionPage==='family' && alignment.clearInterval()) return true;
+    if (S.inspectionPage==='family' && q?.profile) { $('clear-profile').click();return true; }
     if (S.inspectionPage==='pair' && q?.interval && q.fit) {
       q.interval=null; q.focusWindow=false; focusWindow(); renderSite(); writeRoute();
       return true;

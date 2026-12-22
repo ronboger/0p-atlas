@@ -247,6 +247,47 @@ try {
   await contains('#family-site', 'W39');
   await contains('#clear-interval', '24–54');
   assert.match(page.url(), /#A0A2U1S336\/family\/-\/39:24-54$/);
+  if (await el('#compare-site').isVisible()) {
+    await click('#compare-site');
+    const fits = [], n = await el('#hit-list button').count();
+    page.on('response', r => {
+      if (r.url().includes('/api/superpose/A0A2U1S336/')) fits.push(r);
+    });
+    assert.equal(await el('#show-profile').isVisible(), false);
+    await click('#check-distances');
+    await contains('#check-progress', 'Cα distances');
+    if (n >= 2) {
+      await click('#show-profile');
+      await contains('#clear-profile', n + ' fits at W39');
+      const counts = Array(Number(await el('#family-seqs').getAttribute('aria-colcount'))).fill(0);
+      for (const fit of fits) {
+        const {pairs, pair_dist} = await fit.json();
+        pairs.forEach(([i], k) => { if (pair_dist[k] < 5) counts[i]++; });
+      }
+      const path = await el('#family-overview svg path').getAttribute('d');
+      assert.deepEqual(Array.from(path.matchAll(/V(\d+)H/g), m => Number(m[1])), counts);
+      const close = counts.slice(23,54).reduce((sum,k) => sum + k, 0);
+      await contains('#family-summary', close + '/' + (31 * n));
+      assert.equal(await el('#back-match').isVisible(), false);
+      await el('#family-names button:not(.outside-fit)').first().click();
+      await shown('#pair-evidence');
+      await page.goBack();
+      await shown('#clear-profile');
+      await contains('#family-summary', close + '/' + (31 * n));
+      if (await el('#find-feature').isVisible()) {
+        await click('#find-feature');
+        const length = await el('.msa-line.ref .in-range').count();
+        assert.ok(length >= 3);
+        assert.equal(await el('.msa-line .in-range.close-pair').count(), length * n);
+      }
+      const range = await el('#clear-interval').textContent();
+      await click('#clear-profile');
+      await contains('#overview-label', 'Neighbor coverage');
+      assert.equal(await el('#clear-interval').textContent(), range);
+      assert.equal(await el('.close-pair').count(), 0);
+      assert.equal(fits.length, n, 'Showing a profile must reuse the checked fits');
+    }
+  }
   assert.deepEqual(errors, []);
   console.log('Atlas inspection checks passed');
 } finally {

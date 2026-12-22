@@ -39,7 +39,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
       view.motif = null;
       grid.querySelectorAll('.motif').forEach(cell => cell.classList.remove('motif'));
       $('motif-count').textContent = '';
-      select(row, col, true);
+      const range = view.interval;
+      select(row, col, true, range && col >= range[0] && col <= range[1] ? range : null);
       grid.focus({preventScroll:true});
     };
     return rows;
@@ -87,7 +88,12 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
   }
 
   function rowClass(row) {
-    return row === view.rows[0] ? 'ref' : row.uniprot === view.hit ? 'current-hit' : '';
+    if (row === view.rows[0]) return 'ref';
+    const outside = view.profile && !view.profile.fits.has(row.uniprot);
+    return (row.uniprot === view.hit ? 'current-hit' : '') + (outside ? ' outside-fit' : '');
+  }
+  function outsideLabel() {
+    return 'outside the ' + view.profile.fits.size + ' ' + view.profile.anchor + ' fits';
   }
   function names() {
     $('family-names').replaceChildren(...view.rows.map((row, r) => {
@@ -97,8 +103,10 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
       el.firstChild.textContent = label(row);
       el.lastChild.textContent = row.organism || row.title || '';
       el.title = [row.uniprot, row.title, row.organism].filter(Boolean).join(' · ');
+      const suffix = el.classList.contains('outside-fit') ? ' · ' + outsideLabel() : '';
+      el.title += suffix;
       const identify = () => {
-        $('family-cell').textContent = [row.uniprot, row.organism || row.title].filter(Boolean).join(' · ');
+        $('family-cell').textContent = [row.uniprot, row.organism || row.title].filter(Boolean).join(' · ') + suffix;
       };
       el.onpointerenter = el.onfocus = identify;
       el.onpointerleave = el.onblur = () => {
@@ -106,7 +114,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
         else $('family-cell').textContent = '';
       };
       if (r) {
-        el.setAttribute('aria-label', 'Compare ' + label(view.rows[0]) + ' with ' + row.uniprot);
+        el.setAttribute('aria-label', 'Compare ' + label(view.rows[0]) + ' with ' + row.uniprot + suffix);
         el.onclick = () => view.compare(row);
       }
       return el;
@@ -117,15 +125,45 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
   // establishes the target position. Older snapshots still show the aligned letter.
   function describe(row, pos) {
     const letter = row.seq[pos];
-    if (letter === '-') return 'gap';
+    const profile = view.profile;
     if (row === view.rows[0]) return aa(row.seq, pos);
     const i = row.target_index?.[pos];
-    return Number.isInteger(i) && i >= 0 && i < row.L ? letter + (i + 1) : letter;
+    const name = letter === '-' ? 'gap' :
+      Number.isInteger(i) && i >= 0 && i < row.L ? letter + (i + 1) : letter;
+    if (profile && !profile.fits.has(row.uniprot)) return name + ' · ' + outsideLabel();
+    const distance = profile?.fits.get(row.uniprot)?.[pos];
+    return Number.isFinite(distance) ? name + ' · ' + distance.toFixed(2) + ' Å' : name;
+  }
+  function rangeSummary(output) {
+    // Counts refer to the entire selected rectangle. Never shrink its denominator at gaps.
+    if (view.counted === view.interval) return;
+    const [a,b] = view.counted = view.interval, ref = view.rows[0].seq;
+    const width = b - a + 1, fits = view.profile.fits.size;
+    let close = 0, gaps = 0, identical = 0;
+    for (let i = a; i <= b; i++) close += view.coverage[i];
+    for (const row of view.rows.slice(1)) {
+      if (!view.profile.fits.has(row.uniprot)) continue;
+      for (let i = a; i <= b; i++) {
+        if (row.seq[i] === '-') gaps++;
+        else if (row.seq[i] === ref[i] && ref[i] !== 'X') identical++;
+      }
+    }
+    const total = width * fits, paired = total - gaps;
+    output.textContent = fmt(close) + '/' + fmt(total) + (gaps ? '' : ' pairs') + ' <5 Å' +
+      (gaps ? ' · ' + fmt(gaps) + (gaps === 1 ? ' gap' : ' gaps') : '') +
+      (paired ? ' · ' + (100 * identical / paired).toFixed(1) + '% identical' : '');
+    output.title = width + ' query positions × ' + fits + ' fits at ' + view.profile.anchor +
+      '. Gaps stay in the distance total. ' + fmt(identical) + ' of ' + fmt(paired) +
+      ' aligned pairs have the same amino acid. X never counts as a match.';
   }
   function summary(col) {
+    const output = $('family-summary');
+    if (view.profile && view.interval) return rangeSummary(output);
+    view.counted = null;
     const counts = new Map();
     let n = 0;
     for (const row of view.rows.slice(1)) {
+      if (view.profile && !view.profile.fits.has(row.uniprot)) continue;
       const letter = row.seq[col];
       if (letter === '-') continue;
       counts.set(letter, (counts.get(letter) || 0) + 1);
@@ -133,14 +171,18 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     }
     const distribution = [...counts].sort((a, b) => b[1] - a[1])
       .map(([letter, count]) => count + ' ' + letter);
-    const output = $('family-summary'), ref = view.rows[0].seq[col];
+    const ref = view.rows[0].seq[col];
     const unknown = counts.get('X') || 0, distinct = counts.size - Number(unknown > 0);
     const same = counts.get(ref) || 0;
     output.title = distribution.join(', ');
     const outside = view.span && (col + 1 < view.span[0] || col + 1 > view.span[1]);
-    output.textContent = (outside ? 'Outside ' + view.span.join('–') + ' · ' : '') +
-      n + ' of ' + (view.rows.length - 1) + (view.deep ? ' hits aligned' : ' neighbors aligned') +
-      (n && ref !== 'X' ? ' · ' + same + (same === 1 ? ' retains ' : ' retain ') + ref : '') +
+    const fits = view.profile?.fits.size, gaps = fits ? fits - n : 0;
+    const count = gaps ? view.profile.anchor + ' fits · ' + n + ' of ' + fits + ' paired · ' +
+      view.coverage[col] + ' under 5 Å · ' + gaps + (gaps === 1 ? ' gap' : ' gaps') :
+      fits ? view.coverage[col] + ' of ' + fits + ' under 5 Å' :
+      n + ' of ' + (view.rows.length - 1) + (view.deep ? ' hits aligned' : ' neighbors aligned');
+    output.textContent = (outside ? 'Outside ' + view.span.join('–') + ' · ' : '') + count +
+      (n && !(gaps && n === 1) && ref !== 'X' ? ' · ' + same + (same === 1 ? ' retains ' : ' retain ') + ref : '') +
       (distinct > 1 ? ' · ' + distinct + ' amino acids' : '') + (unknown ? ' · ' + unknown + ' unknown' : '');
   }
   function showCell(row, col) {
@@ -168,8 +210,21 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     const current = pin == null ? -1 : sites.findIndex(entry => entry.col === pin + 1);
     const next = sites.find(entry => pin == null || entry.col > pin + 1) || sites[0];
     const jump = $('find-feature');
-    jump.hidden = !sites.length;
-    if (next) {
+    jump.setAttribute('aria-describedby', view.profile ? 'profile-help' : 'feature-help');
+    jump.hidden = true;
+    if (view.profile && view.runs.length) {
+      const selected = view.runs.findIndex(([a,b]) => a === view.interval?.[0] && b === view.interval?.[1]);
+      const run = selected >= 0 ? view.runs[(selected + 1) % view.runs.length] :
+        view.runs.find(([a,b]) => b >= pin) || view.runs[0];
+      jump.hidden = selected >= 0 && view.runs.length === 1;
+      jump.textContent = (selected >= 0 ? 'Next stretch ' : 'Shared stretch ') + run.map(i=>i+1).join('–') + ' →';
+      jump.title = 'Select consecutive residues under 5 Å in every checked fit';
+      jump.onclick = () => {
+        setIntervalSelection(...run,true);
+        grid.focus({preventScroll:true});
+      };
+    } else if (next) {
+      jump.hidden = false;
       jump.textContent = current < 0 ? 'Similar 3D sites · ' + sites.length + ' →'
         : 'Next 3D site · ' + (current + 1) + ' of ' + sites.length + ' →';
       jump.title = 'Next site with variable amino acids · ' + aa(rows[0].seq, next.col - 1);
@@ -187,7 +242,11 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     const inspect = $('compare-site');
     inspect.hidden = !view.inspect || pin == null || !rows.slice(1).some(row => row.target_index[pin] >= 0);
     if (!inspect.hidden) {
-      inspect.textContent = 'Compare at ' + aa(rows[0].seq, pin) + ' →';
+      const paired = view.profile && rows.slice(1).filter(row => row.target_index[pin] >= 0);
+      const changed = paired && (paired.length !== view.profile.fits.size ||
+        paired.some(row => !view.profile.fits.has(row.uniprot)));
+      const action = changed ? 'Compare ' + (paired.length > 1 ? 'all ' : '') + paired.length + ' at ' : 'Compare at ';
+      inspect.textContent = action + aa(rows[0].seq, pin) + ' →';
       inspect.title = 'See the aligned residues, starting with the lowest sequence identity';
       inspect.onclick = view.inspect;
     }
@@ -333,10 +392,11 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
         cell.setAttribute('aria-label', row.uniprot + ' ' + describe(row, i) +
           (r ? ', query ' + aa(rows[0].seq, i) : ''));
         cell.textContent = row.seq[i];
-        if (r === 0 && view.interval && i >= view.interval[0] && i <= view.interval[1]) cell.classList.add('in-range');
         if (r === 0 && view.motif && i >= view.motif[0] && i < view.motif[1]) cell.classList.add('motif');
         if (row.seq[i] === '-') cell.className = 'gap';
-        else if (r && row.seq[i] === rows[0].seq[i]) cell.className = 'same';
+        else if (r && row.seq[i] !== 'X' && row.seq[i] === rows[0].seq[i]) cell.className = 'same';
+        if (view.profile?.fits.get(row.uniprot)?.[i] < 5) cell.classList.add('close-pair');
+        if ((r === 0 || view.profile) && view.interval && i >= view.interval[0] && i <= view.interval[1]) cell.classList.add('in-range');
         line.append(cell);
       }
       return line;
@@ -367,7 +427,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
       view.interval = interval;
       if (!interval && /^\d+\s*[-–]\s*\d+$/.test(search.value.trim())) search.value = '';
       // Refresh the underline without recreating the grid beneath a pointer.
-      for (const cell of grid.firstChild?.children || []) {
+      const cells = view.profile ? grid.querySelectorAll('[role=gridcell]') : grid.firstChild?.children || [];
+      for (const cell of cells) {
         const i = cell.getAttribute('aria-colindex') - 1;
         cell.classList.toggle('in-range', !!interval && i >= interval[0] && i <= interval[1]);
       }
@@ -551,12 +612,12 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     search.select();
   };
 
-  function open({ data, query, chain, hit, state, pin, interval, pinSite, compare, inspect }) {
+  function open({ data, query, chain, hit, state, pin, interval, profile, pinSite, compare, inspect }) {
     const rows = layout(data, query);
     if (chain && rows[0].seq !== chain.seq) throw Error('The query differs from the structure');
     const length = query.L;
     const cw = 15;
-    const sites = (data.msa_tracks?.invisible_sites || []).filter(s =>
+    const sites = profile ? [] : (data.msa_tracks?.invisible_sites || []).filter(s =>
       Number.isInteger(s?.col) && s.col > 0 && s.col <= length &&
       Number.isFinite(s.cc) && Number.isFinite(s.aa_entropy) && Number.isFinite(s.occ)).sort((a, b) => a.col - b.col);
     $('site-ticks').replaceChildren(...sites.map(entry => {
@@ -564,10 +625,11 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
       tick.style.left = 100 * (entry.col - .5) / length + '%';
       return tick;
     }));
-    view = { rows, length, state, pin, pinSite, compare, inspect, sites, hit, cw, interval, cursor:pin ?? 0, linkRange:null,
+    view = { rows, length, state, pin, pinSite, compare, inspect, sites, hit, cw, interval, profile, cursor:pin ?? 0, linkRange:null,
       deep:data.source === 'deep_3d', span:data.span,
       row:pin === state.last ? clamp(state.row ?? 0, rows.length) : 0 };
     grid.setAttribute('aria-rowcount', rows.length);
+    grid.classList.toggle('distances', !!profile);
     grid.setAttribute('aria-colcount', length);
     scroller.style.setProperty('--members', rows.length);
     scroller.style.setProperty('--track-w', length * cw + 'px');
@@ -577,12 +639,38 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     note.hidden = true;
     names();
     const svg = overview.querySelector('svg');
-    svg.setAttribute('viewBox', '0 0 ' + length + ' ' + Math.max(1, rows.length - 1));
-    const coverage = Array.from({length}, (_, i) => rows.slice(1).reduce((n, row) => n + (row.seq[i] !== '-'), 0));
+    const total = profile ? profile.fits.size : rows.length - 1;
+    $('clear-profile').hidden = !profile;
+    $('overview-label').textContent = profile ? 'Cα under 5 Å' : view.deep ? 'Hit coverage' : 'Neighbor coverage';
+    overview.setAttribute('aria-describedby',profile ? 'profile-help' : 'coverage-help');
+    overview.classList.toggle('distances',!!profile);
+    svg.setAttribute('viewBox', '0 0 ' + length + ' ' + Math.max(1, total));
+    const coverage = view.coverage = Array(length).fill(0);
+    if (profile) {
+      $('clear-profile').textContent = total + ' fits at ' + profile.anchor + ' ×';
+      $('clear-profile').title = 'Return to coverage for all rows';
+      $('clear-profile').setAttribute('aria-label','Clear the ' + total + ' fits at ' + profile.anchor + ' and show coverage');
+      for (const distances of profile.fits.values()) {
+        for (let i=0; i<length; i++) if (distances[i]<5) coverage[i]++;
+      }
+      // A gap has no finite distance, so it always breaks a shared run.
+      view.runs = [];
+      for (let i=0; i<length;) {
+        if (coverage[i]!==total) { i++; continue; }
+        const first=i++;
+        while (i<length && coverage[i]===total) i++;
+        if (i-first>=3) view.runs.push([first,i-1]);
+      }
+    } else {
+      for (const row of rows.slice(1)) {
+        for (let i=0; i<length; i++) if (row.seq[i]!=='-') coverage[i]++;
+      }
+    }
     overview.onpointermove = e => {
       const box = overview.getBoundingClientRect();
       const col = clamp(Math.floor((e.clientX - box.left) / box.width * length), length);
-      overview.title = aa(rows[0].seq, col) + ' · ' + coverage[col] + ' of ' + (rows.length - 1) + ' neighbors aligned';
+      overview.title = aa(rows[0].seq, col) + ' · ' + coverage[col] + ' of ' + total +
+        (profile ? ' under 5 Å' : ' aligned');
     };
     svg.querySelector('path').setAttribute('d', 'M0 0' + coverage.map((n, i) => 'V' + n + 'H' + (i + 1)).join('') + 'V0Z');
     const left = pin === state.last ? state.left ?? 0 : 0;
@@ -597,6 +685,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
   function close() {
     view = null;
     $('interval-status').textContent = '';
+    $('clear-profile').hidden = true;
     $('family-tree').onclick = null;
     $('find-feature').hidden = true;
     $('find-feature').onclick = $('compare-site').onclick = null;
