@@ -448,7 +448,14 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
 #compare-site { color:var(--accent); min-height:34px; white-space:nowrap; }
 .family-focus { flex-wrap:wrap; row-gap:2px; }
 #site-scores { font-variant-numeric:tabular-nums; color:var(--feature); }
-#identity-note { color:var(--muted); font-size:13px; margin-bottom:8px; }
+#identity-note { font-size:13px; }
+.fit-check { display:flex; align-items:center; gap:0 12px; flex-wrap:wrap; color:var(--muted); font-size:13px; }
+.fit-check:has(#identity-note:not([hidden])) { margin-bottom:8px; }
+#check-distances { min-height:32px; }
+#hit-list .hit-row .hit-identity { text-align:right; }
+#hit-list .hit-row .hit-identity .site-distance { display:inline; color:var(--query); font-size:13px; margin-right:9px; }
+#focus-site[aria-pressed=true] { background:var(--bright); }
+.res-track .trace-window { position:absolute; pointer-events:none; height:19px; outline:1px solid currentColor; background:color-mix(in srgb, currentColor 18%, transparent); }
 #hit-list .hit-row .hit-identity { color:var(--fg); font-variant-numeric:tabular-nums; }
 #hit-list .hit-row .hit-identity span { display:block; color:var(--muted); font-size:12px; }
 #hit-list .hit-row .hit-identity strong { font-weight:550; color:var(--accent); }
@@ -456,4 +463,12 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
 @media (max-width:660px) {
   #family-scroll { --row:clamp(23px,calc((100dvh - 435px) / var(--members)),29px); }
   #family-view .family-focus { column-gap:9px; }
+}
+
+#hit-list .hit-identity > strong { display:inline-block; min-width:39px; margin-right:6px; }
+#hit-list .hit-identity > .match-pct { display:inline-block; width:46px; color:var(--fg); font-size:13px; }
+@media (max-width:520px) {
+  #hit-picker { padding:15px; }
+  #hit-picker .hit-row { gap:6px; }
+  #hit-list .hit-row .hit-identity .site-distance { margin-right:5px; }
 }
