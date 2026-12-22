@@ -381,7 +381,7 @@ body:not(.drawer-closed) #legend { left: calc(var(--drawer-w) + 28px); }
 .phylo-view #drawer-toggle { visibility: hidden; }
 #views button[data-view="3"].active { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); }
 #phylo-workspace {
-  position: fixed; inset: 62px 14px 68px; z-index: 22; overflow: hidden;
+  position: fixed; inset: 72px 14px 68px; z-index: 22; overflow: hidden;
   display: grid; grid-template-columns: 300px minmax(0, 1fr);
   background: color-mix(in srgb, var(--phylo-base) 94%, transparent);
 }
@@ -447,8 +447,11 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .phylo-family-card .domain-bar { height: 4px; margin: 3px 0; }
 #phylo-more { margin-top: 9px; width: 100%; }
 #phylo-main { overflow-y: auto; padding: clamp(12px, 1.4vw, 20px); scroll-padding-block-start: 12px; }
-#phylo-main, #phylo-results, #phylo-tree-scroll, #phylo-logo-scroll, .phylo-logo-scroll, .phylo-table-scroll {
+#phylo-main, #phylo-results {
   scrollbar-width: thin; overscroll-behavior: contain;
+}
+#phylo-tree-scroll, #phylo-logo-scroll, .phylo-logo-scroll, .phylo-table-scroll, .deep-map-list {
+  scrollbar-width: thin; overscroll-behavior: auto;
 }
 #phylo-main > * { max-width: 1500px; margin-inline: auto; }
 .phylo-hero { padding: 14px 18px; }
@@ -542,9 +545,10 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .phylo-actions { gap: 4px; }
 .phylo-actions button { padding: 4px 7px; font-size: 11px; }
 #phylo-tree-scroll {
-  max-height: clamp(220px, 53dvh, 590px); overflow: auto; border-block: 1px solid var(--line);
+  max-height: clamp(260px, 58dvh, 640px); overflow: auto; border-block: 1px solid var(--line);
   background: color-mix(in srgb, var(--phylo-base) 56%, var(--phylo-paper));
 }
+#phylo-tree-scroll.phylo-tree-fit { max-height: none; overflow-y: visible; }
 #phylo-tree-scroll svg { display: block; max-width: none; }
 .phylo-axis, .phylo-branches, .phylo-tree-guides, .phylo-lineage { fill: none; stroke: var(--phylo-branch); stroke-width: 1; }
 .phylo-tree-guides { opacity: .35; stroke-dasharray: 2 3; }
@@ -607,7 +611,7 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .phylo-aa-4 { color: var(--phylo-aa-4); }
 .phylo-aa-5 { color: var(--phylo-aa-5); }
 :is(#phylo-logo-scroll, .phylo-logo-scroll) {
-  overflow-x: auto; overflow-y: hidden; padding: 3px 0; margin-bottom: 4px; border: 1px solid var(--line);
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-y: auto; padding: 3px 0; margin-bottom: 4px; border: 1px solid var(--line);
   border-radius: 6px; background: var(--phylo-base); cursor: crosshair;
   scrollbar-color: var(--phylo-branch) var(--phylo-side);
   --phylo-seq-label: 0px;

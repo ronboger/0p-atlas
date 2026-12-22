@@ -2768,6 +2768,7 @@ self.onmessage = async (e) => {
         }
         tree = cache.get(source);
       } catch {
+        scroll.classList.remove('phylo-tree-fit');
         scroll.innerHTML = '<p class="phylo-empty">This tree could not be read. Try another tree source.</p>';
         scale.textContent = '';
         syncControls();
@@ -2798,6 +2799,7 @@ self.onmessage = async (e) => {
         }
         for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
       }
+      scroll.classList.toggle('phylo-tree-fit', leaves.length <= 28);
       const span = phylogram ? max - min || 1 : root.height || 1;
       const coord = (n) => phylogram ? n.distance - min : root.height - n.height;
       const branches = [], guides = [], supports = [];
