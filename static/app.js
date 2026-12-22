@@ -2014,9 +2014,9 @@ self.onmessage = async (e) => {
   const phyloFeedApiKind = (kind) => PHYLO_FEED_API_KIND[kind] || kind;
   const PHYLO_EXAMPLES = [
     ['U2UMQ6', 'AsCas12a · Deep Domains', 'AsCas12a (U2UMQ6) — Deep Domains tree & MSA recovering Cas12f, TnpB (IS605 OrfB / IS891), and RuvC resolvases', 'deep'],
+    ['D3BGR4', 'Class II Fusogens (HAP2)', 'Class II fusogens (D3BGR4) — pan-kingdom tree uniting eukaryotic HAP2 gamete fusogens, Phlebovirus G2 / EFF-1 fusogens, and archaeal Bathyarchaeota Fusexin', 'auto'],
     ['A0A1F7XB69', 'Ribosomal uS13 · LUCA', 'Small ribosomal subunit protein uS13 (A0A1F7XB69) — universal Bacteria + Archaea + Eukaryota LUCA family #464', 'auto'],
     ['A0A3D4F8Q1', 'Protein kinase', 'Protein kinase (A0A3D4F8Q1) — 545-member family with Structure + Seq ML tree & conservation logo', 'auto'],
-    ['A0A7X9E5P7', 'Carbonic anhydrase', 'Carbonic anhydrase (A0A7X9E5P7) — Bacteria + Eukaryota enzyme family #3070', 'auto'],
   ];
   const TREE_METHOD_DESCRIPTIONS = {
     joint_ml: 'Maximum-likelihood tree using both 3D structure and amino-acid sequence — best balance of deep fold and fine divergence.',
