@@ -142,6 +142,35 @@ def test_superpose_preserves_selected_pairs(monkeypatch):
     assert fit(mapping).status_code == 422
 
 
+def test_pair_frame_keeps_query_stationary():
+    """Reconstruct both chains in the centered query frame after a nontrivial fit."""
+    import time
+    import server
+
+    def chain(name, points):
+        return dict(uniprot=name, ca=points, seq='A' * len(points), plddt=np.ones(len(points)),
+                    title='', plddt_source='pdb', coord_source='pdb')
+
+    query = np.array([[9., 5, 4], [10, 5, 4], [10, 6, 4], [11, 6, 4], [11, 6, 5]])
+    target = np.array([[1., 4, -2], [2, 5, -2], [3, 6, -3], [4, 7, -3]])
+    pairs = np.array([[0, 0], [2, 1], [3, 3]])
+    rotation = np.array([[0., -1, 0], [0, 0, 1], [-1, 0, 0]])
+    translation = np.array([6., 2., -4.])
+    fit = server._superposition_result(chain('A', query), chain('B', target), pairs,
+                                       .5, rotation, translation, time.time(), 'test fit')
+    frame = fit['query_frame']
+
+    def restored(side):
+        coords = np.array(fit[side]['ca']).reshape(-1, 3)
+        return (coords - frame['origin']) @ frame['rotation']
+
+    np.testing.assert_allclose(restored('a'), query - query.mean(axis=0), atol=.001)
+    expected = (target - translation) @ rotation - query.mean(axis=0)
+    np.testing.assert_allclose(restored('b'), expected, atol=.001)
+    distances = np.linalg.norm(restored('a')[pairs[:, 0]] - restored('b')[pairs[:, 1]], axis=1)
+    np.testing.assert_allclose(distances, fit['pair_dist'], atol=.006)
+
+
 def test_reverse_csr_wire_format(tmp_path):
     """Exercise the specified byte layout independently of the optional builder."""
     import json

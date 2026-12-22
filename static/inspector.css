@@ -190,3 +190,99 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
   #protein-card .hits-title { margin-top:7px; }
   .protein-actions button { min-height:40px; }
 }
+
+.in-inspector :is(#map-intro,#map-tools,#legend,#drawer-toggle,#detail) { display:none; }
+.in-inspector :is(#gl,#overlay) { visibility:hidden; pointer-events:none; }
+.pair-nav,.pair-nav>div,.chains,.pair-focus,.site-jump,.secondary-actions,.pair-who { display:flex; align-items:center; }
+.pair-nav,.pair-focus { justify-content:space-between; }
+/* Pair and family views use the same header and two bottom destinations as the map. */
+.inspect-page { position:fixed; inset:var(--bar-h) 0 var(--feet); z-index:17; border-bottom:1px solid var(--edge);
+  overscroll-behavior:contain; background:var(--plate); animation:appear .18s ease-out; }
+@keyframes appear { from { opacity:.74; } }
+#pair-view { display:grid; grid-template-columns:minmax(0,1.16fr) minmax(460px,1fr); }
+.pair-left { display:grid; grid-template-rows:auto minmax(0,1fr) auto; min-width:0; padding:14px 24px;
+  background:var(--bg); }
+.pair-who { gap:15px; }
+#pair-back { padding:9px 5px; font-size:17px; font-weight:550; }
+#pair-back:hover { color:var(--accent); }
+#query-meta { color:var(--muted); font-size:12.5px; }
+.chains { gap:8px; justify-content:center; margin-top:8px; }
+.chains button,.site-jump button,.pair-nav button,.pair-focus button,.site-jump input,.secondary-actions button,.secondary-actions a {
+  display:inline-flex; align-items:center; justify-content:center; border-radius:7px; border:1px solid var(--edge); background:var(--input); padding:7px 12px; min-height:36px; font-size:13.5px; line-height:1.3; }
+.chains button { gap:9px; min-height:39px; }
+.chains i { display:block; width:10px; height:10px; background:var(--query); box-shadow:0 0 0 2px var(--input),0 0 0 3px var(--query); border-radius:50%; }
+#chain-b i { background:var(--hit); box-shadow:0 0 0 2px var(--input),0 0 0 3px var(--hit); }
+.chains button[aria-pressed=false] { color:var(--muted); text-decoration:line-through; }
+.chains button[aria-pressed=false] i { opacity:.38; }
+.pair-right { min-width:0; overflow:auto; overscroll-behavior:contain; background:var(--plate); border-left:1px solid var(--edge); padding:clamp(18px,2.25vw,36px); }
+.pair-nav { margin-bottom:clamp(17px,3vh,32px); }
+.pair-nav div { gap:7px; }
+.pair-nav div button { font-size:17px; line-height:1.2; width:42px; height:38px; padding:0; flex-shrink:0; }
+#browse-hits { color:var(--accent); }
+.match-name { margin-bottom:clamp(18px,3.5vh,33px); }
+.match-name p { margin-top:7px; }
+.track-row { display:grid; grid-template-columns:96px minmax(0,1fr) 57px; gap:9px; align-items:center; font:13px var(--mono); height:38px; }
+.track-row b { font-weight:500; }
+.inspect-ui .ref { color:var(--query); }
+.track-row.hit { color:var(--hit); }
+.track-row span { text-align:right; color:var(--fg); }
+.res-track { height:33px; position:relative; display:grid; align-items:center; touch-action:none; border-radius:4px; cursor:crosshair; }
+.res-track svg { display:block; background:var(--track); width:100%; height:12px; border-radius:2px; overflow:hidden; }
+.res-track i { display:block; pointer-events:none; position:absolute; width:2px; margin-left:-1px; background:white; box-shadow:0 0 0 1px #20212a; top:5px; bottom:5px; }
+#coverage-text { margin:7px 0 19px; }
+.pair-focus { gap:10px; border-top:1px solid var(--edge); padding:15px 0 10px; min-height:60px; }
+.pair-focus small { color:var(--accent); font-size:13px; padding-right:7px; }
+.pair-focus small:empty { display:none; }
+.pair-focus strong { font:550 15px var(--mono); }
+.pair-focus button { flex-shrink:0; background:none; border:0; padding-inline:7px; color:var(--muted); }
+.site-jump,.secondary-actions { gap:8px; flex-wrap:wrap; }
+.site-jump label { color:var(--muted); font-size:13px; }
+.site-jump input { width:77px; padding-inline:8px; font:14px var(--mono); background:var(--input); }
+#try-site { border:0; background:none; padding-inline:7px; }
+#site-tip { margin:12px 0 19px; }
+#site-tip button { padding:3px 2px; }
+#fit-details { border-top:1px solid var(--edge); padding:11px 0; }
+#fit-details summary { font-size:14px; padding:7px 0; }
+#fit-details summary:hover { color:var(--accent); }
+#pair-count { float:right; color:var(--muted); }
+#fit-metrics { display:grid; grid-template-columns:1fr auto; gap:6px; margin:0; font-size:13.5px; color:var(--muted); padding:12px 0; }
+#fit-metrics dd { text-align:right; color:var(--fg); font:13.5px var(--mono); margin:0; }
+#fit-details .secondary-actions { padding-top:13px; }
+#pair-links { gap:6px 20px; margin-top:2px; }
+#pair-links :is(button,a) { border:0; background:transparent; color:var(--muted); font-size:13px; padding-inline:0; }
+#pair-links :is(button,a):hover { color:var(--accent); }
+.inspect-ui :is(.chains,.pair-nav,.site-jump,.pair-focus,.secondary-actions) button:not(:disabled):hover, #close-hits:hover { background:var(--bright); }
+@media (max-height:760px) and (min-width:760px) {
+  .pair-right { padding-block:20px; }
+}
+@media (max-width:900px) {
+  #pair-view { grid-template-columns:minmax(0,1fr) minmax(410px,1fr); }
+  .pair-left { padding:11px 12px; }
+  .pair-right { padding:16px; }
+}
+@media (max-width:759px) {
+  #pair-view { grid-template-columns:1fr; grid-auto-rows:max-content; overflow:auto; align-content:start; }
+  .pair-left { grid-template-rows:auto clamp(210px,31dvh,335px) auto; padding:5px 15px 9px; }
+  .pair-right { overflow:visible; border:0; border-top:1px solid var(--edge); padding-top:14px; }
+  .pair-nav { margin-bottom:13px; }
+  .match-name { margin-bottom:13px; }
+  .match-name p { margin-top:5px; }
+  .track-row { height:34px; font-size:12.5px; grid-template-columns:85px minmax(0,1fr) 51px; gap:6px; }
+  #coverage-text { margin:5px 0 9px; }
+  .pair-focus { padding:8px 0; min-height:52px; }
+  .pair-focus strong { font-size:13px; }
+  .pair-focus small,.pair-focus button { font-size:12.5px; }
+  .site-jump { gap:6px; }
+  .site-jump label { font-size:12.5px; }
+  .site-jump input { width:63px; }
+  .site-jump button { padding-inline:10px; }
+  .pair-who { gap:10px; }
+  #query-meta { font-size:11.5px; }
+  .chains button { font-size:13px; }
+}
+@media (max-width:354px) {
+  .pair-left { padding-inline:9px; }
+  .site-jump { flex-wrap:wrap; }
+  .chains { gap:4px; }
+  .chains button { padding-inline:6px; }
+}

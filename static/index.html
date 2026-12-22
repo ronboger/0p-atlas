@@ -62,7 +62,7 @@
         <li><b>Galaxies</b> are groups of proteins with similar sets of structural neighbors. Each group can contain several folds and functions. Select a group to highlight it.</li>
         <li><b>Phylogeny &amp; MSAs</b> shows how proteins in a family are related. Compare which parts of their shapes and amino-acid sequences stay similar across the family.</li>
         <li><b>Neighborhood graph</b> in the protein inspector shows how a protein’s closest matches relate to one another.</li>
-        <li>Use Kingdom to color or filter by domain of life.</li>
+        <li>Click a structure or an alignment track to pin a residue. Change hits to follow the same query site.</li>
         <li>TM-score compares overall fold shape. lDDT compares how well distant parts of the structures line up. Both run from 0 to 1.</li>
       </ul>
     </details>
@@ -189,7 +189,7 @@
       <button data-c="chain">Chain</button>
       <button data-c="dist">Pair distance</button>
     </div>
-    <button id="viewer-focus" class="btn viewer-focus hidden" type="button" aria-pressed="false" title="Only show residue pairs less than 5 Å apart">Aligned core only</button>
+    <button id="viewer-focus" class="btn viewer-focus hidden" type="button" aria-pressed="false" title="Only show residue pairs less than 5 Å apart">Pairs under 5 Å</button>
     <button class="close icon-btn" id="viewer-close" aria-label="Close">×</button>
   </div>
   <div id="mol-stage">
@@ -285,8 +285,52 @@
   <button id="toggle-arcs" aria-pressed="false" hidden>Show connections</button>
   <button id="map-reset" hidden>Reset zoom</button>
 </div>
+<section class="inspect-ui inspect-page" id="pair-view" hidden aria-label="Pairwise alignment">
+  <div class="pair-left">
+    <div class="pair-who"><button id="pair-back"></button><span class="mono" id="query-meta"></span></div>
+    <div id="large-model" class="model-mount"></div>
+    <div class="chains">
+      <button id="chain-a" aria-pressed="true"><i></i><span></span></button>
+      <button id="chain-b" aria-pressed="true"><i></i><span></span></button>
+    </div>
+  </div>
+  <div class="pair-right">
+    <div class="pair-nav">
+      <button id="browse-hits"></button>
+      <div><button id="prev-hit" aria-label="Previous hit">←</button><button id="next-hit" aria-label="Next hit">→</button></div>
+    </div>
+    <div class="match-name">
+      <h2 id="match-title" aria-live="polite"></h2>
+      <p id="match-meta"></p>
+    </div>
+    <div class="loading" id="pair-loading" role="status"></div>
+    <div id="pair-evidence" hidden>
+      <div class="track-row ref"><b id="query-name"></b><div class="res-track" id="track-a"></div><span id="a-val"></span></div>
+      <div class="track-row hit"><b id="target-name"></b><div class="res-track" id="track-b"></div><span id="b-val"></span></div>
+      <p id="coverage-text"></p>
+      <div class="pair-focus"><div><small id="pin-state"></small><strong id="pair-site"></strong></div><button id="clear-pin">Clear pin</button></div>
+      <form class="site-jump" id="jump-site">
+        <label for="query-site">Query residue</label><input type="number" id="query-site" min="1" step="1" autocomplete="off" required>
+        <button type="submit">Pin</button><button class="link" id="try-site" type="button"></button>
+      </form>
+      <p id="site-tip"><span></span></p>
+      <details id="fit-details">
+        <summary><span id="fit-name">Full-chain fit</span><span id="pair-count"></span></summary>
+        <dl id="fit-metrics"></dl>
+        <p id="fit-note"></p>
+        <div class="secondary-actions">
+          <button id="original-fit">More 3D controls</button>
+        </div>
+      </details>
+      <div class="secondary-actions" id="pair-links">
+        <button id="open-match">Open hit on map</button>
+        <span id="query-region"></span>
+      </div>
+    </div>
+  </div>
+</section>
 <div class="inspect-ui" id="model-stage" hidden>
-  <canvas tabindex="0" aria-label="Protein ribbon. Drag to rotate, scroll to zoom, hover for residue numbers. Arrow keys rotate. Home resets."></canvas>
+  <canvas tabindex="0" aria-label="Protein ribbon. Drag to rotate, scroll to zoom, click to pin a residue. Arrow keys rotate. Home resets."></canvas>
   <svg aria-hidden="true" id="site-marks"><line/><circle r="8"/><circle r="6"/></svg>
   <div id="model-message" role="status"></div>
   <span id="model-site" class="mono" hidden></span>

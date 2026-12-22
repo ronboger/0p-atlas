@@ -49,7 +49,7 @@
     exposure: 1, size: 1.8, glow: 0.35, spot: -1, light: false,
     n: 0, nTotal: 0, coordLim: 1.25, plddtAvail: false, version: 0, stage: 'init',
     stats: null, continents: new Map(), sel: null, selT0: 0, hover: null, hubLabels: [], dirty: true, hdr: true,
-    phyloOpen: false, showLabels: false, showLinks: false, previewHit: null,
+    phyloOpen: false, showLabels: false, showLinks: false, inspectionPage: '', previewHit: null,
     fps: 0, lenMax: 2700, sig: '', isFull: false,
     ovDirty: true,      // 2-D overlay only (hover, labels, tooltip): never forces the 2M-point WebGL pass
     glFrames: 0, ovFrames: 0,
@@ -513,7 +513,7 @@ self.onmessage = async (e) => {
 
   // ---------------------------------------------------------------- camera
   let leftInset = 0, rightInset = 0;
-  const compactMap = () => S.W < 760 && S.sel;
+  const compactMap = () => S.W < 760 && S.sel && !S.inspectionPage;
   const compactHeight = () => Math.max(100, $('detail').offsetTop - 56);
   function visibleCenter() {
     if (compactMap()) return [S.W / 2, 54 + compactHeight() / 2];
@@ -1165,7 +1165,7 @@ self.onmessage = async (e) => {
       S.dirty = true;
       if (S.morphT >= 1) { S.fromView = S.toView; setView(wantView); scheduleHubLabels(); }
     }
-    if (S.phyloOpen) return;
+    if (S.phyloOpen || S.inspectionPage) return;
     if (S.dirty) $('map-reset').hidden = Math.abs(S.zoom - 1) < .01 && Math.abs(S.cx) + Math.abs(S.cy) < .01;
     // WebGL splat pass only when camera / morph / filters / sliders / theme / spotlight / data changed;
     // the overlay redraws when it changed or animates (selection arcs + reticle pulse).
@@ -1344,7 +1344,7 @@ self.onmessage = async (e) => {
     if (S.toView === 2) { clickNetwork(sx, sy); return; }
     if (S.morphT < 1) return;
     const hit = arcHits.find((h) => Math.hypot(h.x - sx, h.y - sy) < 9);
-    if (hit && S.sel) { openSuperpose(S.sel.uniprot, hit.nb.uniprot); return; }
+    if (hit && S.sel) { inspection.compare(hit.nb.uniprot); return; }
     const view = S.toView, seq = selectionSeq;
     const url = pointPickURL(sx, sy, 10);
     if (!url) return;
@@ -1379,7 +1379,7 @@ self.onmessage = async (e) => {
     if (replace) history.replaceState(history.state, '', url);
     else history.pushState(history.state, '', url);
   }
-  async function selectProtein(q, fly = true, fromHash = false) {
+  async function selectProtein(q, fly = true, fromHash = false, route = null) {
     if (S.phyloOpen) return;
     const seq = ++selectionSeq;
     let p;
@@ -1389,12 +1389,12 @@ self.onmessage = async (e) => {
     }
     if (seq !== selectionSeq) return;
     S.sel = p; S.selT0 = performance.now(); network.selected = null;
-    setProteinHash(p.uniprot, fromHash);
+    if (!route || !fromHash) setProteinHash(p.uniprot, fromHash);
     document.body.classList.add('drawer-closed');
     clearHover();
     updateMapControls();
     renderDetail(p);
-    inspection.select(p);
+    inspection.select(p, route);
     if (fly && S.toView === 0) {
       // Keep the whole atlas in view on entry. Recenter searches when already zoomed.
       if (S.zoom > 1.08) flyTo(...p.coords[0], S.zoom, 520);
@@ -1411,11 +1411,14 @@ self.onmessage = async (e) => {
   }
   function selectFromHash() {
     const hash = location.hash.slice(1);
-    setView(0);
+    setView(0, true);
     if (!hash) { clearSelection(true); return; }
-    let protein = hash;
-    try { protein = decodeURIComponent(hash); } catch { /* Use the literal hash. */ }
-    selectProtein(protein, true, true);
+    const [id, panel, target, position] = hash.split('/');
+    let protein = id;
+    try { protein = decodeURIComponent(id); } catch { /* Use the literal hash. */ }
+    const route = panel === 'pair' ? { panel, target, position } : null;
+    if (S.sel?.uniprot === protein) { selectionSeq++; inspection.restore(route); return; }
+    selectProtein(protein, true, true, route);
   }
   window.addEventListener('hashchange', selectFromHash);
   const descLine = ({ title, organism }) => {
@@ -1765,7 +1768,9 @@ self.onmessage = async (e) => {
 
   // ---------------------------------------------------------------- drawer controls
   let wantView = 0, mapView = 0;
-  async function setView(v) {
+  async function setView(v, native = false) {
+    if (S.inspectionPage) inspection.map(!native);
+    if (v === 0 && S.phyloOpen && S.sel) inspection.map(!native);
     if (v !== 0 && v !== 3) v = 0;
     wantView = v;
     if (v === 3) {
@@ -2063,7 +2068,7 @@ self.onmessage = async (e) => {
   $('theme-toggle').onclick = toggleTheme;
   $('reset-view').onclick = () => { setView(0); flyTo(0, 0, 1); };
   const toggleDrawer = () => {
-    if (S.phyloOpen) return;
+    if (S.phyloOpen || S.inspectionPage) return;
     document.body.classList.toggle('drawer-closed');
     syncPlotLayout();
   };
@@ -2358,7 +2363,7 @@ self.onmessage = async (e) => {
     head.insertBefore(chip, $('phylo-search'));
   }
   function openProteinPhylo(query, fromMap = null, preferMode = null) {
-    setView(3);
+    setView(3, true);
     phylo.feedActive = false;
     renderPhyloFeeds();
     setPhyloMapChip(fromMap);
@@ -4220,6 +4225,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
   }
   const inspection = createAtlasInspector({
     $, S, api, fmt, openProteinPhylo, openSuperpose,
+    esc, workbenchLink, selectProtein, syncButtons, syncPlotLayout, clearHover,
   });
   window.__atlas = S;          // read-only debugging / perf probes
   gl.bindVertexArray(vaoQuad); gl.bindVertexArray(null);

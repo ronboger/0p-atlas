@@ -1442,6 +1442,9 @@ def _superposition_result(p1, p2, pairs, tm, R, t, t0, method):
               "coord_source": p2["coord_source"], "seq": p2["seq"]},
         "pairs": pairs.tolist(),
         "pair_dist": np.round(d, 2).tolist(),
+        # Both traces are in B's centered coordinate system. The inverse rigid
+        # transform lets viewers hold A still across hits without a second fit.
+        "query_frame": {"rotation": R.tolist(), "origin": (X.mean(0) @ R.T + t - cen).tolist()},
         "n_aligned": int(len(pairs)), "n_close_5A": int(close.sum()),
         "rmsd_close_5A": float(np.sqrt(np.mean(d[close] ** 2))) if close.any() else None,
         "rmsd_aligned": float(np.sqrt(np.mean(d ** 2))),
