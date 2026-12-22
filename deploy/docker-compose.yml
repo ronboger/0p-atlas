@@ -1,0 +1,29 @@
+services:
+  atlas:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    environment:
+      ATLAS_USER: ${ATLAS_USER:-}
+      ATLAS_PASSWORD: ${ATLAS_PASSWORD:-}
+    volumes:
+      - ${ATLAS_DATA_DIR:-/opt/0p-atlas/data}:/data/atlas:ro
+      - atlas_cache:/var/cache/0p-atlas
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-atlas.0psearch.com}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+volumes:
+  atlas_cache:
+  caddy_data:
+  caddy_config:
