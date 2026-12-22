@@ -104,7 +104,9 @@ try {
   await el('#search').fill('Q99ZW2');
   await el('#search').press('Enter');
   await contains('#open-record .identity', 'Q99ZW2');
+  const response = page.waitForResponse(r => r.url().includes('/api/phylo/neighborhood/Q99ZW2'));
   await click('#inspect-family');
+  const neighborhood = await (await response).json();
   await shown('#family-seqs');
   await el('#residue-search').fill('T404');
   await el('#residue-search').press('Enter');
@@ -125,6 +127,35 @@ try {
   await page.keyboard.press('Escape');
   assert.equal(await el('#family-extra').isVisible(), false);
   assert.match(page.url(), /\/404$/);
+  const sites = neighborhood.msa_tracks.invisible_sites || [];
+  assert.equal(await el('#site-ticks i').count(), sites.length);
+  if (sites.length) {
+    const next = sites.find(s => s.col > 404) || sites[0];
+    await click('#find-feature');
+    await contains('#family-site', String(next.col));
+    await contains('#site-scores', next.cc.toFixed(2));
+    await el('#residue-search').fill('404');
+    await el('#residue-search').press('Enter');
+  }
+  const hits = neighborhood.aligned_seqs.filter(h => !h.is_query);
+  const paired = hits.filter(h => h.target_index?.[403] >= 0);
+  if (hits.every(h => h.target_index) && paired.length) {
+    await click('#compare-site');
+    assert.equal(await el('#hit-list button').count(), paired.length);
+    const id = await el('#hit-list button b').first().textContent();
+    const hit = paired.find(h => h.uniprot === id);
+    const request = page.waitForRequest(r => r.url().includes('/api/superpose/Q99ZW2/' + id));
+    await el('#hit-list button').first().click();
+    assert.deepEqual((await request).postDataJSON().target_index, hit.target_index);
+    await shown('#pair-evidence');
+    await contains('#b-val', hit.seq[403] + (hit.target_index[403] + 1));
+    await contains('#browse-hits', 'of ' + paired.length);
+    await click('#pair-back');
+    await shown('#family-seqs');
+    assert.ok(page.url().endsWith('/family/' + id + '/404/msa'));
+  } else {
+    assert.equal(await el('#compare-site').isVisible(), false);
+  }
   await click('#back-match');
   await shown('#pair-evidence');
   await contains('#a-val', 'T404');
