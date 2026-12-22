@@ -1,6 +1,6 @@
 # 0p-Atlas — Mapping the Universe of Folds
 
-**Live site:** [atlas.0psearch.com](https://atlas.0psearch.com) · **Technical note & citation:** [TECHNICAL_NOTE.md](TECHNICAL_NOTE.md) · **Dataset (Zenodo):** [10.5281/zenodo.25535517](https://doi.org/10.5281/zenodo.25535517)
+**Live site:** [atlas.0psearch.com](https://atlas.0psearch.com) · **Technical note:** [PDF](0p-Atlas_v1_Technical_Note.pdf) / [Markdown](TECHNICAL_NOTE.md) · **Dataset (Zenodo):** [10.5281/zenodo.25535517](https://doi.org/10.5281/zenodo.25535517)
 
 Interactive web application and data-preparation tools for exploring all **2,026,453** AlphaFold DB cluster representatives (AFDB-2M) aligned all-vs-all with zero-parameter (`0p`) structural search ([ronboger/zerop](https://github.com/ronboger/zerop)).
 
@@ -125,10 +125,32 @@ node boot_perf.mjs http://127.0.0.1:8095 /tmp/atlas_shots
 
 ## Citation
 
-If you use **0p-Atlas**, please cite both the underlying **0p** method and the **0p-Atlas / 0p-MSA** work:
+If you use **0p-Atlas**, please cite both the `0p-Atlas v1` dataset release ([1-page Technical Note PDF](0p-Atlas_v1_Technical_Note.pdf)) and the underlying **0p** method preprint:
 
-1. Boger, R. S. & Doudna, J. A. *A zero-parameter biophysical model outperforms learned protein structural alignments.* **bioRxiv** (2026). [doi:10.64898/2026.12.03.771265](https://doi.org/10.64898/2026.12.03.771265)
-2. Boger, R. S. et al. *Revealing structural evolution across four trillion predicted protein pairs* (0p-Atlas & 0p-MSA, manuscript in preparation; Zenodo dataset DOI pending release).
+1. Boger, R. S. & Doudna, J. A. *0p-Atlas v1: All-vs-All Structural Alignment and Phylogeny of 2.03 Million AlphaFold DB Structures.* **Zenodo** (2026). [doi:10.5281/zenodo.25535517](https://doi.org/10.5281/zenodo.25535517)
+2. Boger, R. S. & Doudna, J. A. *A zero-parameter biophysical model outperforms learned protein structural alignments.* **bioRxiv** (2026). [doi:10.64898/2026.12.03.771265](https://doi.org/10.64898/2026.12.03.771265)
+
+```bibtex
+@dataset{boger2026_0p_atlas_v1,
+  author    = {Boger, Ron S. and Doudna, Jennifer A.},
+  title     = {{0p-Atlas v1}: All-vs-All Structural Alignment and Phylogeny of 2.03 Million {AlphaFold DB} Structures},
+  year      = {2026},
+  month     = dec,
+  publisher = {Zenodo},
+  version   = {v1},
+  doi       = {10.5281/zenodo.25535517},
+  url       = {https://atlas.0psearch.com}
+}
+
+@article{boger2026_0p,
+  author  = {Boger, Ron S. and Doudna, Jennifer A.},
+  title   = {A zero-parameter biophysical model outperforms learned protein structural alignments},
+  journal = {bioRxiv},
+  year    = {2026},
+  doi     = {10.64898/2026.12.03.771265},
+  url     = {https://doi.org/10.64898/2026.12.03.771265}
+}
+```
 
 ## License
 

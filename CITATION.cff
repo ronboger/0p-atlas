@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+title: "0p-Atlas v1: All-vs-All Structural Alignment and Phylogeny of 2.03 Million AlphaFold DB Structures"
+message: "If you use 0p-Atlas or its dataset, please cite both the 0p-Atlas v1 dataset and the underlying 0p preprint."
+type: software
+version: "1.0.0"
+date-released: "2026-12-22"
+license: MIT
+url: "https://atlas.0psearch.com"
+repository-code: "https://github.com/ronboger/0p-atlas"
+doi: "10.5281/zenodo.25535517"
+authors:
+  - family-names: Boger
+    given-names: Ron S.
+    affiliation: "Innovative Genomics Institute, University of California, Berkeley"
+  - family-names: Doudna
+    given-names: Jennifer A.
+    affiliation: "Innovative Genomics Institute, University of California, Berkeley; Howard Hughes Medical Institute"
+references:
+  - type: article
+    title: "A zero-parameter biophysical model outperforms learned protein structural alignments"
+    authors:
+      - family-names: Boger
+        given-names: Ron S.
+      - family-names: Doudna
+        given-names: Jennifer A.
+    journal: "bioRxiv"
+    year: 2026
+    doi: "10.64898/2026.12.03.771265"
+    url: "https://doi.org/10.64898/2026.12.03.771265"
