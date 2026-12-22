@@ -692,3 +692,25 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
   #views { max-width: calc(100vw - 12px); white-space: normal; }
   #views button { padding: 5px 6px; line-height: 1.08; }
 }
+
+/* Shared Domains overview map */
+.deep-map-card { padding: 12px 14px; }
+.deep-map-key { display: flex; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+.deep-map-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.deep-map-axis { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin: 6px 0 4px 212px; padding-right: 118px; }
+.deep-map-list { display: flex; flex-direction: column; gap: 3px; max-height: 290px; overflow-y: auto; padding-right: 2px; }
+.deep-map-row { display: grid; grid-template-columns: 204px 1fr 112px; align-items: center; gap: 8px; width: 100%; padding: 4px 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--fg); text-align: left; cursor: pointer; font: inherit; font-size: 11.5px; }
+.deep-map-row:hover { background: var(--hover, rgba(255,255,255,.06)); border-color: var(--line, rgba(255,255,255,.14)); }
+.deep-map-id { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.deep-map-track { position: relative; height: 10px; border-radius: 5px; background: rgba(128,128,128,.18); overflow: hidden; }
+.deep-map-conn { position: absolute; top: 4px; height: 2px; background: rgba(128,128,128,.5); }
+.deep-map-seg { position: absolute; top: 1px; height: 8px; border-radius: 3px; }
+.role-compact_domain { background: #38bdf8; color: #082f49; }
+.role-larger_host { background: #a78bfa; color: #2e1065; }
+.role-distant_homolog { background: #f59e0b; color: #451a03; }
+.deep-map-meta { display: flex; align-items: center; justify-content: flex-end; gap: 5px; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.deep-role-tag { padding: 1px 5px; border-radius: 4px; font-size: 9.5px; font-weight: 600; }
+.deep-map-hint { margin-top: 6px; }
+[data-theme="light"] .role-compact_domain { background: #0284c7; color: #fff; }
+[data-theme="light"] .role-larger_host { background: #7c3aed; color: #fff; }
+[data-theme="light"] .role-distant_homolog { background: #d97706; color: #fff; }

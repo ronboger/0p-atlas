@@ -2166,7 +2166,7 @@ self.onmessage = async (e) => {
     return `<div class="phylo-mode-bar">
       <div class="seg small phylo-seg" role="group" aria-label="Protein alignment mode">
         ${button('neighborhood', '3D Homolog MSA', neighborhood)}
-        ${button('deep', 'Deep / Domain Ancestors', deep)}
+        ${button('deep', 'Shared Domains', deep)}
         ${family ? button('family', summary.family_id != null ? 'Strict Core Family' : 'Closest Structural Family', family) : ''}
       </div><span class="phylo-mode-status" role="status"></span>
     </div>`;
@@ -2189,7 +2189,7 @@ self.onmessage = async (e) => {
     phylo.familyRequest = request;
     const deep = mode === 'deep';
     const status = $('phylo-main').querySelector('.phylo-mode-status');
-    status.textContent = deep ? 'Searching deep domain relatives…' : 'Aligning 3D homologs…';
+    status.textContent = deep ? 'Finding shared 3D domains…' : 'Aligning 3D homologs…';
     try {
       const family = await phyloFetch(`${mode}/${encodeURIComponent(context.protein.uniprot)}${deep ? '?limit=24' : ''}`, request.signal);
       if (request.signal.aborted) return;
@@ -2200,7 +2200,7 @@ self.onmessage = async (e) => {
       focusMode();
     } catch (e) {
       if (request.signal.aborted) return;
-      if (deep) status.textContent = 'Deep domain relatives could not be loaded. Select Deep / Domain Ancestors to retry.';
+      if (deep) status.textContent = 'Shared domains could not be loaded. Select Shared Domains to retry.';
       else status.textContent = e.message === '503'
         ? '3D neighborhood alignments are unavailable.' : 'Could not load the 3D alignment. Select 3D Homolog MSA to retry.';
     } finally {
@@ -2235,6 +2235,47 @@ self.onmessage = async (e) => {
           <b>${esc(d.family_name)}</b> · ${fmt(d.p_start)}–${fmt(d.p_end)} aa · TM ${phyloNumber(d.tm_core)}</button>`).join('')}</div>
     </section>` };
   }
+  function renderDeepDomainMap(f) {
+    const rows = (f.aligned_seqs || []).filter((r) => !r.is_query && r.blocks?.length);
+    const qRow = (f.aligned_seqs || []).find((r) => r.is_query);
+    const Lq = Math.max(1, qRow?.L || f.msa_tracks?.msa_width || 1);
+    if (!rows.length) return '';
+    const sorted = [...rows].sort((a, b) => (a.blocks[0].q_start - b.blocks[0].q_start) || (b.blocks.reduce((s, x) => s + x.n_aligned, 0) - a.blocks.reduce((s, x) => s + x.n_aligned, 0)));
+    const roleLabel = { compact_domain: 'Compact', larger_host: 'Host', distant_homolog: 'Distant' };
+    const htmlRows = sorted.map((r) => {
+      const blocks = r.blocks;
+      const spanLo = blocks[0].q_start, spanHi = blocks[blocks.length - 1].q_end;
+      const conn = blocks.length > 1
+        ? `<span class="deep-map-conn" style="left:${((spanLo - 1) / Lq * 100).toFixed(2)}%;width:${((spanHi - spanLo + 1) / Lq * 100).toFixed(2)}%"></span>` : '';
+      const segs = blocks.map((b) => {
+        const left = ((b.q_start - 1) / Lq * 100).toFixed(2);
+        const width = Math.max(1.2, ((b.q_end - b.q_start + 1) / Lq * 100)).toFixed(2);
+        return `<span class="deep-map-seg role-${esc(r.role || 'compact_domain')}" style="left:${left}%;width:${width}%"></span>`;
+      }).join('');
+      const tmBest = r.role === 'compact_domain' ? r.tm_t : r.role === 'larger_host' ? r.tm_q : Math.max(r.tm_q || 0, r.tm_t || 0);
+      const tmText = Number.isFinite(tmBest) ? `TM ${tmBest.toFixed(2)}` : 'Placement';
+      const spans = blocks.map((b) => `${b.q_start}–${b.q_end}`).join(', ');
+      const tip = `${r.uniprot} (${r.L} aa) · ${r.title || 'Uncharacterized'} · aligned on query aa ${spans} · TM q/t ${phyloNumber(r.tm_q)}/${phyloNumber(r.tm_t)} · click to superpose in 3D`;
+      return `<button type="button" class="deep-map-row" data-deep-superpose="${esc(r.uniprot)}" title="${esc(tip)}">
+        <span class="deep-map-id"><b class="mono">${esc(r.uniprot)}</b> <span class="muted">${esc((r.title || 'Uncharacterized').slice(0, 34))}</span></span>
+        <span class="deep-map-track">${conn}${segs}</span>
+        <span class="deep-map-meta mono"><span class="deep-role-tag role-${esc(r.role || 'compact_domain')}">${roleLabel[r.role] || 'Match'}</span> ${tmText}</span>
+      </button>`;
+    }).join('');
+    return `<section class="phylo-arch deep-map-card" aria-label="Shared domain coverage map">
+      <div class="phylo-arch-head">
+        <strong>Where ${fmt(rows.length)} structural relatives align on ${esc(f.query_uniprot || 'query')}</strong>
+        <span class="deep-map-key">
+          <span><i class="deep-map-dot role-compact_domain"></i>Shorter domain</span>
+          <span><i class="deep-map-dot role-larger_host"></i>Larger fusion host</span>
+          <span><i class="deep-map-dot role-distant_homolog"></i>Distant homolog</span>
+        </span>
+      </div>
+      <div class="deep-map-axis mono"><span>1 aa</span><span>${fmt(Math.round(Lq / 2))} aa</span><span>${fmt(Lq)} aa</span></div>
+      <div class="deep-map-list">${htmlRows}</div>
+      <div class="tiny muted deep-map-hint">Click any protein to superpose its 3D structure against ${esc(f.query_uniprot || 'query')}.</div>
+    </section>`;
+  }
   function renderDeepProvenance({ caveat, retrieval }) {
     const badges = [];
     if (retrieval?.incoming_available === false || retrieval?.outgoing_available === false) {
@@ -2262,6 +2303,11 @@ self.onmessage = async (e) => {
     main.onclick = (e) => {
       const button = e.target.closest('[data-phylo-mode]');
       if (button && ctx) selectPhyloMode(button, ctx);
+      const superposeAcc = e.target.closest('[data-deep-superpose]')?.dataset.deepSuperpose;
+      if (superposeAcc && f?.query_uniprot) {
+        openSuperpose(f.query_uniprot, superposeAcc);
+        return;
+      }
       const jump = e.target.closest('[data-phylo-jump]');
       if (jump) {
         const section = $(jump.dataset.phyloJump);
@@ -2294,7 +2340,7 @@ self.onmessage = async (e) => {
     if (/novel|dark/i.test(`${f.novelty_tier} ${f.display_name}`)) annotations.push('Novel dark-proteome family');
     main.innerHTML = `<header class="phylo-hero">
       <div class="phylo-hero-meta">
-        <span class="phylo-badge mono">${deep ? 'Deep Domain Relatives' : neighborhood ? '3D Structural Neighborhood MSA' : `Family #${esc(f.family_id)}`}</span>
+        <span class="phylo-badge mono">${deep ? 'Shared Domains' : neighborhood ? '3D Structural Neighborhood MSA' : `Family #${esc(f.family_id)}`}</span>
         <span>${f.n_attached > 0 ? `${fmt(f.n_members)} core · ${fmt(f.n_attached)} attached` : `${fmt(f.n_members)} members`}</span>
       </div>
       <h1>${esc(f.display_name)}</h1>
@@ -2304,14 +2350,14 @@ self.onmessage = async (e) => {
         <button type="button" data-phylo-jump="phylo-members-sec">Members</button>
       </nav>`}
       ${modes}
-      ${neighborhood ? '<p class="phylo-source-note">Live 0p 3D structural alignment &amp; Neighbor-Joining phylogeny of the closest structural homologs in AFDB-2M.</p>' : ''}
+      ${neighborhood ? '<p class="phylo-source-note">Live 0p 3D structural alignment &amp; BME phylogeny of the closest structural homologs in AFDB-2M.</p>' : ''}
       ${deep ? renderDeepProvenance(f) : ''}
       ${deepEmpty ? '<p class="phylo-empty deep-empty">No cross-architecture or twilight-zone domain relatives passed structural quality gates for this protein.</p>' : ''}
       <div class="phylo-badges">${phyloBadges([...annotations, ...(f.badges || [])])}</div>
       ${phyloComposition(f.superkingdom_counts, true, f.n_human)}
       ${nearest ? `<div class="phylo-context"><strong>${esc(ctx.protein.uniprot)} · ${esc(ctx.summary.status_label || 'Structural singleton')}.</strong>
         Showing its closest structural family match via <span class="mono">${esc(nearest.via_uniprot)}</span> · TM ${phyloNumber(nearest.tm_q)}.</div>` : ''}
-      ${architecture?.html || ''}
+      ${deep ? renderDeepDomainMap(f) : (architecture?.html || '')}
       ${f.discovery_notes?.length ? `<section class="phylo-notes">
         <h3>Evolutionary discoveries</h3><div>${f.discovery_notes.map((note) =>
           `<article><h4>${esc(note.title)}</h4><p>${esc(note.detail)}</p></article>`).join('')}</div></section>` : ''}
@@ -2458,7 +2504,7 @@ self.onmessage = async (e) => {
     const preferred = f.trees?.default_tree;
     const globalSources = neighborhood && f.trees?.[preferred]?.trim() ? [[preferred, 'Neighbor-Joining']] : TREE_SOURCES;
     const sources = (deep
-      ? (f.domain_trees || []).map((tree) => [tree.id, `Domain tree: ${tree.label} (${fmt(tree.n_members)})`, tree.newick])
+      ? (f.domain_trees || []).map((tree) => [tree.id, `Region ${tree.label} (${fmt(tree.n_members)})`, tree.newick])
       : globalSources.map(([key, label]) => [key, label, f.trees?.[key]]))
       .filter(([, , newick]) => newick?.trim());
     if (!sources.length) {

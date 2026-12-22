@@ -571,10 +571,39 @@ def _deep_domain_trees(query, alignments, names):
         if len(members) >= 4 and members not in cliques:
             cliques.append(members)
 
-    trees = []
-    distances = {}
+    candidates = []
     for clique in cliques:
         group = sorted(clique)
+        non_q = group[1:]
+        need = max(2, (len(non_q) + 1) // 2)
+        columns = np.flatnonzero(mapped[non_q].sum(axis=0) >= need)
+        if not len(columns):
+            columns = np.flatnonzero(mapped[non_q].sum(axis=0) >= 2)
+        if not len(columns):
+            continue
+        lo, hi = int(columns[0]) + 1, int(columns[-1]) + 1
+        candidates.append((len(group), hi - lo, lo, hi, group, frozenset(non_q)))
+    # Prefer larger cliques, then tighter domain cores; drop redundant overlapping cliques.
+    candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
+    kept = []
+    for _, _, lo, hi, group, mset in candidates:
+        redundant = False
+        for _, klo, khi, _, kmset in kept:
+            jaccard = len(mset & kmset) / max(1, len(mset | kmset))
+            inter = max(0, min(hi, khi) - max(lo, klo) + 1)
+            union = max(1, max(hi, khi) - min(lo, klo) + 1)
+            if jaccard >= 0.55 or (inter / union) >= 0.65:
+                redundant = True
+                break
+        if not redundant:
+            kept.append((lo, lo, hi, group, mset))
+            if len(kept) >= 4:
+                break
+    kept.sort(key=lambda k: (k[1], k[2]))
+
+    trees = []
+    distances = {}
+    for _, lo, hi, group, _ in kept:
         matrix = np.zeros((len(group), len(group)))
         for a, i in enumerate(group):
             for b, j in enumerate(group[:a]):
@@ -585,8 +614,6 @@ def _deep_domain_trees(query, alignments, names):
                 matrix[a, b] = matrix[b, a] = distances[i, j]
         members = [names[i] for i in group]
         newick, _ = _distance_tree(matrix, members)
-        columns = np.flatnonzero(mapped[group[1:]].sum(axis=0) >= 2)
-        lo, hi = int(columns[0]) + 1, int(columns[-1]) + 1
         trees.append({"id": f"dom_{len(trees) + 1}", "label": f"aa {lo}–{hi}", "q_span": [lo, hi],
                       "n_members": len(group), "members": members, "newick": newick})
     return trees
