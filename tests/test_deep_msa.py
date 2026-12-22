@@ -111,5 +111,34 @@ def test_reverse_csr_wire_format(tmp_path):
     assert json.loads((tmp_path / 'incoming_domain.json').read_text())['schema'] == 'afdb_incoming_domain_v1'
 
 
+def test_distance_tree_bmel_and_nj_fallback(monkeypatch):
+    import phylo_store
+
+    rng = np.random.default_rng(42)
+    for n in (1, 2, 3, 4, 12, 24):
+        pts = rng.normal(size=(n, 5))
+        D = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=-1)
+        names = [f'P{i:04d}' for i in range(n)]
+        D_copy = D.copy()
+        nwk, order = phylo_store._distance_tree(D, names)
+        np.testing.assert_array_equal(D, D_copy)
+        assert nwk.endswith(';')
+        assert sorted(order) == list(range(n))
+        for name in names:
+            assert name in nwk
+
+    # Identical (all-zero) distances must still produce a valid rooted tree
+    D0 = np.zeros((5, 5))
+    nwk0, order0 = phylo_store._distance_tree(D0, [f'Z{i}' for i in range(5)])
+    assert nwk0.endswith(';') and sorted(order0) == list(range(5))
+
+    # Missing bmel must fall back cleanly to _neighbor_joining
+    pts = rng.normal(size=(10, 4))
+    D = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=-1)
+    names = [f'Q{i}' for i in range(10)]
+    monkeypatch.setitem(sys.modules, 'bmel', None)
+    assert phylo_store._distance_tree(D, names) == phylo_store._neighbor_joining(D, names)
+
+
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

@@ -3,12 +3,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 WORKDIR /app
 COPY tools/fast_star_msa.c tools/build_pdb_titles.cpp ./tools/
 RUN mkdir bin && gcc -O3 -fPIC -shared -o bin/libfast_star_msa.so tools/fast_star_msa.c -lm && \
-    g++ -O3 -std=c++17 -pthread -o bin/scan_pdb_titles tools/build_pdb_titles.cpp
+    g++ -O3 -std=c++17 -pthread -o bin/scan_pdb_titles tools/build_pdb_titles.cpp && \
+    pip wheel --no-cache-dir --no-deps --wheel-dir /wheels \
+      https://github.com/qiyunzhu/bmel/archive/c6e7dae03df78af9085b13cc8e46aa995d0fa2383d3465528c7f5ff89b1c3e28.tar.gz
 
 FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt && \
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir -r requirements.txt /wheels/*.whl && rm -rf /wheels && \
     useradd --create-home --uid 10001 atlas && mkdir -p /var/cache/0p-atlas && chown atlas:atlas /var/cache/0p-atlas
 COPY server.py phylo_store.py atlas_export_reader.py meta_index.py graph_metrics.py DESIGN_ADVICE.md ./
 COPY static/ ./static/

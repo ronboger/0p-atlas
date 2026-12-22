@@ -2114,6 +2114,12 @@ self.onmessage = async (e) => {
     phylo.feedActive = true;
     renderPhyloFeeds();
     setPhyloMapChip(null);
+    const key = String(fid);
+    if (key.startsWith('nb:') || key.startsWith('deep:')) {
+      const acc = key.slice(key.indexOf(':') + 1);
+      loadPhyloSelection(`protein/${encodeURIComponent(acc)}`, true);
+      return;
+    }
     loadPhyloFamily(fid);
   }
   function loadPhyloFamily(fid, context = null, highlight = null) {
@@ -2471,12 +2477,13 @@ self.onmessage = async (e) => {
       <div class="seg small phylo-seg" role="group" aria-label="Branch layout">
         <button data-layout="phylogram">Phylogram</button><button data-layout="cladogram">Cladogram</button>
       </div>
-      <input class="phylo-input" id="phylo-leaf-search" type="search" placeholder="Find a tree member…" aria-label="Highlight tree members">
+      <input class="phylo-input" id="phylo-leaf-search" type="search" placeholder="Filter tree members…" aria-label="Highlight tree members">
+      <span id="phylo-leaf-count" class="mono phylo-mode-status" role="status"></span>
     </div>
     <div id="phylo-tree-actions" class="hidden"></div>
     <div id="phylo-tree-scroll" tabindex="0" role="region" aria-label="${deep ? 'Scrollable domain similarity tree' : 'Scrollable phylogenetic tree'}"></div>
     <div id="phylo-tree-scale" class="phylo-tree-scale mono"></div>`;
-    const scroll = $('phylo-tree-scroll'), actions = $('phylo-tree-actions'), search = $('phylo-leaf-search'), scale = $('phylo-tree-scale');
+    const scroll = $('phylo-tree-scroll'), actions = $('phylo-tree-actions'), search = $('phylo-leaf-search'), leafCount = $('phylo-leaf-count'), scale = $('phylo-tree-scale');
     const representative = phyloRepresentative(f), memberByLabel = new Map(), cache = new Map();
     for (const m of f.members) {
       if (m.tree_label) memberByLabel.set(m.tree_label, m);
@@ -2516,15 +2523,19 @@ self.onmessage = async (e) => {
     };
     function matchLeaves() {
       const term = search.value.trim().toLowerCase();
-      let first = null;
+      let first = null, hits = 0;
       scroll.querySelectorAll('.phylo-leaf').forEach((b, i) => {
         const member = leaves[i].member;
         const match = term && [member.uniprot, member.title, member.organism, member.superkingdom_name]
           .some((v) => v?.toLowerCase().includes(term));
         b.classList.toggle('phylo-leaf-match', Boolean(match));
         b.classList.toggle('phylo-leaf-faint', Boolean(term && !match && !isHighlighted(member)));
-        if (match && !first) first = b;
+        if (match) {
+          hits += 1;
+          if (!first) first = b;
+        }
       });
+      if (leafCount) leafCount.textContent = term ? `${hits} / ${leaves.length} match${hits === 1 ? '' : 'es'}` : '';
       return first;
     }
     search.oninput = matchLeaves;

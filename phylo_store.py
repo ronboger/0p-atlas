@@ -584,7 +584,7 @@ def _deep_domain_trees(query, alignments, names):
                     distances[i, j] = -math.log(max(0.05, min(1.0, float(cos.mean()))))
                 matrix[a, b] = matrix[b, a] = distances[i, j]
         members = [names[i] for i in group]
-        newick, _ = _neighbor_joining(matrix, members)
+        newick, _ = _distance_tree(matrix, members)
         columns = np.flatnonzero(mapped[group[1:]].sum(axis=0) >= 2)
         lo, hi = int(columns[0]) + 1, int(columns[-1]) + 1
         trees.append({"id": f"dom_{len(trees) + 1}", "label": f"aa {lo}–{hi}", "q_span": [lo, hi],
@@ -592,36 +592,10 @@ def _deep_domain_trees(query, alignments, names):
     return trees
 
 
-def _neighbor_joining(distances, names):
+def _midpoint_root_graph(graph, names):
     n = len(names)
     if n == 1:
         return names[0] + ";", [0]
-    graph = [[] for _ in range(2 * n - 2)]
-
-    def connect(a, b, length):
-        length = float(length) if length >= 0 else 0.001
-        graph[a].append((b, length))
-        graph[b].append((a, length))
-
-    active = list(range(n))
-    distances = distances.copy()
-    for joined in range(n, len(graph)):
-        count = len(active)
-        totals = distances.sum(axis=1)
-        q = (count - 2) * distances - totals[:, None] - totals
-        q[np.tril_indices(count)] = np.inf
-        i, j = np.unravel_index(q.argmin(), q.shape)
-        dij = distances[i, j]
-        left = (dij + (totals[i] - totals[j]) / (count - 2)) / 2
-        connect(active[i], joined, left)
-        connect(active[j], joined, dij - left)
-        keep = [k for k in range(count) if k != i and k != j]
-        avg = (distances[i, keep] + distances[j, keep] - dij) / 2
-        reduced = np.zeros((count - 1, count - 1))
-        reduced[:-1, :-1] = distances[np.ix_(keep, keep)]
-        reduced[-1, :-1] = reduced[:-1, -1] = avg
-        distances, active = reduced, [active[k] for k in keep] + [joined]
-    connect(*active, distances[0, 1])
 
     def farthest(start):
         stack = [(start, -1, 0.0, 0.0)]
@@ -654,6 +628,89 @@ def _neighbor_joining(distances, names):
         return f"{subtree}:{edge:.8f}"
 
     return f"({render(end, other, remaining)},{render(other, end, length - remaining)});", order
+
+
+def _neighbor_joining(distances, names):
+    n = len(names)
+    if n == 1:
+        return names[0] + ";", [0]
+    graph = [[] for _ in range(2 * n - 2)]
+
+    def connect(a, b, length):
+        length = float(length) if length >= 0 else 0.001
+        graph[a].append((b, length))
+        graph[b].append((a, length))
+
+    active = list(range(n))
+    distances = distances.copy()
+    for joined in range(n, len(graph)):
+        count = len(active)
+        totals = distances.sum(axis=1)
+        q = (count - 2) * distances - totals[:, None] - totals
+        q[np.tril_indices(count)] = np.inf
+        i, j = np.unravel_index(q.argmin(), q.shape)
+        dij = distances[i, j]
+        left = (dij + (totals[i] - totals[j]) / (count - 2)) / 2
+        connect(active[i], joined, left)
+        connect(active[j], joined, dij - left)
+        keep = [k for k in range(count) if k != i and k != j]
+        avg = (distances[i, keep] + distances[j, keep] - dij) / 2
+        reduced = np.zeros((count - 1, count - 1))
+        reduced[:-1, :-1] = distances[np.ix_(keep, keep)]
+        reduced[-1, :-1] = reduced[:-1, -1] = avg
+        distances, active = reduced, [active[k] for k in keep] + [joined]
+    connect(*active, distances[0, 1])
+    return _midpoint_root_graph(graph, names)
+
+
+def _bmel_tree(distances, names, *, spr: bool = True):
+    """Exact linear-space BME (+ BNNI, optional BSPR) with midpoint rooting via optional ``bmel``."""
+    import bmel
+
+    n = len(names)
+    if n < 3:
+        return _neighbor_joining(distances, names)
+    D = np.array(distances, dtype=np.float64, order="C", copy=True)
+    D = np.nan_to_num(0.5 * (D + D.T), nan=0.0, posinf=0.0, neginf=0.0)
+    D = np.clip(D, 0.0, None)
+    np.fill_diagonal(D, 0.0)
+    dm = bmel.LazyDistanceMatrix.from_dense(D, ids=[str(x) for x in names])
+    tr = bmel.bme(dm, threads=1)
+    tr = bmel.nni(tr, dm, batch=False, threads=1)
+    if spr and n <= 64:
+        tr = bmel.spr(tr, dm, batch=False, threads=1)
+
+    topo = tr.topology
+    lengths = tr.lengths
+    graph = [[] for _ in range(2 * n - 2)]
+    node_id = {}
+    next_internal = n
+    for r in range(len(topo)):
+        if r > 0 and int(topo[r, 0]) == 0:
+            node_id[r] = int(topo[r, 1])
+        else:
+            node_id[r] = next_internal
+            next_internal += 1
+
+    def connect(a, b, length):
+        edge = float(length) if length >= 0.0 else 0.0
+        graph[a].append((b, edge))
+        graph[b].append((a, edge))
+
+    connect(0, node_id[0], lengths[0])
+    for r in range(1, len(topo)):
+        connect(node_id[r], node_id[int(topo[r, 2])], lengths[r])
+    return _midpoint_root_graph(graph, names)
+
+
+def _distance_tree(distances, names):
+    """Build a midpoint-rooted structural tree: exact BME+NNI+SPR via ``bmel`` when installed, else NJ."""
+    if len(names) >= 3:
+        try:
+            return _bmel_tree(distances, names, spr=True)
+        except ImportError:
+            pass
+    return _neighbor_joining(distances, names)
 
 
 @dataclass(slots=True)
@@ -1194,7 +1251,7 @@ class PhyloStore:
         members = [self._member_brief(i, s, metadata) for i in ids]
         for m in members:
             m.update(tree_label=m["uniprot"], loo_anomaly=None, is_outlier=False)
-        newick, order = _neighbor_joining(distances, [m["uniprot"] for m in members])
+        newick, order = _distance_tree(distances, [m["uniprot"] for m in members])
         tracks, logo, sequences = self._neighborhood_msa(ids, members, newick)
         aligned = [
             {**{key: members[i][key] for key in ("uniprot", "title", "organism", "superkingdom_name")},
