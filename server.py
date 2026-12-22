@@ -32,8 +32,10 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import copy
 from functools import lru_cache, partial
+from html import escape
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import numpy as np
 from anyio import CapacityLimiter, to_thread
@@ -2368,11 +2370,28 @@ def asset_hash(name: str) -> str:
     return hit[1]
 
 
+def workbench_url():
+    """Deployment opt-in. Never put credentials or query parameters into the page."""
+    url = os.environ.get("ATLAS_WORKBENCH_URL", "").strip()
+    try:
+        parts = urlsplit(url)
+        if (not parts.hostname or parts.username is not None or parts.query or parts.fragment
+                or any(c.isspace() for c in parts.netloc) or "\\" in parts.netloc or parts.port == 0):
+            return None
+        if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}):
+            return parts.geturl()
+    except ValueError:
+        pass
+    return None
+
+
 @app.get("/")
 def index():
     """index.html with content-hashed asset URLs (immutable) and the point-buffer signature inlined, so the
     browser starts the preview download in parallel with /api/stats and repeat visits are 0-byte cache hits."""
     html = (STATIC / "index.html").read_text()
+    if url := workbench_url():
+        html = html.replace("</head>", f'<meta name="atlas-workbench" content="{escape(url)}">\n</head>', 1)
     sig = STATE.content_sig if STATE is not None else ""
     html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={asset_hash("style.css")}"')
     html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={asset_hash("app.js")}"')

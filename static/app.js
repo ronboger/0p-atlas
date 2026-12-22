@@ -13,6 +13,18 @@
   const smoother = (l) => l * l * l * (l * (l * 6 - 15) + 10);
   const api = async (u, options) => { const r = await fetch(u, options); if (!r.ok) throw new Error(`${u} → ${r.status}`); return r.json(); };
   const STATS_URL = '/api/stats?compact=true';
+  const workbench = document.querySelector('meta[name="atlas-workbench"]')?.content;
+  function workbenchLink(label, params) {
+    if (!workbench) return '';
+    const url = workbench + '?' + new URLSearchParams(params);
+    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)} ↗</a>`;
+  }
+  if (workbench) {
+    $('map-guide').insertAdjacentHTML('afterend', `<div class="links">
+      ${workbenchLink('Add protein', { add: 1 })}
+      ${workbenchLink('Distinct regions', { view: 'roles', list: 1, basis: 'supported', screen: 'distinct' })}
+    </div>`);
+  }
   const METRIC = {
     tm: 'TM-score: overall 3D fold similarity, 0–1. Above 0.5 usually means the same fold.',
     lr: 'Long-range local 3D accuracy, 0–1',
@@ -1510,6 +1522,7 @@ self.onmessage = async (e) => {
       <div class="links">
         <button id="btn-struct">View 3D structure</button>
         <button id="btn-ego">Neighborhood graph</button>
+        ${workbenchLink('Search a region', { q: p.uniprot, panel: 'regions' })}
         <a href="${esc(p.afdb_url)}" target="_blank" rel="noopener">AlphaFold DB ↗</a>
         <a href="${esc(p.uniprot_url)}" target="_blank" rel="noopener">UniProt ↗</a>
         ${p.has_pdb ? `<a href="/api/pdb/${esc(p.uniprot)}" download>PDB ↓</a>` : ''}
@@ -3974,7 +3987,8 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
         `<span title="${METRIC.tm}">TM-score <b>${r(j.tm_score_norm_b)}</b> (${esc(j.b.uniprot)})</span>` +
         `<span title="Root-mean-square distance for residue pairs within 5 Å">Close-pair distance <b>${r(j.rmsd_close_5A, 2)} Å</b></span>` +
         `<span>Aligned amino acids <b>${fmt(j.n_aligned)}</b></span><span>Sequence identity <b>${(100 * j.seq_identity).toFixed(1)}%</b></span>`;
-      $('viewer-links').innerHTML = afLink(j.a.uniprot) + afLink(j.b.uniprot) +
+      $('viewer-links').innerHTML = workbenchLink(`Search ${j.a.uniprot} regions`, { q: j.a.uniprot, panel: 'regions' }) +
+        afLink(j.a.uniprot) + afLink(j.b.uniprot) +
         `<a href="/api/pdb/${esc(j.a.uniprot)}" download>PDB ${esc(j.a.uniprot)} ↓</a><a href="/api/pdb/${esc(j.b.uniprot)}" download>PDB ${esc(j.b.uniprot)} ↓</a>`;
       renderPairTracks(j);
       sizeMol();

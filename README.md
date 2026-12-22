@@ -41,8 +41,11 @@ Configure paths with environment variables (defaults match the local build layou
 | `AFDB_CACHE_DIR` | Cache directory for pre-compressed wire buffers and sorted name index (default: `./cache`) |
 | `AFDB_BR_QUALITY` | Brotli compression quality for wire buffers (default: `9`) |
 | `ATLAS_USER`, `ATLAS_PASSWORD` | Optional HTTP Basic Auth credentials (enables auth middleware when `ATLAS_PASSWORD` is set) |
+| `ATLAS_WORKBENCH_URL` | Optional base URL of a separate protein search workbench. Use HTTPS or loopback HTTP, without credentials, a query or a fragment. |
 
 Optional data layers (phylogeny store, 3D shards, network roles, continent network, pLDDT stats, PDB directory) are auto-detected at startup and degrade cleanly if omitted.
+
+Leave `ATLAS_WORKBENCH_URL` unset for a standalone atlas. A configured workbench must accept `?add=1` to open its protein input, `?view=roles&list=1&basis=supported&screen=distinct` to browse proteins with distinct regions, and `?q=<accession>&panel=regions` to choose a region. Links open on demand. The workbench handles files, searches and its own grouping of proteins. Only the accession or view settings travel in the link.
 
 ### 3. Run the server
 
