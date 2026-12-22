@@ -1,5 +1,18 @@
 {$DOMAIN:localhost} {
+    # Responses already encoded by Atlas pass through with their Content-Encoding and Vary.
     encode zstd gzip
+
+    # Cloudflare Free can honor a short origin TTL for successful public stats requests.
+    @compact_stats {
+        path /api/stats
+        not header Authorization *
+        expression `{http.request.uri.query} in ['compact=true', 'compact=1']`
+    }
+    header @compact_stats {
+        Cloudflare-CDN-Cache-Control "max-age=30"
+        match status 200
+    }
+
     # Alternative edge authentication: leave ATLAS_PASSWORD empty, generate a
     # hash with `docker compose exec caddy caddy hash-password`, and enable:
     # basic_auth {
@@ -7,6 +20,8 @@
     # }
     reverse_proxy atlas:8095 {
         transport http {
+            # Forward the client's Accept-Encoding without injecting gzip for clients that omit it.
+            compression off
             dial_timeout 30s
             response_header_timeout 10m
             read_timeout 30m

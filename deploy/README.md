@@ -34,3 +34,26 @@ curl -u "$USER_NAME:$PASSWORD" 'https://atlas.0psearch.com/api/stats?compact=1'
 Use the configured credentials for the last command. An unauthenticated request should return 401. Compose reads `.env` in the deploy directory; keep it private and never commit it. To make the site public later, remove `ATLAS_PASSWORD` from `.env` and recreate the service with `docker compose up -d`. For optional Caddy-level authentication instead, see the commented Caddyfile example.
 
 To update, update the checkout and run `docker compose up -d --build`, then check `docker compose ps` and logs. Data is mounted read-only; the separate cache volume persists across container updates.
+
+## Cloudflare Free CDN (Launch-Day Burst Protection & Global Latency)
+
+Once Caddy has a valid certificate for `atlas.0psearch.com`, set the hostname's A and any AAAA records to **Proxied** (orange cloud) in Cloudflare DNS. Set SSL/TLS mode to **Full (strict)** for the hostname. [Cloudflare SSL/TLS modes](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/)
+
+**Keep all Atlas Cache Rules disabled while `ATLAS_PASSWORD` is set or Caddy Basic Auth is enabled.** A forced edge TTL can serve cached responses without an origin authentication check. Enable the rules only after an unauthenticated request succeeds against the public origin. When restoring authentication, disable the rules, restore origin auth, then purge the hostname's cached responses and check for a 401 at the edge. [Cloudflare cache-control overrides](https://developers.cloudflare.com/cache/troubleshooting/investigating-uncached-responses/)
+
+Under **Caching → Cache Rules**, create these three rules with **Eligible for cache**, **Browser TTL → Respect origin**, and **Edge TTL → Use cache-control header if present, bypass cache if not**. Keep the default cache key and the full query string, including `human` on `/api/points/kingdom_v2`. [Cache Rules settings](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/), [default cache key](https://developers.cloudflare.com/cache/how-to/cache-keys/)
+
+1. `(http.host eq "atlas.0psearch.com" and starts_with(http.request.uri.path, "/static/") and http.request.uri.query contains "v=")` honors the origin's `Cache-Control: public, max-age=31536000, immutable`.
+2. `(http.host eq "atlas.0psearch.com" and starts_with(http.request.uri.path, "/api/points/") and http.request.uri.query contains "v=")` honors origin `Cache-Control` for versioned point buffers. At 9.6 MB, `full_v2` fits under the 512 MB Free-plan per-object limit. Budget for 90–95% less Hetzner point-buffer egress during a burst if the warmed edge serves 90–95% of those bytes. [Cloudflare caching limits](https://developers.cloudflare.com/cache/how-to/configure-cache-status-code/)
+3. `(http.host eq "atlas.0psearch.com" and http.request.uri.path eq "/api/stats" and http.request.uri.query in {"compact=true" "compact=1"})` has a **30-second edge TTL**. Caddy supplies `Cloudflare-CDN-Cache-Control: max-age=30` on successful anonymous responses because Free has a two-hour minimum for dashboard Edge TTL overrides. [Edge TTL limits](https://developers.cloudflare.com/cache/how-to/edge-browser-cache-ttl/), [CDN-specific cache headers](https://developers.cloudflare.com/cache/concepts/cdn-cache-control/)
+
+Leave `/`, `/api/pick`, `/api/search`, `/api/protein/*`, and `/api/phylo/*` dynamic so Cloudflare uses its default behavior and respects origin cache headers.
+
+With Brotli enabled at Cloudflare, set `ASSET_URL` to the full deployed `https://atlas.0psearch.com/static/app.js?v=<hash>` URL from the page source. Run both commands again if the first requests return `MISS`. Expect `CF-Cache-Status: HIT`, `Vary: Accept-Encoding`, and `Content-Encoding: br` or `gzip` for the corresponding client. [Cloudflare compression](https://developers.cloudflare.com/speed/optimization/content/compression/)
+
+```sh
+curl -fsS -D - -o /dev/null -H 'Accept-Encoding: br' "$ASSET_URL" | grep -iE '^(cf-cache-status|content-encoding|vary):'
+curl -fsS -D - -o /dev/null -H 'Accept-Encoding: gzip' "$ASSET_URL" | grep -iE '^(cf-cache-status|content-encoding|vary):'
+```
+
+Budget for a `cx43` ($18.49/mo) during launch week. After measuring steady-state peak RSS and traffic, consider a `cx33` ($9.99/mo, 8 GB RAM, 80 GB NVMe) if the workload and disk fit. Check current pricing and availability before resizing. [Hetzner cost-optimized servers](https://www.hetzner.com/cloud/cost-optimized/)
