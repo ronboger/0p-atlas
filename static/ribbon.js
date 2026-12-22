@@ -58,7 +58,7 @@ function createAtlasRibbon(stage, trace) {
         ink = chain == 0 ? vec3(.21,.49,.81) : vec3(.82,.52,.19);
         dim = vec3(.66,.68,.71);
       }
-      vec3 base = mix(dim, ink, strength);
+      vec3 base = mix(dim, ink, isolate ? max(0., 2.*strength - 1.) : strength);
       color = vec4(base * sqrt(max(.09, diffuse)) + .14 * specular, 1.);
     }`);
   gl.linkProgram(program);
@@ -133,10 +133,16 @@ function createAtlasRibbon(stage, trace) {
     gl.bindBuffer(gl.ARRAY_BUFFER,tint);
     gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3,1,gl.UNSIGNED_BYTE,true,0,0);
     gl.bindVertexArray(null);
-    return {pts, vao, count, tint(mates) {
+    return {pts, vao, count, tint(mates, mask) {
       const a=new Uint8Array(rings*sides);
-      if (!mates) a.fill(255);
-      else for (let k=0;k<rings;k++) if (mates[Math.round(k/steps)]>=0) a.fill(255,k*sides,(k+1)*sides);
+      if (!mates && !mask) a.fill(255);
+      else for (let k=0;k<rings;k++) {
+        const i=Math.round(k/steps);
+        if (mask && mask[i]<0) continue;
+        // In a crop, keep unpaired query residues visible but dim.
+        const tint=mates?.[i]>=0 ? 255 : mask ? 128 : 0;
+        if (tint) a.fill(tint,k*sides,(k+1)*sides);
+      }
       gl.bindBuffer(gl.ARRAY_BUFFER,tint); gl.bufferData(gl.ARRAY_BUFFER,a,gl.DYNAMIC_DRAW);
     }, dispose() {
       gl.deleteVertexArray(vao); for (const b of [pos,id,tint]) gl.deleteBuffer(b);
@@ -150,7 +156,7 @@ function createAtlasRibbon(stage, trace) {
   function focus(maps) {
     if (maps && !masks) fullPose={center,zoom};
     masks=maps;
-    chains.forEach((m,k)=>m?.tint((maps || pairing)?.[k]));
+    chains.forEach((m,k)=>m?.tint(pairing?.[k],maps?.[k]));
     if (maps) {
       const pts=chains[0].pts.filter((_,i)=>maps[0][i]>=0);
       center=[0,1,2].map(j=>pts.reduce((sum,p)=>sum+p[j],0)/pts.length);

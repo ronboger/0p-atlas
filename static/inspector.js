@@ -9,6 +9,13 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   const aa = (s,i) => i == null || i < 0 ? '—' : s[i]+String(i+1);
   const label = p => p.uniprot === 'Q99ZW2' ? 'SpCas9' : p.uniprot;
   const byId = (q,id) => q.hits.findIndex(h => h.uniprot === id);
+  // The optional search app accepts one-based inclusive query ranges. Pass
+  // editable bounds only. The user decides whether to start the search.
+  function rangeLink(id, [first,last]) {
+    if (first < 0 || last - first < 2 || last >= 9999) return '';
+    const range = (first+1)+'-'+(last+1);
+    return workbenchLink('Search '+range.replace('-','–'),{q:id,panel:'regions',range});
+  }
   // The current alignment is a separate, fixed set of residue pairs. Never
   // overwrite the map's ranked hits or mix them with its cached graph paths.
   const collection = ctx => ctx.projected || ctx;
@@ -70,6 +77,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (S.inspectionPage) {
       const list=S.inspectionPage==='pair' ? collection(q) : q;
       parts.push(S.inspectionPage,list.viewed && list.hits[list.rank] ? list.hits[list.rank].uniprot : '-',q.pin==null?'-':q.pin+1);
+      if (q.interval && q.pin!=null) parts[3]+=':'+q.interval.map(i=>i+1).join('-');
       if (q.domain && (S.inspectionPage==='family' || q.projected)) {
         if (S.inspectionPage==='family') parts[2]=q.returnMSA || '-';
         parts.push(q.domain);
@@ -115,7 +123,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   }
   function map(save=true) {
     const was=S.inspectionPage;
-    if (q) q.domain=q.projected=q.returnMSA=null;
+    if (q) q.domain=q.projected=q.returnMSA=q.interval=null;
     page('');
     if (save) writeRoute();
     if (q && was) $(was==='pair'?'inspect-pairs':'inspect-family').focus({preventScroll:true});
@@ -158,7 +166,6 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     $('pair-back').title=p.title || p.uniprot;
     $('chain-a').querySelector('span').textContent=label(p);
     $('jump-site').querySelector('label').textContent=label(p)+' residue';
-    $('query-region').innerHTML=workbenchLink('Search a region',{ q:p.uniprot, panel:'regions' });
     $('switch-method').hidden=!p.graph_paths;
     ctx.chain=api('/api/ca/'+encodeURIComponent(p.uniprot),{signal:ctx.request.signal}).then(ca=>{
       if (ca.uniprot!==p.uniprot || ca.L!==p.L) throw Error('Query mismatch');
@@ -172,9 +179,11 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (!q) return;
     q.projected=null;
     if (!route) {map(false);return;}
-    const i=byId(q,route.target), pos=Number(route.position);
+    const i=byId(q,route.target), [token,range]=String(route.position).split(':'), pos=Number(token);
     q.rank=i>=0?i:0;
     q.pin=Number.isInteger(pos) && pos>0 && pos<=q.p.L ? pos-1 : null;
+    const [a,b]=/^\d+-\d+$/.test(range) ? range.split('-').map(Number) : [];
+    q.interval=q.pin!=null && a>=1 && a<=pos && pos<=b && b<=q.p.L && b-a>=2 ? [a-1,b-1] : null;
     q.mode=route.method==='graph' && q.p.graph_paths?'graph':'full';
     q.domain=/^(domains|multiple|dom_[1-9]\d*)$/.test(route.method) ? route.method : '';
     const mapped=route.method==='msa' || !!q.domain;
@@ -257,24 +266,27 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   function updateDistances() {
     const list=q.projected;
     const paired=list && q.pin!=null ? list.hits.filter(h=>h.target_index[q.pin]>=0) : [];
-    const ready=paired.filter(h=>q.distances.has(list.mode+'/'+h.uniprot)).length;
+    const measured=paired.map(h=>q.distances.get(list.mode+'/'+h.uniprot)?.[q.pin]).filter(Number.isFinite);
+    const ready=measured.length;
     if (document.activeElement===checkDistances && ready===paired.length) $('hit-heading').focus({preventScroll:true});
     checkDistances.hidden=!paired.length || ready===paired.length;
     checkDistances.textContent=checking?'Stop':ready?'Check remaining distances':'Check 3D distances';
     text('check-progress',checking ? ready+' of '+paired.length+' fitted' :
-      ready===paired.length && ready ? '· Cα distances at the selected site' :
+      ready===paired.length && ready ? measured.filter(d=>d<5).length+' of '+ready+' site Cα distances under 5 Å' :
       list?.failed ? ready+' of '+paired.length+' fitted. Some fits are unavailable.' : '');
     if (!paired.length) return;
     for (const el of $('hit-list').querySelectorAll('[data-accession]')) {
       const span=el.querySelector('.site-distance');
-      const d=q.distances.get(list.mode+'/'+el.dataset.accession)?.[q.pin];
+      const distances=q.distances.get(list.mode+'/'+el.dataset.accession);
+      const d=distances?.[q.pin];
       span.hidden=!Number.isFinite(d);
       if (span.hidden) continue;
       const value=d.toFixed(2)+' Å';
       span.textContent=value;
-      span.title='Cα distance at the selected site in the fixed alignment fit';
+      const context=windowCounts(distances);
+      span.title='Site Cα distance in the alignment fit. '+context;
       if (!el.dataset.label) el.dataset.label=el.getAttribute('aria-label');
-      el.setAttribute('aria-label',el.dataset.label+' · Cα distance '+value);
+      el.setAttribute('aria-label',el.dataset.label+' · Cα distance '+value+' · '+context);
     }
   }
   checkDistances.onclick=async()=>{
@@ -468,6 +480,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       if (q!==ctx || version!==revision) return;
       if (!ca || fit.j.a.seq!==ca.seq) throw Error('Inconsistent sequence');
       ctx.fit=fit;
+      ctx.windowShown=null;
       scene?.overlay(points(fit.j.b,fit.j.query_frame),fit.a,fit.b);
       $('pair-loading').hidden=true;
       $('pair-evidence').hidden=false;
@@ -511,7 +524,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     ];
     $('fit-metrics').innerHTML=rows.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('');
     if (q.domain) $('fit-note').textContent+=' The selected region filters the proteins. Every aligned pair contributes to the fit, including pairs outside the region.';
-    if (q.projected) $('fit-note').textContent+=' The window includes up to 15 query residues on each side. Counts use the displayed Cα distances in the same fit. Focusing hides residues outside the window.';
+    if (q.projected || q.interval) $('fit-note').textContent+=' With no selected range, the window includes up to 15 query residues on each side. Counts use the displayed Cα distances in the same fit. Focusing hides residues outside the window.';
     $('chain-a').disabled=$('chain-b').disabled=sceneError;
     focusWindow();
     $('query-site').value=q.pin==null?'':q.pin+1;
@@ -534,7 +547,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     t.setAttribute('aria-valuenow',Math.max(1,i+1));
     t.setAttribute('aria-valuetext',i<0?'No residue':aa(seq,i));
   }
-  function drawTrack(id,map,name) {
+  function trackShape(map) {
     let path='', i=0;
     while (i<map.length) {
       if (map[i]<0) { i++;continue; }
@@ -542,8 +555,11 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       while (i<map.length && map[i]>=0) i++;
       path+='M'+start+' 0H'+i+'V10H'+start+'Z';
     }
+    return '<svg aria-hidden="true" viewBox="0 0 '+map.length+' 10" preserveAspectRatio="none"><path d="'+path+'" fill="currentColor"/></svg>';
+  }
+  function drawTrack(id,map,name) {
     const t=$(id);
-    t.innerHTML='<svg aria-hidden="true" viewBox="0 0 '+map.length+' 10" preserveAspectRatio="none"><path d="'+path+'" fill="currentColor"/></svg><i hidden></i>';
+    t.innerHTML=trackShape(map)+'<i hidden></i>';
     t.setAttribute('aria-label',name+' residue'); t.setAttribute('aria-valuemax',map.length);
   }
   function track(id,side) {
@@ -555,7 +571,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     t.onclick=e=>{if (q?.fit) trace(pos(e),side,true);};
     t.onkeydown=e=>{
       if (!q?.fit) return;
-      if (e.key==='Escape') {e.preventDefault();dropPin();return;}
+      if (e.key==='Escape' && !q.interval) {e.preventDefault();dropPin();return;}
       let p=(side?(q.pin==null?q.targetOnly:q.fit.a[q.pin]):q.pin)??-1;
       if (e.key==='ArrowRight'||e.key==='ArrowUp') p+=e.shiftKey?10:1;
       else if (e.key==='ArrowLeft'||e.key==='ArrowDown') p-=e.shiftKey?10:1;
@@ -576,38 +592,52 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   }
   // The window is in query sequence coordinates. Count only the displayed
   // distances, which the server rounds to hundredths of an ångström.
-  function siteWindow() {
-    if (!q.projected || q.pin==null || q.fit.a[q.pin]<0) return null;
-    const {a,d}=q.fit;
-    const first=Math.max(0,q.pin-15), last=Math.min(a.length-1,q.pin+15);
+  function queryWindow() {
+    return q.interval || [Math.max(0,q.pin-15), Math.min(q.p.L-1,q.pin+15)];
+  }
+  function windowCounts(d) {
+    const [first,last]=queryWindow();
     let total=0, close=0;
-    for (let i=first;i<=last;i++) if (a[i]>=0) { total++; if (d[i]<5) close++; }
-    return {first,last,total,close,range:(first+1)+'–'+(last+1)};
+    for (let i=first;i<=last;i++) if (Number.isFinite(d[i])) { total++; if (d[i]<5) close++; }
+    return 'Query '+(first+1)+'–'+(last+1)+' · '+(total ? close+' of '+total+' aligned pairs under 5 Å' : 'No aligned pairs');
+  }
+  function siteWindow() {
+    if (!q.interval && (!q.projected || q.pin==null || q.fit.a[q.pin]<0)) return null;
+    const [first,last]=queryWindow();
+    return {first,last,range:(first+1)+'–'+(last+1)};
   }
   function focusWindow() {
     const span=siteWindow(), {a,b}=q.fit;
-    if (!span) q.focusWindow=false;
+    const paired=span && a.subarray(span.first,span.last+1).some(k=>k>=0);
+    $('query-region').innerHTML=(span && rangeLink(q.p.uniprot,[span.first,span.last])) ||
+      workbenchLink('Search a region',{ q:q.p.uniprot, panel:'regions' });
+    if (!paired) q.focusWindow=false;
+    // Moving the pin inside an unchanged crop must preserve camera zoom.
+    if (q.focusWindow && q.windowShown===span.range) return;
     let masks=null;
     if (q.focusWindow) {
       masks=[a.map((_,i)=>i>=span.first && i<=span.last?i:-1),
         b.map(i=>i>=span.first && i<=span.last?i:-1)];
     }
     if (masks || q.windowShown) scene?.focus(masks);
-    q.windowShown=!!masks;
+    q.windowShown=masks ? span.range : null;
     for (const [side,id] of ['track-a','track-b'].entries()) {
       const track=$(id);
       track.querySelector('.trace-window')?.remove();
       if (!masks) continue;
-      const mask=masks[side], length=mask.length;
-      const left=mask.findIndex(i=>i>=0), right=mask.findLastIndex(i=>i>=0);
+      // Outline the query interval. Fill only the paired runs on both tracks,
+      // since a contiguous query selection may skip entire target insertions.
       const band=document.createElement('span');
       band.className='trace-window';
-      band.style.left=100*left/length+'%';
-      band.style.width=100*(right-left+1)/length+'%';
-      track.append(band);
+      if (!side) {
+        band.style.setProperty('--start',100*span.first/a.length+'%');
+        band.style.setProperty('--width',100*(span.last-span.first+1)/a.length+'%');
+      }
+      band.innerHTML=trackShape(side ? masks[1] : masks[0].map(i=>i<0 ? -1 : a[i]));
+      track.querySelector('i').before(band);
     }
     const button=$('focus-site');
-    button.hidden=!span || !scene;
+    button.hidden=!paired || !scene;
     $('try-site').hidden=!!span;
     press('focus-site',!!masks);
     if (span) {
@@ -640,11 +670,12 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       if (q.pin!=null) {
         const {paired,total}=partnerSummary();
         const region=siteWindow();
-        tip=region ? 'Query '+region.range+' · '+region.close+' of '+region.total+' aligned pairs under 5 Å'
+        tip=region ? windowCounts(q.fit.d)
           : paired+' of '+total+' neighbors aligned at '+aa(q.ca.seq,q.pin);
         $('show-partners').hidden=paired===0 || paired===total;
       }
     }
+    if (q.interval && !q.projected) tip=windowCounts(q.fit.d)+'. '+tip;
     $('site-tip').querySelector('span').textContent=tip;
   }
   $('check-all').onclick=async()=>{
@@ -689,12 +720,14 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (commit) {
       if (q.projected && q.pin!==i) q.projected.filterAt=null;
       q.pin=i<0?null:i; q.targetOnly=i<0?j:-1; q.preview=null;
+      if (q.interval && (i<q.interval[0] || i>q.interval[1])) q.interval=null;
       updateSteps(); focusWindow();
       $('query-site').value=i<0?'':i+1; writeRoute();
     } else q.preview=[i,j];
     renderSite();
   }
   function dropPin() {
+    q.interval=null;
     q.pin=q.preview=null; q.targetOnly=-1; q.checking=false; $('query-site').value='';
     if (q.projected) q.projected.filterAt=null;
     updateSteps(); focusWindow(); renderSite();writeRoute();
@@ -703,7 +736,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   $('jump-site').onsubmit=e=>{e.preventDefault();trace(+$('query-site').value-1,0,true);};
   $('try-site').onclick=()=>trace(exampleSite(),0,true);
 
-  const alignment = createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa, fmt });
+  const alignment = createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa, fmt, rangeLink });
   const tools = $('family-tools'), extra = $('family-extra');
   function closeAnalysis(returnFocus = false) {
     if (extra.hidden) return false;
@@ -873,9 +906,10 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
         for (const h of list.hits) ctx.maps.set(list.mode + '/' + h.uniprot, h.target_index);
       }
       const n = alignment.open({
-        data, query, chain, hit, state, pin:ctx.pin,
-        pinSite(pos) {
+        data, query, chain, hit, state, pin:ctx.pin, interval:ctx.interval,
+        pinSite(pos, interval) {
           if (deep && pos !== ctx.pin) closeAnalysis();
+          ctx.interval = interval;
           ctx.pin = pos; ctx.targetOnly = -1; writeRoute();
         },
         inspect: list ? () => { ctx.projected = list; choose(true); } : null,
@@ -926,6 +960,11 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       return true;
     }
     if (closeAnalysis(true)) return true;
+    if (S.inspectionPage==='family' && alignment.clearInterval()) return true;
+    if (S.inspectionPage==='pair' && q?.interval && q.fit) {
+      q.interval=null; q.focusWindow=false; focusWindow(); renderSite(); writeRoute();
+      return true;
+    }
     if (S.inspectionPage==='pair' && q?.projected) { family(false);return true; }
     if (S.inspectionPage==='family' && q?.domain) { family(false,null,'');return true; }
     if (S.inspectionPage) { map();return true; }

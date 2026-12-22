@@ -344,14 +344,14 @@
   <div id="family-content" hidden>
     <div class="family-nav">
       <div class="query-tools"><form id="find-site" role="search">
-        <input id="residue-search" type="text" autocomplete="off" spellcheck="false" placeholder="Residue or motif" aria-label="Find a query residue or sequence motif" aria-describedby="find-note" title="Enter a query position, residue or amino acid sequence">
+        <input id="residue-search" type="text" autocomplete="off" spellcheck="false" placeholder="Residue, range or motif" aria-label="Find a query residue, range or motif" aria-describedby="find-note" title="Find a position, a range like 24–54, or a sequence in the query">
         <span id="motif-count" role="status"></span>
         <button type="submit" title="Find in query. Press Enter again for the next match." aria-label="Find next in query">→</button>
       </form><span class="coverage-label">Neighbor coverage</span></div>
       <div class="overview-wrap">
         <button id="family-overview" type="button" aria-label="Move the visible alignment window" aria-describedby="coverage-help">
           <svg aria-hidden="true" preserveAspectRatio="none"><path/></svg>
-          <span id="site-ticks" aria-hidden="true"></span><i id="family-window"></i><i id="overview-pin" hidden></i>
+          <span id="site-ticks" aria-hidden="true"></span><i id="family-window"></i><i id="overview-span" hidden></i><i id="overview-pin" hidden></i>
         </button>
       </div>
     </div>
@@ -362,13 +362,17 @@
       <div id="family-rail">
         <div id="family-tree"></div><div id="family-names"></div>
       </div>
-      <div id="family-seqs" role="grid" tabindex="0" aria-label="Alignment by query position" aria-describedby="grid-help"></div>
+      <div id="family-seqs" role="grid" tabindex="0" aria-label="Alignment by query position" aria-describedby="grid-help interval-help"></div>
     </div>
     <div class="family-focus">
       <button id="family-site" hidden title="Return to the pinned query residue"></button>
+      <button id="jump-group" title="Pan to the current region and keep the pin" hidden></button>
+      <button id="clear-interval" hidden></button>
       <span id="family-summary" aria-live="polite"></span>
       <span id="site-scores" hidden></span>
       <button id="compare-site" aria-haspopup="dialog" hidden></button>
+      <span id="interval-link" hidden></span>
+      <span id="interval-status" class="interval-sr" role="status"></span>
       <span id="family-cell" class="mono"></span>
     </div>
   </div>
@@ -383,8 +387,9 @@
       <div>
         <p id="region-help" hidden>Each strip shows mapped positions on the query. Pick a region above the alignment to see a structural distance tree for overlapping hits. The ranges summarize shared coverage and can overlap. A region filters which proteins appear. The alignment and fit still use every mapped pair. A protein in two trees can have gaps within either range.</p>
         <p id="grid-help">Each column is a query residue. Scroll sideways, drag the letters, or use the arrow keys. Click a cell to pin it. Choose a protein name to compare in 3D. Compare at a position sorts hits by sequence identity across all aligned pairs, with X counted as a mismatch.</p>
-        <p id="coverage-help">The blue profile counts neighbors with a residue at each query position. Drag the outlined window to pan. Search for a number, a residue like T404, or a sequence in the query. Press Enter again for the next match.</p>
-        <p id="feature-help">Violet marks flag similar local structures with variable amino acids. Choose Conserved in 3D to visit each site. These are leads for comparison. Similar geometry alone cannot establish common ancestry, function or evolutionary direction.</p>
+        <p id="coverage-help">The blue profile counts hits with a residue at each query position. Drag the outlined window to pan. Find a number, a residue like T404, or a sequence. Press Enter again for the next match.</p>
+        <p id="interval-help">Type a query range like 24–54, or pin a residue and Shift-click the other end. Gold marks the interval. Press Escape to clear it. The range changes which pairs you inspect in 3D while keeping the original fit.</p>
+        <p id="feature-help">Violet marks flag similar local structures with variable amino acids. Mean 0p similarity compares residue vectors across the group. Check individual distances in 3D. Similar geometry alone cannot establish common ancestry, function or evolutionary direction.</p>
         <p id="neighbor-scores">Up to 12 sites are shown. The neighborhood includes the query. At least 70% of rows have a residue, mean 0p residue-vector similarity is at least 0.85, and amino acid entropy is at least 2.8 bits. The neighbor count excludes the query.</p>
         <p id="domain-scores" hidden>Violet sites use all domain hits. Each needs at least eight aligned hits across three groups, 70% occupancy among hits spanning that column, mean 0p residue-vector similarity of 0.85 or higher and amino acid entropy of at least 2.8 bits. Unclassified hits count separately. Choose All to see up to 12 sites.</p>
         <p id="retrieval-note" hidden></p>
