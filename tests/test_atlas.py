@@ -642,7 +642,7 @@ def t_bookmarks(c):
         assert len(groups["Well-modeled large proteins"]) == 4
         assert all(b["L"] >= 600 and b["plddt"] >= 90 for b in groups["Well-modeled large proteins"])
     if S.BASE.lookup("Q99ZW2") is not None:
-        assert any(b["uniprot"] == "Q99ZW2" for b in groups["Iconic & CRISPR proteins"])
+        assert any(b["uniprot"] == "Q99ZW2" for b in groups["Examples"])
     t0 = time.perf_counter()
     c.get("/api/bookmarks")
     cached = (time.perf_counter() - t0) * 1000

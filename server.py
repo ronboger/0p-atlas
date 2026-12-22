@@ -2190,7 +2190,7 @@ def bookmarks():
         out.append(d)
 
     for acc, label in ICONIC_PROTEINS.items():
-        add("Iconic & CRISPR proteins", BASE.lookup(acc), label, acc)
+        add("Examples", BASE.lookup(acc), label, acc)
     for i in s.hub_order[:6]:
         add("Most common fold hubs", i, BASE.name(i), f"{s.deg[i]:,} structural neighbors · {BASE.L[i]:,} aa")
     if s.plddt is not None:
@@ -2204,7 +2204,7 @@ def bookmarks():
             f"{s.clusters[c]['n']:,} proteins")
     s._bookmarks = {"bookmarks": out, "cas13_checked": list(CAS13_CANDIDATES),
                     "cas13_found": [b["uniprot"] for b in out if b["uniprot"] in CAS13_CANDIDATES
-                                    and b["group"] == "Iconic & CRISPR proteins"], "version": s.version}
+                                    and b["group"] == "Examples"], "version": s.version}
     return s._bookmarks
 
 
