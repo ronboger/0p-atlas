@@ -1227,19 +1227,22 @@ class PhyloStore:
         aligned_aa[valid] = aa[j]
         aligned_conf[valid] = conf[j]
         cc[valid] = np.clip(np.einsum("ij,ij->i", query[valid], target[j]), -1, 1)
-        return aligned_aa, cc, aligned_conf
+        return aligned_aa, cc, aligned_conf, mapping
 
     def _neighborhood_msa(self, ids, members, newick):
         chains = [self._residue_pool.submit(self._residues.chain, i, m["L"])
                   for i, m in zip(ids, members, strict=True)]
         query, aa, conf = chains[0].result()
         query_cc = np.clip(np.einsum("ij,ij->i", query, query), 0, 1)
-        rows = [(aa.astype(np.int16), query_cc, conf)]
+        rows = [(aa.astype(np.int16), query_cc, conf, None)]
         # Submit the longest jobs first to reduce the tail of the parallel MSA.
         schedule = sorted(range(1, len(chains)), key=lambda i: -members[i]["L"])
         alignments = {i: self._align_pool.submit(self._align_neighbor, query, chains[i]) for i in schedule}
         rows.extend(alignments[i].result() for i in range(1, len(chains)))
-        aligned, similarities, confidence = map(np.stack, zip(*rows, strict=True))
+        # The projected strings omit target insertions, so counting non-gaps
+        # cannot recover target residue numbers. Retain the original DP indices.
+        letters, scores, quality, mappings = zip(*rows, strict=True)
+        aligned, similarities, confidence = map(np.stack, (letters, scores, quality))
         width = len(query)
         coverage = (aligned >= 0).sum(axis=0)
         occ = coverage / len(rows)
@@ -1287,7 +1290,7 @@ class PhyloStore:
         logo = {"profile_len": width, "consensus": consensus, "columns": columns}
         chars = _AA_BYTES[np.maximum(aligned, 0)]
         chars[aligned < 0] = ord("-")
-        return tracks, logo, [row.tobytes().decode("ascii") for row in chars]
+        return tracks, logo, [row.tobytes().decode("ascii") for row in chars], mappings
 
     def build_neighborhood_phylo(self, dom_id: int, s, max_members: int = 24) -> dict:
         dom_id = int(dom_id)
@@ -1354,10 +1357,11 @@ class PhyloStore:
         for m in members:
             m.update(tree_label=m["uniprot"], loo_anomaly=None, is_outlier=False)
         newick, order = _distance_tree(distances, [m["uniprot"] for m in members])
-        tracks, logo, sequences = self._neighborhood_msa(ids, members, newick)
+        tracks, logo, sequences, mappings = self._neighborhood_msa(ids, members, newick)
         aligned = [
             {**{key: members[i][key] for key in ("uniprot", "title", "organism", "superkingdom_name")},
-             "is_query": i == 0, "tm_q": tm_q[i], "seq": sequences[i]}
+             "is_query": i == 0, "tm_q": tm_q[i], "seq": sequences[i], "L": members[i]["L"],
+             **({"target_index": mappings[i].tolist()} if i else {})}
             for i in order
         ]
         counts = dict.fromkeys(_SUPERKINGDOMS, 0)
