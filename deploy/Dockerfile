@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt /wheels/*.whl && rm -rf /whee
     useradd --create-home --uid 10001 atlas && mkdir -p /var/cache/0p-atlas && chown atlas:atlas /var/cache/0p-atlas
 COPY server.py phylo_store.py atlas_export_reader.py meta_index.py graph_metrics.py DESIGN_ADVICE.md ./
 COPY static/ ./static/
+COPY data/ ./data/
 COPY --from=builder /app/bin/ ./bin/
 ENV AFDB_ROOT=/data/atlas AFDB_ATLAS_DIR=/data/atlas/atlas_data \
     AFDB_META=/data/atlas/db/afdb_cluster_2m_0p_careflect.meta \

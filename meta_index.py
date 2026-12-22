@@ -16,6 +16,7 @@ CLI
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -66,8 +67,15 @@ REMOTE_TIMEOUT_S = 2.0
 FUNCTION_NOTE_MAX = 320
 SCHEMA_VERSION = "1"
 
+COMMUNITY_ANNOTATIONS = Path(
+    os.environ.get(
+        "AFDB_COMMUNITY_ANNOTATIONS",
+        str(Path(__file__).resolve().parent / "data" / "community_annotations.tsv"),
+    )
+)
+
 # Higher rank wins when two sources disagree on title/organism.
-SOURCE_RANK = {"uniprot": 6, "curated": 5, "uniprot_search": 4, "pdb": 3, "scan": 3,
+SOURCE_RANK = {"uniprot": 6, "community": 5, "curated": 5, "uniprot_search": 4, "pdb": 3, "scan": 3,
                "annotation": 2, "profile": 2}
 _ACC_RE = re.compile(r"^[A-Z0-9]{6,10}$")
 _AF_ID_RE = re.compile(r"^AF-(.+?)-F\d+(?:-model_v\d+)?$", re.I)
@@ -524,6 +532,7 @@ class MetaIndex:
             n_rows = con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
         if n_rows < 1000:
             self.load_info["seeded"] = self._seed()
+        self.load_info["community_synced"] = self._sync_community_annotations()
         with self._read_con() as con:
             self.load_info["n_cached"] = con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
         self.load_s = time.time() - t0
@@ -639,6 +648,46 @@ class MetaIndex:
         return pdb_org or ""
 
     # ------------------------------------------------------------------ seeding
+    def _sync_community_annotations(self) -> int:
+        """Upsert DOI-cited community annotations whenever data/community_annotations.tsv changes."""
+        path = COMMUNITY_ANNOTATIONS
+        if not path.is_file():
+            return 0
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return 0
+        sha = hashlib.sha256(raw).hexdigest()[:16]
+        with self._read_con() as con:
+            row = con.execute("SELECT value FROM kv WHERE key='community_sha'").fetchone()
+        if row and row[0] == sha:
+            return 0
+        rows = []
+        lines = [ln for ln in raw.decode("utf-8", errors="replace").splitlines()
+                 if ln.strip() and not ln.lstrip().startswith("#")]
+        if len(lines) >= 2:
+            for rec in csv.DictReader(lines, delimiter="\t"):
+                acc = (rec.get("uniprot") or "").strip().upper()
+                title = (rec.get("name") or "").strip()
+                if not acc or not title:
+                    continue
+                i = self._lookup(acc)
+                if i is None:
+                    continue
+                gene = (rec.get("gene") or "").strip() or None
+                note = (rec.get("note") or "").strip()
+                cite = (rec.get("citation") or "").strip()
+                doi = (rec.get("doi") or "").strip()
+                if not note and (cite or doi):
+                    note = f"{cite} (doi:{doi})" if cite and doi else (cite or f"doi:{doi}")
+                rows.append((i, acc, title, gene, self._organism_for(i), note or None, "community"))
+        if rows:
+            self._upsert(rows)
+        with self._lock:
+            self.con.execute("INSERT OR REPLACE INTO kv(key, value) VALUES('community_sha', ?)", (sha,))
+            self.con.commit()
+        return len(rows)
+
     def _seed(self) -> dict:
         counts = {"profile": 0, "annotation": 0, "curated": 0}
         if self.base is None:

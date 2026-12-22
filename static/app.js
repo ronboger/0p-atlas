@@ -1360,8 +1360,13 @@ self.onmessage = async (e) => {
     ].filter(Boolean).join('<span class="muted" aria-hidden="true">·</span>');
     $('protein-gene').textContent = p.gene ? `Gene · ${p.gene}` : '';
     $('protein-gene').classList.toggle('hidden', !p.gene);
-    $('protein-function').textContent = p.function_note || '';
-    $('protein-function').classList.toggle('hidden', !p.function_note);
+    const isUnchar = !p.title || /^uncharacterized protein$/i.test(p.title);
+    const famName = p.phylo?.family_name;
+    const inferred = isUnchar && famName && !/^uncharacterized structural family/i.test(famName)
+      ? `Inferred from structural family: ${famName}` : '';
+    const fnText = [inferred, p.function_note || ''].filter(Boolean).join(' · ');
+    $('protein-function').textContent = fnText;
+    $('protein-function').classList.toggle('hidden', !fnText);
   }
   function hydrateDescriptions(p, rows) {
     const updateHeader = (entry, prefer) => {
@@ -1968,18 +1973,19 @@ self.onmessage = async (e) => {
 
   // ---------------------------------------------------------------- phylogeny workspace
   const PHYLO_FEEDS = [
-    ['luca', 'LUCA', 'Candidates for ancestry before bacteria and archaea diverged'],
-    ['crispr', 'CRISPR & Cas', 'Explore structural families and neighborhoods for Cas proteins'],
-    ['nesting', 'Transfers', 'Candidate transfers between domains of life'],
-    ['invisible_sites', '3D Sites', 'Conserved 3D sites with variable amino acids'],
-    ['ultra_stasis', 'Ultra-Stasis', 'Long-term conservation of protein shape'],
-    ['fusions', 'Fusions', 'Families found together on the same protein'],
-    ['novel', 'Novel Dark', 'Structural families without a known sequence family'],
-    ['largest', 'Largest', 'Families with the most members'],
+    ['largest', 'All Families', 'Browse all 78,847 structural families by size'],
+    ['novel', 'Dark / Unannotated', 'Structural families with no Pfam or PGAP sequence match'],
+    ['fusions', 'Fusion Hubs', 'Domain families reused across the most multi-domain architectures'],
+  ];
+  const PHYLO_EXAMPLES = [
+    ['U2UMQ6', 'AsCas12a', 'AsCas12a (U2UMQ6) — open Shared Domains to see TnpB, RuvC, and Ydc2 homologs'],
+    ['Q99ZW2', 'SpCas9', 'SpCas9 (Q99ZW2) — 3D Homolog MSA & standalone HNH / PAM-interacting domains'],
+    ['A0A7C5SD50', 'Cas13an13', 'Cas13an13 (A0A7C5SD50) — ancestral Type VI RNase (Yoon et al., Science 2024)'],
+    ['C9SE96', 'AROM fusion', 'Pentafunctional AROM polypeptide (C9SE96) — classic 5-enzyme fusion'],
   ];
   const TREE_SOURCES = [['joint_ml', 'Structure + Seq ML'], ['struct_ml', 'Structure ML'], ['struct_dist', '3D Distance']];
   const phylo = {
-    kind: 'luca', items: [], query: '', total: 0, next: 0, listRequest: null, familyRequest: null,
+    kind: 'largest', items: [], query: '', total: 0, next: 0, listRequest: null, familyRequest: null,
     family: null, context: null, started: false, treeMode: 'phylogram', resizeCharts: null, feedActive: true,
   };
   const phyloNumber = (v, digits = 2) => Number.isFinite(v) ? v.toFixed(digits) : '—';
@@ -2024,13 +2030,27 @@ self.onmessage = async (e) => {
     if (!r.ok) throw new Error(r.status);
     return r.json();
   }
+  function renderPhyloExamples() {
+    const box = $('phylo-examples');
+    if (!box || box.childElementCount) return;
+    box.innerHTML = `<span class="tiny muted">Try:</span>` + PHYLO_EXAMPLES.map(([acc, label, tip]) =>
+      `<button type="button" class="phylo-example-pill" data-example-acc="${acc}" title="${esc(tip)}">${esc(label)}</button>`
+    ).join('');
+    box.onclick = (e) => {
+      const btn = e.target.closest('[data-example-acc]');
+      if (btn) openProteinPhylo(btn.dataset.exampleAcc);
+    };
+  }
   function initPhyloWorkspace() {
     if (!S.stats) { if (!phylo.familyRequest) phyloMessage('Loading phylogeny data…'); return; }
     const stats = S.stats.phylo_stats;
     $('phylo-stats').textContent = stats
-      ? `${fmt(stats.n_families)} families · ${kfmt(stats.n_placed_total)} proteins placed`
+      ? `MSAs & Trees for all ${(S.stats.n_proteins / 1e6).toFixed(2)}M proteins · ${fmt(stats.n_families)} structural families`
       : 'Phylogeny data unavailable';
-    $('phylo-stats').title = stats ? `${fmt(stats.n_placed_total)} proteins placed` : '';
+    $('phylo-stats').title = stats
+      ? `${fmt(stats.n_placed_total)} proteins in ${fmt(stats.n_families)} strict full-length families; live 3D MSAs, BME trees, and Shared Domains on demand for all ${fmt(S.stats.n_proteins)} proteins.`
+      : '';
+    renderPhyloExamples();
     renderPhyloFeeds();
     $('phylo-search').disabled = !S.stats.phylo_available;
     if (!S.stats.phylo_available) {

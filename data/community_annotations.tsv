@@ -1,0 +1,8 @@
+# Open, DOI-backed community protein annotations for 0p-Atlas.
+# Used when 2022 AFDB PDB headers are uncharacterized and UniProt TrEMBL entries
+# have been purged to UniParc. Active UniProtKB entries (rank 6) always take precedence.
+# Submit additions via PR with a published DOI.
+uniprot	name	gene	citation	doi	note
+A0A7C5SD50	Cas13an13 ancestral CRISPR-Cas13 ribonuclease	cas13an13	Yoon et al., Science 2024	10.1126/science.adq0553	Compact 449-aa ancestral Type VI CRISPR-Cas13 ribonuclease with dual HEPN domains (Yoon et al., Science 385, 538-543, 2024; doi:10.1126/science.adq0553).
+A0A5M8P998	Cas13an1 ancestral CRISPR-Cas13 ribonuclease	cas13an1	Yoon et al., Science 2024	10.1126/science.adq0553	Compact 577-aa ancestral Type VI CRISPR-Cas13 ribonuclease with dual HEPN domains (Yoon et al., Science 385, 538-543, 2024; doi:10.1126/science.adq0553).
+A0A3S5XYX8	AbiD/F single-HEPN defense ribonuclease	abiD/F	Yoon et al., Science 2024	10.1126/science.adq0553	Single-HEPN abortive-infection defense ribonuclease structurally homologous to Cas13 HEPN domains (Yoon et al., Science 385, 538-543, 2024; doi:10.1126/science.adq0553).

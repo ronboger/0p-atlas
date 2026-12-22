@@ -733,3 +733,8 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .about-links a { color: var(--accent, #60a5fa); text-decoration: none; }
 .about-links a:hover { text-decoration: underline; }
 @media (max-width: 720px) { #hud-tagline { display: none; } }
+
+/* Phylogeny Try-an-example pills */
+.phylo-examples { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 6px 0 2px; }
+.phylo-example-pill { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line, rgba(255,255,255,.14)); background: rgba(128,128,128,.08); color: var(--fg); font: inherit; font-size: 11px; cursor: pointer; }
+.phylo-example-pill:hover { border-color: var(--accent, #60a5fa); background: rgba(96,165,250,.14); }
