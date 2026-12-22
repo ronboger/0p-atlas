@@ -9,8 +9,49 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
   const clamp = (i, n) => Math.max(0, Math.min(n - 1, i));
   const cellId = (row, col) => 'res-' + row + '-' + col;
 
+  // Different domains can have incompatible trees. The all-hits view uses
+  // exact query coverage instead of inventing one topology for all domains.
+  function strips(data, query) {
+    const rows = [...data.aligned_seqs];
+    const start = row => row.is_query ? -1 : row.target_index.findIndex(k => k >= 0);
+    rows.sort((a,b) => start(a) - start(b));
+    if (!rows[0]?.is_query || rows[0].uniprot !== query.uniprot ||
+        new Set(rows.map(row => row.uniprot)).size !== rows.length) throw Error('Invalid domain rows');
+    let path = '';
+    for (const [r,row] of rows.entries()) {
+      if (row.seq.length !== query.L) throw Error('Invalid domain projection');
+      let i = 0;
+      while (i < query.L) {
+        if (row.seq[i] === '-') { i++; continue; }
+        const first = i++;
+        while (i < query.L && row.seq[i] !== '-') i++;
+        path += 'M' + first + ' ' + (r + .33) + 'H' + i + 'v.34H' + first + 'Z';
+      }
+    }
+    const tree = $('family-tree');
+    tree.innerHTML = '<svg role="img" aria-label="Aligned query positions for each hit" viewBox="0 0 ' +
+      query.L + ' ' + rows.length + '" preserveAspectRatio="none"><path d="' + path + '"/></svg><i id="strip-pin" hidden></i>';
+    tree.title = 'Click a strip to inspect that query position and row';
+    tree.onclick = e => {
+      const rect = tree.getBoundingClientRect();
+      const row = Math.floor((e.clientY - rect.top) * rows.length / rect.height);
+      const col = Math.floor((e.clientX - rect.left) * query.L / rect.width);
+      view.motif = null;
+      grid.querySelectorAll('.motif').forEach(cell => cell.classList.remove('motif'));
+      $('motif-count').textContent = '';
+      select(row, col, true);
+      grid.focus({preventScroll:true});
+    };
+    return rows;
+  }
   function layout(data, query) {
     if (data.query_uniprot !== query.uniprot) throw Error('Unexpected neighborhood');
+    const allRegions = data.source === 'deep_3d' && !data.trees?.struct_dist;
+    $('family-tree').classList.toggle('region-strips', allRegions);
+    $('family-tree').onclick = null;
+    $('family-tree').title = '';
+    $('family-corner').textContent = allRegions ? 'Query coverage' : 'Structural distance';
+    if (allRegions) return strips(data, query);
     const byId = new Map(data.aligned_seqs.map(row => [row.uniprot, row]));
     const tree = parseNewick(data.trees.struct_dist, false);
     leadWithQuery(tree, query.uniprot);
@@ -96,7 +137,9 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     const unknown = counts.get('X') || 0, distinct = counts.size - Number(unknown > 0);
     const same = counts.get(ref) || 0;
     output.title = distribution.join(', ');
-    output.textContent = n + ' of ' + (view.rows.length - 1) + ' neighbors aligned' +
+    const outside = view.span && (col + 1 < view.span[0] || col + 1 > view.span[1]);
+    output.textContent = (outside ? 'Outside ' + view.span.join('–') + ' · ' : '') +
+      n + ' of ' + (view.rows.length - 1) + (view.deep ? ' hits aligned' : ' neighbors aligned') +
       (n && ref !== 'X' ? ' · ' + same + (same === 1 ? ' retains ' : ' retain ') + ref : '') +
       (distinct > 1 ? ' · ' + distinct + ' amino acids' : '') + (unknown ? ' · ' + unknown + ' unknown' : '');
   }
@@ -137,7 +180,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     if (current >= 0) {
       const s = sites[current];
       scores.textContent = 'Mean 3D similarity ' + s.cc.toFixed(2) + ' · AA entropy ' + s.aa_entropy.toFixed(2) + ' bits';
-      scores.title = 'Mean 0p residue-vector similarity and amino acid entropy. Occupancy including the query is ' +
+      scores.title = 'Mean 0p residue-vector similarity and amino acid entropy. Occupancy ' +
+        (view.deep ? 'among hits spanning this position is ' : 'including the query is ') +
         (100 * s.occ).toFixed(1) + '%.';
     }
     const inspect = $('compare-site');
@@ -160,6 +204,11 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     const { cursor, pin, row, rows } = view;
     markRuler();
     markFeatures();
+    const stripPin = $('strip-pin');
+    if (stripPin) {
+      stripPin.hidden = pin == null;
+      if (pin != null) stripPin.style.left = 100 * (pin + .5) / view.length + '%';
+    }
     const cell = $(cellId(row, cursor));
     if (cell) grid.setAttribute('aria-activedescendant', cell.id);
     else grid.removeAttribute('aria-activedescendant');
@@ -202,6 +251,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     const visible = Math.max(1, width / cw);
     state.left = first;
     state.top = scroller.scrollTop;
+    scroller.classList.toggle('scrolled', state.top > 0);
     const windowBox = $('family-window');
     windowBox.style.left = 100 * first / length + '%';
     windowBox.style.width = 100 * Math.min(length - first, visible) / length + '%';
@@ -268,11 +318,13 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     view.pin = view.cursor = clamp(col, view.length);
     view.state.last = view.pin;
     view.pinSite(view.pin);
+    if (!view.row && jump) scroller.scrollTop = 0;
     reveal(view.pin, jump);
     const cell = $(cellId(view.row, view.pin));
     if (cell) {
       const box = cell.getBoundingClientRect(), panel = scroller.getBoundingClientRect();
-      if (box.top < panel.top + ruler.offsetHeight) scroller.scrollTop -= panel.top + ruler.offsetHeight - box.top;
+      const top = panel.top + ruler.offsetHeight + (view.row ? grid.firstChild.offsetHeight : 0);
+      if (box.top < top) scroller.scrollTop -= top - box.top;
       if (box.bottom > panel.top + scroller.clientHeight) scroller.scrollTop += box.bottom - panel.top - scroller.clientHeight;
     }
     mark();
@@ -428,7 +480,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
       return tick;
     }));
     view = { rows, length, state, pin, pinSite, compare, inspect, sites, hit, cw, cursor:pin ?? 0,
-      row:pin === state.last ? state.row ?? 0 : 0 };
+      deep:data.source === 'deep_3d', span:data.span,
+      row:pin === state.last ? clamp(state.row ?? 0, rows.length) : 0 };
     grid.setAttribute('aria-rowcount', rows.length);
     grid.setAttribute('aria-colcount', length);
     scroller.style.setProperty('--members', rows.length);
@@ -451,12 +504,14 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     scroller.scrollLeft = left * cw;
     scroller.scrollTop = pin === state.last ? state.top ?? 0 : 0;
     if (pin != null && (state.last !== pin || state.left == null)) reveal(pin, true);
+    if (pin == null && data.span && state.left == null) reveal(Math.floor((data.span[0] + data.span[1]) / 2) - 1, true);
     state.last = pin;
     paint(true);
     return rows.length;
   }
   function close() {
     view = null;
+    $('family-tree').onclick = null;
     $('find-feature').hidden = true;
     $('find-feature').onclick = $('compare-site').onclick = null;
     drag = null;

@@ -32,7 +32,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (!hits.length) return null;
     hits.sort((a,b) => (a.identity ?? Infinity) - (b.identity ?? Infinity) || b.n - a.n);
     hits.forEach((h,i) => h.rank = i + 1);
-    return { hits, mode:'msa', rank:-1, viewed:false };
+    return { hits, mode:data.source==='deep_3d'?'domains':'msa', rank:-1, viewed:false };
   }
   const stage = $('model-stage'), picker = $('hit-picker');
   let q=null, scene=null, sceneError=false, revision=0;
@@ -70,7 +70,10 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (S.inspectionPage) {
       const list=S.inspectionPage==='pair' ? collection(q) : q;
       parts.push(S.inspectionPage,list.viewed && list.hits[list.rank] ? list.hits[list.rank].uniprot : '-',q.pin==null?'-':q.pin+1);
-      if (S.inspectionPage==='family' && q.returnMSA) {
+      if (q.domain && (S.inspectionPage==='family' || q.projected)) {
+        if (S.inspectionPage==='family') parts[2]=q.returnMSA || '-';
+        parts.push(q.domain);
+      } else if (S.inspectionPage==='family' && q.returnMSA) {
         parts[2]=q.returnMSA;
         parts.push('msa');
       } else if (list.mode!=='full') parts.push(list.mode);
@@ -112,7 +115,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   }
   function map(save=true) {
     const was=S.inspectionPage;
-    if (q) q.projected=q.returnMSA=null;
+    if (q) q.domain=q.projected=q.returnMSA=null;
     page('');
     if (save) writeRoute();
     if (q && was) $(was==='pair'?'inspect-pairs':'inspect-family').focus({preventScroll:true});
@@ -173,8 +176,10 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     q.rank=i>=0?i:0;
     q.pin=Number.isInteger(pos) && pos>0 && pos<=q.p.L ? pos-1 : null;
     q.mode=route.method==='graph' && q.p.graph_paths?'graph':'full';
-    q.returnMSA=route.method==='msa' && route.panel==='family' ? route.target : null;
-    if (route.panel==='pair' && route.method==='msa') {
+    q.domain=/^(domains|multiple|dom_[1-9]\d*)$/.test(route.method) ? route.method : '';
+    const mapped=route.method==='msa' || !!q.domain;
+    q.returnMSA=mapped && route.panel==='family' && route.target!=='-' ? route.target : null;
+    if (route.panel==='pair' && mapped) {
       family(false,route.target);
     } else if (route.panel==='family') {
       q.viewed=i>=0;
@@ -421,7 +426,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       if (mode!=='full' && a.some((target,i)=>target!==ctx.maps.get(key)[i])) {
         throw Error('The fit changed the supplied residue pairs');
       }
-      if (mode==='msa' && j.pairs.some(([i,k])=>h.seq[i]!==j.b.seq[k])) {
+      if ((mode==='msa' || mode==='domains') && j.pairs.some(([i,k])=>h.seq[i]!==j.b.seq[k])) {
         throw Error('The aligned sequence differs from the structure');
       }
       if (mode!=='full' && mode!=='graph') ctx.distances.set(key,d);
@@ -492,7 +497,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     drawTrack('track-a',a,label(q.p)); drawTrack('track-b',b,j.b.uniprot);
     text('coverage-text',pct(j.a.L)+' of query · '+pct(j.b.L)+' of hit' +
       (q.projected?' · '+(100*j.seq_identity).toFixed(1)+'% identity':''));
-    text('pair-count',fmt(n)+' pairs'); text('fit-name',q.projected?'Alignment fit':graph?'Stored 0p alignment':'Full-chain fit');
+    text('pair-count',fmt(n)+' pairs'); text('fit-name',q.domain?'All aligned pairs':q.projected?'Alignment fit':graph?'Stored 0p alignment':'Full-chain fit');
     text('switch-method',graph?'Realign full chains':'Use stored 0p pairs');
     $('original-fit').hidden=graph || !!q.projected;
     text('fit-note',(q.projected?'This fit keeps the alignment’s residue pairs fixed.':graph?'The fit keeps the stored 0p residue pairs fixed.':'This fit realigns both chains. Its residue pairs can differ from the original search.')+
@@ -505,6 +510,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       ...(q.projected ? [] : [['Sequence identity · aligned pairs', f(100*j.seq_identity,1)+'%']])
     ];
     $('fit-metrics').innerHTML=rows.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('');
+    if (q.domain) $('fit-note').textContent+=' The selected region filters the proteins. Every aligned pair contributes to the fit, including pairs outside the region.';
     if (q.projected) $('fit-note').textContent+=' The window includes up to 15 query residues on each side. Counts use the displayed Cα distances in the same fit. Focusing hides residues outside the window.';
     $('chain-a').disabled=$('chain-b').disabled=sceneError;
     focusWindow();
@@ -720,7 +726,10 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       button.setAttribute('aria-expanded', 'true');
       extra.hidden = false;
       extra.dataset.kind = button.dataset.analysis;
-      showFamilyAnalysis(button.dataset.analysis, q.p, q.neighborhood);
+      showFamilyAnalysis(button.dataset.analysis, q.p, q.neighborhood, q.domains, q.pin, id => {
+        const inView = q.visibleRows?.some(row => row.uniprot === id);
+        family(false, id, inView ? q.domain : 'domains');
+      });
       $('family-view').scrollTo({top: $('family-view').scrollHeight,
         behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
     };
@@ -733,13 +742,83 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     closeAnalysis();
   });
 
-  async function family(push = true, fixedTarget = null) {
-    if (!q || (S.inspectionPage === 'family' && push)) return;
-    const ctx = q;
+  const scopes = $('region-choices'), changeScope = $('change-scope');
+  changeScope.onclick = () => family(true, null, q.domain ? '' : 'domains');
+  // Domains share one set of projected residue pairs. Every tree gets its
+  // own visible rows and scroll state. Do not recompute site scores on a subset.
+  function domainRows(ctx, all) {
+    const groups = all.domain_trees || [];
+    const selected = groups.find(g => g.id === ctx.domain);
+    const repeated = all.aligned_seqs.filter(row =>
+      row.is_query || groups.filter(group => group.members.includes(row.uniprot)).length > 1);
+    if (!['domains','multiple'].includes(ctx.domain) && !selected) throw Error('Unknown region');
+    scopes.replaceChildren();
+    if (groups.length) {
+      const title = document.createElement('span');
+      title.textContent = 'Shared regions';
+      scopes.append(title);
+      const choice = (id, name, count, tip) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.region = id;
+        button.setAttribute('aria-pressed', String(ctx.domain === id));
+        button.textContent = name;
+        const n = document.createElement('small');
+        n.textContent = '(' + fmt(count) + ')';
+        button.append(n);
+        button.title = tip;
+        button.setAttribute('aria-label', tip);
+        button.onclick = () => family(true, null, id);
+        scopes.append(button);
+      };
+      choice('domains', 'All', all.aligned_seqs.length - 1, 'Show coverage for all domain matches');
+      for (const g of [...groups].sort((a,b) => a.q_span[0] - b.q_span[0])) {
+        const range = g.q_span.join('–'), count = g.members.length - 1;
+        choice(g.id, range, count, 'Structural tree for query residues ' + range + ' · ' + count + ' matches');
+      }
+      if (repeated.length > 1 && repeated.length < all.aligned_seqs.length) {
+        choice('multiple', groups.length === 2 ? 'In both trees' : 'In multiple trees', repeated.length - 1,
+          'Show hits in more than one region tree. Ranges can overlap.');
+      }
+    }
+    scopes.hidden = !groups.length;
+    const info = all.retrieval || {};
+    const notes = ['The domain search tests candidates from available sources. A missing hit can reflect limited retrieval.'];
+    if (Number.isInteger(info.n_candidates)) notes.push(fmt(info.n_candidates) + ' candidates.');
+    if (info.truncated) notes.push('The search reached its compute limit.');
+    if (!info.incoming_available) notes.push('Incoming matches were unavailable.');
+    text('retrieval-note', notes.join(' '));
+    if (ctx.domain === 'multiple') {
+      if (repeated.length < 2) throw Error('No common tree members');
+      return {...all, aligned_seqs:repeated, msa_tracks:{}};
+    }
+    if (!selected) return all;
+    const members = new Set(selected.members);
+    const aligned_seqs = all.aligned_seqs.filter(row => members.has(row.uniprot));
+    if (!selected.newick || aligned_seqs.length !== members.size) throw Error('Invalid region tree');
+    return {...all, aligned_seqs, span:selected.q_span, trees:{struct_dist:selected.newick}, msa_tracks:{}};
+  }
+
+  async function family(push = true, fixedTarget = null, scope = q?.domain || '') {
+    if (!q || (S.inspectionPage === 'family' && push && scope === q.domain)) return;
+    const ctx = q, deep = !!scope, switching = scope !== (ctx.domain || '');
+    if (switching) {
+      if (!ctx.domain) ctx.previousMSA = ctx.returnMSA;
+      ctx.returnMSA = deep ? null : ctx.previousMSA;
+    }
+    ctx.domain = scope;
     ctx.projected = null;
     page('family');
     const version = revision, query = ctx.p;
-    const hit = ctx.returnMSA || (ctx.viewed ? ctx.hits[ctx.rank]?.uniprot : null);
+    const hit = ctx.returnMSA || (!deep && ctx.viewed ? ctx.hits[ctx.rank]?.uniprot : null);
+    $('family-view').classList.toggle('is-domain', deep);
+    scopes.hidden = true;
+    for (const key of ['region-help','domain-scores','retrieval-note']) $(key).hidden = !deep;
+    $('neighbor-scores').hidden = deep;
+    changeScope.textContent = deep ? '← Neighbors' : 'Shared domains';
+    for (const control of tools.querySelectorAll('[data-analysis]')) {
+      control.hidden = deep || control.dataset.analysis === 'deep';
+    }
     text('family-title', query.uniprot === 'Q99ZW2' ? 'SpCas9' : query.title || query.uniprot);
     const caption = [query.uniprot, query.organism, fmt(query.L) + ' aa'].filter(Boolean);
     text('family-caption', caption.join(' · '));
@@ -747,24 +826,35 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     $('back-match').title = hit || 'Compare with the first structural neighbor';
     tools.querySelector('[data-analysis=profile]').textContent =
       query.phylo?.family_id != null ? 'Family details' : 'Profile & members';
-    $('back-match').hidden = !ctx.hits.length || !!ctx.returnMSA;
+    $('back-match').hidden = deep || !ctx.hits.length || !!ctx.returnMSA;
     $('back-match').onclick = () => compare(ctx.hits[ctx.rank].uniprot);
     $('family-view').scrollTop = 0;
     $('family-content').hidden = true;
     $('family-loading').hidden = false;
-    text('family-loading', 'Loading tree and alignment…');
+    text('family-loading', deep ? 'Finding shared regions…' : 'Loading tree and alignment…');
     $('family-title').focus({preventScroll:true});
     if (!fixedTarget) writeRoute(push);
     try {
-      const [data, chain] = await Promise.all([
-        ctx.neighborhood || api('/api/phylo/neighborhood/' + encodeURIComponent(query.uniprot) + '?limit=14',
-          {signal:ctx.request.signal}), ctx.chain
+      const source = deep ? 'domains' : 'neighborhood';
+      const id = encodeURIComponent(query.uniprot);
+      const path = deep ? 'deep/' + id : 'neighborhood/' + id + '?limit=14';
+      const [response, chain] = await Promise.all([
+        ctx[source] || api('/api/phylo/' + path, {signal:ctx.request.signal}), ctx.chain
       ]);
       if (q !== ctx || revision !== version) return;
+      if (response.query_uniprot !== query.uniprot ||
+          response.source !== (deep ? 'deep_3d' : 'neighborhood_3d')) throw Error('Inconsistent alignment');
+      if (deep && response.aligned_seqs.length < 2) {
+        text('family-loading', response.discovery_notes?.[0]?.detail || 'No shared regions were returned for these candidates.');
+        return;
+      }
+      const data = deep ? domainRows(ctx, response) : response;
+      ctx.viewports ||= {};
+      const state = ctx.viewports[scope] ||= {};
+      const list = chain && alignmentHits(data, query);
+      if (deep && chain && !list) throw Error('Missing mappings');
       $('family-loading').hidden = true;
       $('family-content').hidden = false;
-      ctx.viewport ||= {};
-      const list = chain && alignmentHits(data, query);
       if (ctx.returnMSA && list && byId(list, ctx.returnMSA) >= 0) {
         $('back-match').hidden = false;
         $('back-match').onclick = () => {
@@ -774,7 +864,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
         };
       } else if (ctx.returnMSA) {
         ctx.returnMSA = null;
-        $('back-match').hidden = !ctx.hits.length;
+        $('back-match').hidden = deep || !ctx.hits.length;
         text('back-match', 'Compare structures');
         $('back-match').title = 'Compare with the first structural neighbor';
         writeRoute();
@@ -783,17 +873,28 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
         for (const h of list.hits) ctx.maps.set(list.mode + '/' + h.uniprot, h.target_index);
       }
       const n = alignment.open({
-        data, query, chain, hit, state:ctx.viewport, pin:ctx.pin,
-        pinSite(pos) { ctx.pin = pos; ctx.targetOnly = -1; writeRoute(); },
+        data, query, chain, hit, state, pin:ctx.pin,
+        pinSite(pos) {
+          if (deep && pos !== ctx.pin) closeAnalysis();
+          ctx.pin = pos; ctx.targetOnly = -1; writeRoute();
+        },
         inspect: list ? () => { ctx.projected = list; choose(true); } : null,
         compare(row) {
+          if (deep && !list) {
+            text('find-note', 'The structure is unavailable. The alignment can still be explored.');
+            $('find-note').hidden = false;
+            return;
+          }
           ctx.projected = list;
           if (list) list.filterAt = null;
           compare(row.uniprot);
         },
       });
-      ctx.neighborhood = data;
-      caption.push(fmt(n - 1) + ' neighbors');
+      ctx[source] = response;
+      ctx.visibleRows = data.aligned_seqs;
+      tools.querySelector('[data-analysis=deep]').hidden = !deep;
+      caption.push(fmt(n - 1) + (deep ? ' domain matches' : ' neighbors'));
+      if (deep && response.retrieval?.truncated) caption.push('Limited search');
       if (hit && !data.aligned_seqs.some(row => row.uniprot === hit)) caption.push(hit + ' is outside this tree');
       text('family-caption', caption.join(' · '));
       if (fixedTarget) {
@@ -810,8 +911,11 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     } catch {
       if (q !== ctx || revision !== version) return;
       $('family-content').hidden = true;
-      ctx.neighborhood = null;
-      failure('family-loading', 'A neighborhood alignment is unavailable for this protein.', () => family(false, fixedTarget));
+      scopes.hidden = true;
+      if (deep) ctx.domains = null;
+      else ctx.neighborhood = null;
+      failure('family-loading', deep ? 'This domain alignment is unavailable.' :
+        'A neighborhood alignment is unavailable for this protein.', () => family(false, fixedTarget));
     }
   }
 
@@ -823,6 +927,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     }
     if (closeAnalysis(true)) return true;
     if (S.inspectionPage==='pair' && q?.projected) { family(false);return true; }
+    if (S.inspectionPage==='family' && q?.domain) { family(false,null,'');return true; }
     if (S.inspectionPage) { map();return true; }
     if ($('detail').classList.contains('record-open')) { $('record-back').click();return true; }
     return false;

@@ -340,6 +340,7 @@
     <button id="back-match">Compare structures</button>
   </header>
   <div class="loading" id="family-loading" role="status"></div>
+  <nav id="region-choices" aria-label="Compare regions and their structural trees" hidden></nav>
   <div id="family-content" hidden>
     <div class="family-nav">
       <div class="query-tools"><form id="find-site" role="search">
@@ -373,16 +374,20 @@
   </div>
   <nav id="family-tools" aria-label="Explore this alignment">
     <button id="find-feature" hidden aria-describedby="feature-help"></button>
-    <button data-analysis="deep" aria-expanded="false" aria-controls="family-extra">Shared domains</button>
+    <button id="change-scope">Shared domains</button>
+    <button data-analysis="deep" aria-expanded="false" aria-controls="family-extra" hidden>Region overlap &amp; details</button>
     <button data-analysis="profile" aria-expanded="false" aria-controls="family-extra">Family details</button>
     <button data-analysis="browse" aria-expanded="false" aria-controls="family-extra">Browse families</button>
     <details id="family-help">
       <summary>How to read</summary>
       <div>
-        <p id="grid-help">Rows follow the structural distance tree. Each column is a query residue. Scroll sideways, drag the letters, or use the arrow keys. Click a cell to pin it. Choose a protein name to compare in 3D. Compare at a position sorts hits by sequence identity across all aligned pairs, with X counted as a mismatch.</p>
+        <p id="region-help" hidden>Each strip shows mapped positions on the query. Pick a region above the alignment to see a structural distance tree for overlapping hits. The ranges summarize shared coverage and can overlap. A region filters which proteins appear. The alignment and fit still use every mapped pair. A protein in two trees can have gaps within either range.</p>
+        <p id="grid-help">Each column is a query residue. Scroll sideways, drag the letters, or use the arrow keys. Click a cell to pin it. Choose a protein name to compare in 3D. Compare at a position sorts hits by sequence identity across all aligned pairs, with X counted as a mismatch.</p>
         <p id="coverage-help">The blue profile counts neighbors with a residue at each query position. Drag the outlined window to pan. Search for a number, a residue like T404, or a sequence in the query. Press Enter again for the next match.</p>
         <p id="feature-help">Violet marks flag similar local structures with variable amino acids. Choose Conserved in 3D to visit each site. These are leads for comparison. Similar geometry alone cannot establish common ancestry, function or evolutionary direction.</p>
-        <p>Up to 12 sites are shown. The neighborhood includes the query. At least 70% of rows have a residue, mean 0p residue-vector similarity is at least 0.85, and amino acid entropy is at least 2.8 bits. The neighbor count excludes the query.</p>
+        <p id="neighbor-scores">Up to 12 sites are shown. The neighborhood includes the query. At least 70% of rows have a residue, mean 0p residue-vector similarity is at least 0.85, and amino acid entropy is at least 2.8 bits. The neighbor count excludes the query.</p>
+        <p id="domain-scores" hidden>Violet sites use all domain hits. Each needs at least eight aligned hits across three groups, 70% occupancy among hits spanning that column, mean 0p residue-vector similarity of 0.85 or higher and amino acid entropy of at least 2.8 bits. Unclassified hits count separately. Choose All to see up to 12 sites.</p>
+        <p id="retrieval-note" hidden></p>
         <p>Gaps have no projected residue. Insertions in a neighbor are omitted. A separate pairwise fit can assign a different partner. The tree summarizes structural similarity and can include estimated distances.</p>
       </div>
     </details>

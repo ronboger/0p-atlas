@@ -14,7 +14,7 @@ const el = selector => page.locator(selector);
 const click = selector => el(selector).click();
 const shown = selector => el(selector).waitFor({state: 'visible'});
 const contains = (selector, value) => page.waitForFunction(([s, v]) =>
-  document.querySelector(s)?.textContent.includes(v), [selector, value]);
+  document.querySelector(s)?.textContent.includes(v), [selector, value], { polling: 100 });
 
 try {
   await page.goto(base, {waitUntil:'domcontentloaded'});
@@ -170,6 +170,35 @@ try {
   await click('#back-match');
   await shown('#pair-evidence');
   await contains('#a-val', 'T404');
+  // A domain group filters the rows while the pinned reference coordinate remains stable.
+  await click('#views [data-view="3"]');
+  await shown('#family-seqs');
+  const domains = page.waitForResponse(r => r.url().includes('/api/phylo/deep/Q99ZW2'));
+  await click('#change-scope');
+  const result = await domains;
+  if (result.ok()) {
+    const data = await result.json();
+    if (data.aligned_seqs.length > 1) {
+      await shown('#family-tree.region-strips');
+      assert.equal(await el('#family-names button').count(), data.aligned_seqs.length - 1);
+      await contains('#family-site', 'T404');
+      for (const group of data.domain_trees) {
+        await click('[data-region="' + group.id + '"]');
+        await shown('#family-tree:not(.region-strips) svg');
+        const expected = group.members.filter(id => id !== data.query_uniprot);
+        assert.deepEqual(new Set(await el('#family-names button b').allTextContents()), new Set(expected));
+        assert.equal(await el('#family-site').textContent(), 'T404');
+      }
+      await click('[data-analysis="deep"]');
+      await shown('#phylo-domains-sec');
+      assert.equal(await el('.deep-pin').count(), data.aligned_seqs.length - 1);
+      await page.keyboard.press('Escape');
+    }
+  } else {
+    await shown('#family-loading button');
+  }
+  await click('#change-scope');
+  await contains('#family-site', 'T404');
   assert.deepEqual(errors, []);
   console.log('Atlas inspection checks passed');
 } finally {
