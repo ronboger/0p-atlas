@@ -635,17 +635,35 @@ self.onmessage = async (e) => {
   function textHalo(t, x, y, fill, halo, lw = 3) {
     ctx.lineWidth = lw; ctx.strokeStyle = halo; ctx.strokeText(t, x, y); ctx.fillStyle = fill; ctx.fillText(t, x, y);
   }
+  function roundedRectPath(x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    if (ctx.roundRect) {
+      ctx.roundRect(x, y, w, h, rr);
+      return;
+    }
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.arc(x + w - rr, y + rr, rr, -Math.PI / 2, 0);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.arc(x + w - rr, y + h - rr, rr, 0, Math.PI / 2);
+    ctx.lineTo(x + rr, y + h);
+    ctx.arc(x + rr, y + h - rr, rr, Math.PI / 2, Math.PI);
+    ctx.lineTo(x, y + rr);
+    ctx.arc(x + rr, y + rr, rr, Math.PI, Math.PI * 1.5);
+    ctx.closePath();
+  }
   let galaxyAnchors = [];
   function layoutGalaxyAnchors(clusters) {
     ctx.save();
-    ctx.font = `500 11px ${FONT_SANS}`;
+    ctx.font = `550 11.5px ${FONT_SANS}`;
     const anchors = clusters.filter((c) => c.n > 0).map(({ id, centroid: [[wx, wy]] }) => {
-      const name = contName(id), halfW = (ctx.measureText(name).width + 12) / 2;
+      const name = contName(id), halfW = (ctx.measureText(name).width + 26) / 2;
       return { id, name, wx, wy, x: wx, y: wy, halfW };
     });
     ctx.restore();
 
-    const ry = 0.14, spring = 0.065;
+    const ry = 0.175, spring = 0.065;
     for (let step = 0; step < 45; step++) {
       for (const a of anchors) {
         a.x += (a.wx - a.x) * spring;
@@ -677,16 +695,29 @@ self.onmessage = async (e) => {
     if (!S.showLabels || (!zoomFade && S.spot < 0)) return;
     const scale = Math.min(1, Math.min(S.W, S.H) / 720);
     ctx.save();
-    ctx.font = `500 ${11 * scale}px ${FONT_SANS}`;
+    ctx.font = `550 ${11.5 * scale}px ${FONT_SANS}`;
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
-    for (const { id, name, x, y, halfW } of galaxyAnchors) {
+    const padX = 8 * scale, pillH = 21 * scale, radius = 10.5 * scale, dotR = 3 * scale, dotGap = 6 * scale;
+    for (const { id, name, x, y } of galaxyAnchors) {
       const [sx, sy] = toScreen(x, y);
-      if (sx < -120 || sx > S.W + 120 || sy < -40 || sy > S.H + 40) continue;
-      ctx.globalAlpha = S.spot === id ? 0.35 + 0.65 * zoomFade : (S.spot >= 0 ? 0.3 : 1) * zoomFade;
-      const dotX = sx - (halfW - 2) * scale;
-      ctx.fillStyle = contCss(id); ctx.beginPath(); ctx.arc(dotX, sy, 2.5 * scale, 0, 2 * Math.PI); ctx.fill();
-      textHalo(name, dotX + 8 * scale, sy, S.light ? 'rgba(28,34,42,.80)' : 'rgba(235,240,248,.78)',
-        S.light ? 'rgba(243,240,232,.65)' : 'rgba(4,6,10,.6)', 2 * scale);
+      const spotted = S.spot === id;
+      const alpha = spotted ? 1 : (S.spot >= 0 ? 0.26 : 1) * zoomFade;
+      if (alpha <= 0) continue;
+      const textW = ctx.measureText(name).width;
+      const pillW = textW + 2 * padX + 2 * dotR + dotGap;
+      const pillX = sx - pillW / 2, pillY = sy - pillH / 2;
+      if (pillX > S.W || pillX + pillW < 0 || pillY > S.H || pillY + pillH < 0) continue;
+      ctx.globalAlpha = alpha;
+      roundedRectPath(pillX, pillY, pillW, pillH, radius);
+      ctx.fillStyle = S.light ? 'rgba(248, 245, 238, 0.86)' : (spotted ? 'rgba(8, 12, 20, 0.90)' : 'rgba(8, 12, 20, 0.76)');
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = contCss(id, spotted ? (S.light ? 0.75 : 0.72) : (S.light ? 0.42 : 0.32));
+      ctx.stroke();
+      const dotX = pillX + padX + dotR;
+      ctx.fillStyle = contCss(id); ctx.beginPath(); ctx.arc(dotX, sy, dotR, 0, 2 * Math.PI); ctx.fill();
+      ctx.fillStyle = S.light ? 'rgba(22, 27, 36, 0.95)' : 'rgba(244, 248, 255, 0.96)';
+      ctx.fillText(name, dotX + dotR + dotGap, sy);
     }
     ctx.restore();
   }
