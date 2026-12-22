@@ -2587,7 +2587,7 @@ self.onmessage = async (e) => {
     const panel = $('phylo-tree-panel');
     const neighborhood = f.source === 'neighborhood_3d', deep = f.source === 'deep_3d';
     const preferred = f.trees?.default_tree;
-    const globalSources = neighborhood && f.trees?.[preferred]?.trim() ? [[preferred, 'Neighbor-Joining']] : TREE_SOURCES;
+    const globalSources = neighborhood && f.trees?.[preferred]?.trim() ? [[preferred, 'BME']] : TREE_SOURCES;
     const sources = (deep
       ? (f.domain_trees || []).map((tree) => [tree.id, `Region ${tree.label} (${fmt(tree.n_members)})`, tree.newick])
       : globalSources.map(([key, label]) => [key, label, f.trees?.[key]]))
@@ -3472,7 +3472,7 @@ self.onmessage = async (e) => {
   // ---------------------------------------------------------------- §8 structure + superposition viewer
   const molC = $('mol');
   const mgl = molC.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true, depth: true });
-  const mol = { chains: [], R: [1, 0, 0, 0, 1, 0, 0, 0, 1], zoom: 1, spin: true, color: 'plddt', radius: 30, sup: null, lastT: 0, pal: [] };
+  const mol = { chains: [], R: [1, 0, 0, 0, 1, 0, 0, 0, 1], zoom: 1, spin: true, color: 'plddt', focusCore: false, radius: 30, sup: null, lastT: 0, pal: [] };
   let molDirty = true, molOpen = false;
   function sizeMol() {
     if (!molOpen) return;
@@ -3501,7 +3501,7 @@ self.onmessage = async (e) => {
     }
     return { role, n, m, ca, plddt, pairDist, pts: new Float32Array(pts), segStart: Int32Array.from(segStart), segRes: Int32Array.from(segRes), pal: null };
   }
-  const CHAIN_RGB = { a: [240, 168, 104], b: [124, 198, 232] };
+  const CHAIN_RGB = { a: [255, 168, 88], b: [86, 208, 255] };
   const AF_RGB = { vh: [0, 83, 214], h: [101, 203, 243], l: [255, 219, 19], vl: [255, 125, 69] };
   const plddtRGB = (p) => (p >= 90 ? AF_RGB.vh : p >= 70 ? AF_RGB.h : p >= 50 ? AF_RGB.l : AF_RGB.vl);
   function distRGB(d) {
@@ -3514,7 +3514,7 @@ self.onmessage = async (e) => {
     return stops[stops.length - 1][1];
   }
   function recolor() {
-    const fadeBase = S.light ? [196, 192, 182] : [96, 102, 118];
+    const fadeBase = S.light ? [208, 206, 200] : [116, 124, 142];
     const pal = [], palIdx = new Map();
     const idxOf = (c) => { const k = c.join(','); if (!palIdx.has(k)) { palIdx.set(k, pal.length); pal.push(c); } return palIdx.get(k); };
     for (const ch of mol.chains) {
@@ -3525,7 +3525,7 @@ self.onmessage = async (e) => {
         if (mol.color === 'chain' && mol.sup) c = CHAIN_RGB[ch.role];
         else if (mol.color === 'dist' && mol.sup) c = distRGB(Math.round(d * 2) / 2) || fadeBase;   // 0.5 Å bins
         else c = plddtRGB(ch.plddt[i] ?? 0);
-        if (mol.sup && !(d < 5)) c = c.map((v, j) => Math.round(v * 0.45 + fadeBase[j] * 0.55));        // §8.3 fade unaligned
+        if (mol.sup && !(d < 5)) c = c.map((v, j) => Math.round(v * 0.28 + fadeBase[j] * 0.72));        // §8.3 soften unaligned
         pi[i] = idxOf(c);
       }
       ch.pal = pi;
@@ -3539,28 +3539,29 @@ self.onmessage = async (e) => {
     mol.radius = r; mol.zoom = 1; mol.R = mmul(rotX(-0.35), rotY(0.5)); molDirty = true;
   }
   // §8.1 WebGL2 tube renderer: every spline segment is an instanced screen-space capsule impostor with
-  // per-pixel depth (no CPU sorting), cylinder shading, depth cue and a dark rim outline.
+  // per-pixel depth (no CPU sorting), studio cylinder shading, depth cue, and per-segment thickness.
   const MOL_VS = `#version 300 es
 precision highp float;
-layout(location=0) in vec3 a_p0; layout(location=1) in vec3 a_p1; layout(location=2) in vec3 a_col;
+layout(location=0) in vec3 a_p0; layout(location=1) in vec3 a_p1; layout(location=2) in vec3 a_col; layout(location=3) in float a_rscale;
 uniform mat3 u_R; uniform vec2 u_half; uniform float u_sc, u_f, u_rad, u_zr;
-out vec2 v_px; flat out vec2 v_s0; flat out vec2 v_s1; flat out float v_r; flat out float v_z0; flat out float v_z1; flat out vec3 v_col;
+out vec2 v_px; flat out vec2 v_s0; flat out vec2 v_s1; flat out float v_r; flat out float v_rad; flat out float v_z0; flat out float v_z1; flat out vec3 v_col;
 void main() {
   vec3 q0 = u_R * a_p0, q1 = u_R * a_p1;
   float k0 = u_f / (u_f - q0.z), k1 = u_f / (u_f - q1.z);
   vec2 s0 = q0.xy * u_sc * k0, s1 = q1.xy * u_sc * k1;            // pixels from the canvas centre
-  float r = max(1.8, u_rad * u_sc * 0.5 * (k0 + k1));
+  float radW = u_rad * a_rscale;
+  float r = max(1.15, radW * u_sc * 0.5 * (k0 + k1));
   vec2 d = s1 - s0; float L = length(d); d = L > 1e-4 ? d / L : vec2(1.0, 0.0);
   vec2 n = vec2(-d.y, d.x);
   int id = gl_VertexID;                                               // 4-vertex strip
   vec2 p = (id < 2 ? s0 - d * r : s1 + d * r) + n * r * ((id == 0 || id == 2) ? -1.0 : 1.0);
-  v_px = p; v_s0 = s0; v_s1 = s1; v_r = r; v_z0 = q0.z; v_z1 = q1.z; v_col = a_col;
+  v_px = p; v_s0 = s0; v_s1 = s1; v_r = r; v_rad = radW; v_z0 = q0.z; v_z1 = q1.z; v_col = a_col;
   gl_Position = vec4(p / u_half, 0.5, 1.0);
 }`;
   const MOL_FS = `#version 300 es
 precision highp float;
-in vec2 v_px; flat in vec2 v_s0; flat in vec2 v_s1; flat in float v_r; flat in float v_z0; flat in float v_z1; flat in vec3 v_col;
-uniform float u_zr, u_rad, u_light; uniform vec3 u_rim;
+in vec2 v_px; flat in vec2 v_s0; flat in vec2 v_s1; flat in float v_r; flat in float v_rad; flat in float v_z0; flat in float v_z1; flat in vec3 v_col;
+uniform float u_zr, u_light; uniform vec3 u_rim;
 out vec4 o;
 void main() {
   vec2 d = v_s1 - v_s0; float l2 = max(dot(d, d), 1e-6);
@@ -3569,17 +3570,19 @@ void main() {
   float rr = length(off) / v_r;
   if (rr > 1.0) discard;
   float h = sqrt(1.0 - rr * rr);
-  float z = mix(v_z0, v_z1, t) + h * u_rad;
+  float z = mix(v_z0, v_z1, t) + h * v_rad;
   gl_FragDepth = clamp(0.5 - z / (4.0 * u_zr), 0.0, 1.0);
   vec3 nrm = normalize(vec3(off / v_r, h));
-  vec3 L = normalize(vec3(-0.45, 0.55, 0.70));
-  float diff = max(dot(nrm, L), 0.0), spec = pow(max(dot(reflect(-L, nrm), vec3(0, 0, 1)), 0.0), 24.0);
+  vec3 L1 = normalize(vec3(-0.42, 0.52, 0.74));
+  vec3 L2 = normalize(vec3(0.55, -0.35, 0.45));
+  float diff = max(dot(nrm, L1), 0.0) * 0.62 + max(dot(nrm, L2), 0.0) * 0.18;
+  float spec = pow(max(dot(reflect(-L1, nrm), vec3(0, 0, 1)), 0.0), 32.0);
   float zn = clamp((z + u_zr) / (2.0 * u_zr), 0.0, 1.0);
-  vec3 c = v_col * (0.42 + 0.70 * diff) + spec * 0.30;
-  c *= mix(0.55, 1.0, zn);                                            // depth cue
-  float rimIn = 1.0 - 0.9 / v_r;                                       // ~0.9 px rim regardless of zoom
-  c = mix(c, u_rim, smoothstep(rimIn - 0.12, rimIn, rr) * 0.85);       // rim outline
-  float a = 1.0 - smoothstep(1.0 - 0.9 / v_r, 1.0, rr);                // alpha-to-coverage edge AA
+  vec3 c = v_col * (0.48 + diff) + spec * 0.24;
+  c *= mix(0.68, 1.0, zn);                                            // gentle depth cue
+  float rimIn = 1.0 - 0.85 / max(v_r, 1.4);                           // crisp subtle edge separation
+  c = mix(c, c * 0.35 + u_rim * 0.25, smoothstep(rimIn - 0.14, rimIn, rr) * 0.38);
+  float a = 1.0 - smoothstep(1.0 - 0.9 / max(v_r, 1.2), 1.0, rr);     // alpha-to-coverage edge AA
   o = vec4(c * a, a);
 }`;
   const LINE_VS = `#version 300 es
@@ -3605,21 +3608,26 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
   const molBuf = mgl.createBuffer(), lineBuf = mgl.createBuffer();
   let molInst = 0, lineN = 0;
   function buildMolBuffers() {             // positions never change; only the rotation uniform does
-    let n = 0; for (const ch of mol.chains) n += ch.segStart.length;
-    const d = new Float32Array(n * 9); let o = 0;
+    let maxSegs = 0; for (const ch of mol.chains) maxSegs += ch.segStart.length;
+    const d = new Float32Array(maxSegs * 10); let o = 0, inst = 0;
     for (const ch of mol.chains) {
       const P = ch.pts;
       for (let s = 0; s < ch.segStart.length; s++) {
-        const a = ch.segStart[s], c = mol.pal[ch.pal[ch.segRes[s]]];
+        const res = ch.segRes[s];
+        const aligned = !mol.sup || (ch.pairDist && ch.pairDist[res] < 5);
+        if (mol.sup && mol.focusCore && !aligned) continue;
+        const a = ch.segStart[s], c = mol.pal[ch.pal[res]];
         d[o++] = P[3 * a]; d[o++] = P[3 * a + 1]; d[o++] = P[3 * a + 2];
         d[o++] = P[3 * a + 3]; d[o++] = P[3 * a + 4]; d[o++] = P[3 * a + 5];
         d[o++] = srgb2lin(c[0] / 255); d[o++] = srgb2lin(c[1] / 255); d[o++] = srgb2lin(c[2] / 255);
+        d[o++] = mol.sup ? (aligned ? 1.12 : 0.44) : 1.0;
+        inst++;
       }
     }
-    molInst = n;
-    mgl.bindVertexArray(molVao); mgl.bindBuffer(mgl.ARRAY_BUFFER, molBuf); mgl.bufferData(mgl.ARRAY_BUFFER, d, mgl.STATIC_DRAW);
-    [[0, 0], [1, 12], [2, 24]].forEach(([loc, off]) => {
-      mgl.enableVertexAttribArray(loc); mgl.vertexAttribPointer(loc, 3, mgl.FLOAT, false, 36, off); mgl.vertexAttribDivisor(loc, 1);
+    molInst = inst;
+    mgl.bindVertexArray(molVao); mgl.bindBuffer(mgl.ARRAY_BUFFER, molBuf); mgl.bufferData(mgl.ARRAY_BUFFER, d.subarray(0, o), mgl.STATIC_DRAW);
+    [[0, 3, 0], [1, 3, 12], [2, 3, 24], [3, 1, 36]].forEach(([loc, sz, off]) => {
+      mgl.enableVertexAttribArray(loc); mgl.vertexAttribPointer(loc, sz, mgl.FLOAT, false, 40, off); mgl.vertexAttribDivisor(loc, 1);
     });
     mgl.bindVertexArray(null);
     // superposition rungs between aligned CA pairs (< 5 Å)
@@ -3663,8 +3671,9 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     mgl.useProgram(molProg.p); const u = molProg.u;
     mgl.uniformMatrix3fv(u.u_R, false, Rt); mgl.uniform2f(u.u_half, W / 2, H / 2);
     mgl.uniform1f(u.u_sc, sc); mgl.uniform1f(u.u_f, f); mgl.uniform1f(u.u_zr, zr);
-    mgl.uniform1f(u.u_rad, mol.chains.some((c) => c.n > 1500) ? 1.7 : 1.45);
-    mgl.uniform3fv(u.u_rim, S.light ? [0.10, 0.09, 0.08] : [0.0, 0.0, 0.0]);
+    const maxN = mol.chains.reduce((m, c) => Math.max(m, c.n), 0);
+    mgl.uniform1f(u.u_rad, maxN > 1200 ? 0.92 : maxN > 600 ? 1.02 : 1.12);
+    mgl.uniform3fv(u.u_rim, S.light ? [0.14, 0.13, 0.12] : [0.02, 0.03, 0.06]);
     mgl.enable(mgl.SAMPLE_ALPHA_TO_COVERAGE);
     mgl.bindVertexArray(molVao); mgl.drawArraysInstanced(mgl.TRIANGLE_STRIP, 0, 4, molInst);
     mgl.disable(mgl.SAMPLE_ALPHA_TO_COVERAGE);
@@ -3682,6 +3691,12 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
       b.classList.toggle('active', b.dataset.c === mol.color);
       b.disabled = b.dataset.c !== 'plddt' && !mol.sup;
     });
+    const fb = $('viewer-focus');
+    if (fb) {
+      fb.classList.toggle('hidden', !mol.sup);
+      fb.classList.toggle('active', !!mol.focusCore);
+      fb.setAttribute('aria-pressed', String(!!mol.focusCore));
+    }
   }
   const afLink = (u) => `<a href="https://alphafold.ebi.ac.uk/entry/${esc(u)}" target="_blank" rel="noopener">Open ${esc(u)} in AlphaFold DB ↗</a>`;
   const isExact = (src) => src === 'pdb';
@@ -3706,6 +3721,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     openViewerShell(`<span>${esc(u)}</span>`);
     const seq = viewerSeq;
     if (mol.color !== 'plddt') mol.color = 'plddt';
+    mol.focusCore = false;
     setViewerColorButtons();
     try {
       const j = await api(`/api/ca/${encodeURIComponent(u)}`);
@@ -3723,7 +3739,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
   async function openSuperpose(u1, u2) {
     openViewerShell(`<span class="a">${esc(u1)}</span> ⟷ <span class="b">${esc(u2)}</span>`);
     const seq = viewerSeq;
-    mol.color = 'chain'; setViewerColorButtons();
+    mol.color = 'chain'; mol.focusCore = false; setViewerColorButtons();
     $('viewer-stats').textContent = 'Aligning structures…';
     try {
       const j = await api(`/api/superpose/${encodeURIComponent(u1)}/${encodeURIComponent(u2)}`);
@@ -3752,6 +3768,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
   function closeViewer() { $('viewer').classList.add('hidden'); molOpen = false; viewerSeq++; }
   $('viewer-close').onclick = closeViewer;
   document.querySelectorAll('#viewer-color button').forEach((b) => { b.onclick = () => { mol.color = b.dataset.c; setViewerColorButtons(); recolor(); }; });
+  if ($('viewer-focus')) $('viewer-focus').onclick = () => { if (!mol.sup) return; mol.focusCore = !mol.focusCore; setViewerColorButtons(); buildMolBuffers(); };
   let mdrag = null;
   molC.addEventListener('pointerdown', (e) => { molC.setPointerCapture(e.pointerId); mdrag = [e.clientX, e.clientY]; mol.spin = false; });
   molC.addEventListener('pointermove', (e) => {
@@ -3804,21 +3821,29 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     try { if (localStorage.getItem('atlas-theme') === 'light') toggleTheme(); } catch (e) { /* ignore */ }
     const bar = $('progress-bar');
     // the tiny preview decodes on the main thread (~1 ms): no worker start-up latency before first paint
-    const prevP = fetchBuf(withSig('/api/points/preview_v2', SIG0), (f) => { bar.style.width = (8 * f) + '%'; });
+    const prevP = fetchBuf(withSig('/api/points/preview_v2', SIG0), (f) => { bar.style.width = (8 * f) + '%'; }, 'high');
     const statsP = api(STATS_URL);
     resize();
     renderLegend();
     requestAnimationFrame(frame);
     statsP.then((st) => { S.timing.stats = performance.now() - T0; applyStats(st); bindSliders(); }).catch(() => {});
     fullJob = (async () => {
-      const prev = codec.decodePoints((await prevP).buf);
+      const prevRaw = await prevP;
+      const onFullProg = (f) => { bar.style.width = (8 + 92 * f) + '%'; };
+      // Start streaming full_v2 right after the tiny preview finishes, without blocking on /api/stats.
+      const fullSig0 = SIG0 || prevRaw.sig || '';
+      let fullP = fullSig0 ? loadFull(fullSig0, onFullProg) : null;
+      const prev = codec.decodePoints(prevRaw.buf);
       await uploadPoints(prev); syncPlddtControls();
       S.timing.preview = performance.now() - T0; S.timing.previewDecode = prev.decodeMs;
       // The map's frame is already queued. Defer bookmarks until that draw yields to paint.
       requestAnimationFrame(() => setTimeout(refreshBookmarks, 0));
       if (location.hash.length > 1 && S.toView === 0 && !S.sel) selectFromHash();
       const st = await statsP;
-      const full = await loadFull(st.content_sig, (f) => { bar.style.width = (8 + 92 * f) + '%'; });
+      if (!fullP || (st.content_sig && fullSig0 !== st.content_sig)) {
+        fullP = loadFull(st.content_sig, onFullProg);
+      }
+      const full = await fullP;
       const tUp = performance.now();
       await uploadPoints(full); syncPlddtControls();
       S.timing.fullUploadWall = performance.now() - tUp; S.timing.fullTransfer = full.transfer;

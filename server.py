@@ -2351,7 +2351,8 @@ def index():
     html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={asset_hash("app.js")}"')
     pre = f'/api/points/preview_v2?v={sig}' if sig else '/api/points/preview_v2'
     html = html.replace("</head>", f'<meta name="atlas-sig" content="{sig}">\n'
-                                   f'<link rel="preload" href="{pre}" as="fetch" crossorigin="anonymous">\n</head>', 1)
+                                   f'<link rel="preload" href="{pre}" as="fetch" crossorigin="use-credentials">\n'
+                                   f'<link rel="preload" href="/api/stats?compact=1" as="fetch" crossorigin="use-credentials">\n</head>', 1)
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 

@@ -1150,9 +1150,14 @@ class PhyloStore:
 
     def _neighborhood_members(self, dom_id, s, limit):
         row = self._tm_row(dom_id, s)
-        neighbors = [i for i, tm in row.items() if tm is not None and tm >= _TM_NEIGHBOR_MIN]
-        if len(neighbors) < 8:
-            neighbors = list(row)[:12]
+        scored = [(i, tm) for i, tm in row.items() if tm is not None]
+        scored.sort(key=lambda item: -item[1])
+        neighbors = [i for i, tm in scored if tm >= _TM_NEIGHBOR_MIN]
+        if len(neighbors) < 2:
+            # Only relax for true singletons (0-1 hits >= 0.22); never pad real clades with low-TM decoys.
+            neighbors = [i for i, tm in scored if tm >= 0.18][:4]
+        if not neighbors:
+            neighbors = [i for i, _ in scored[:2]] or list(row)[:2]
         return [dom_id, *neighbors[:limit - 1]], row
 
     def _alignment_scores(self, query, target):
