@@ -92,11 +92,13 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     }
     const distribution = [...counts].sort((a, b) => b[1] - a[1])
       .map(([letter, count]) => count + ' ' + letter);
-    const more = distribution.length > 4 ? ' +' + (distribution.length - 4) + ' more' : '';
-    const output = $('family-summary');
+    const output = $('family-summary'), ref = view.rows[0].seq[col];
+    const unknown = counts.get('X') || 0, distinct = counts.size - Number(unknown > 0);
+    const same = counts.get(ref) || 0;
     output.title = distribution.join(', ');
     output.textContent = n + ' of ' + (view.rows.length - 1) + ' neighbors aligned' +
-      (n ? ' · ' + distribution.slice(0, 4).join(', ') + more : '');
+      (n && ref !== 'X' ? ' · ' + same + (same === 1 ? ' retains ' : ' retain ') + ref : '') +
+      (distinct > 1 ? ' · ' + distinct + ' amino acids' : '') + (unknown ? ' · ' + unknown + ' unknown' : '');
   }
   function showCell(row, col) {
     const item = view.rows[row];
@@ -118,9 +120,46 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     if (pin >= view.length - 2) tick.classList.add('last');
     ruler.append(tick);
   }
+  function markFeatures() {
+    const { pin, sites, rows } = view;
+    const current = pin == null ? -1 : sites.findIndex(entry => entry.col === pin + 1);
+    const next = sites.find(entry => pin == null || entry.col > pin + 1) || sites[0];
+    const jump = $('find-feature');
+    jump.hidden = !sites.length;
+    if (next) {
+      jump.textContent = current < 0 ? 'Conserved in 3D · ' + sites.length + ' →'
+        : 'Next 3D site · ' + (current + 1) + ' of ' + sites.length + ' →';
+      jump.title = 'Next site with variable amino acids · ' + aa(rows[0].seq, next.col - 1);
+      jump.onclick = () => focusFeature(next);
+    }
+    const scores = $('site-scores');
+    scores.hidden = current < 0;
+    if (current >= 0) {
+      const s = sites[current];
+      scores.textContent = 'Mean 3D similarity ' + s.cc.toFixed(2) + ' · AA entropy ' + s.aa_entropy.toFixed(2) + ' bits';
+      scores.title = 'Mean 0p residue-vector similarity and amino acid entropy. Occupancy including the query is ' +
+        (100 * s.occ).toFixed(1) + '%.';
+    }
+    const inspect = $('compare-site');
+    inspect.hidden = !view.inspect || pin == null || !rows.slice(1).some(row => row.target_index[pin] >= 0);
+    if (!inspect.hidden) {
+      inspect.textContent = 'Compare at ' + aa(rows[0].seq, pin) + ' →';
+      inspect.title = 'See the aligned residues, starting with the lowest sequence identity';
+      inspect.onclick = view.inspect;
+    }
+  }
+  function focusFeature(entry) {
+    view.motif = null;
+    view.lastTerm = search.value = $('motif-count').textContent = '';
+    note.hidden = true;
+    grid.querySelectorAll('.motif').forEach(cell => cell.classList.remove('motif'));
+    select(0, entry.col - 1, true);
+    $('family-view').scrollTop = 0;
+  }
   function mark() {
     const { cursor, pin, row, rows } = view;
     markRuler();
+    markFeatures();
     const cell = $(cellId(row, cursor));
     if (cell) grid.setAttribute('aria-activedescendant', cell.id);
     else grid.removeAttribute('aria-activedescendant');
@@ -299,16 +338,24 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     const width = scroller.clientWidth - rail.offsetWidth;
     const box = overview.getBoundingClientRect();
     const x = (e.clientX - box.left) / box.width * view.length * view.cw;
+    // A short click near a feature jumps there. Dragging still pans the strip.
+    const offset = s => Math.abs((s.col - .5) * view.cw - x) * box.width / (view.length * view.cw);
+    const target = view.sites.reduce((best,s) => offset(s) <= 4 && (!best || offset(s) < offset(best)) ? s : best, null);
     const dx = x - scroller.scrollLeft;
     const anchor = dx >= 0 && dx < width ? dx : width / 2;
     const pan = ev => {
       scroller.scrollLeft = (ev.clientX - box.left) / box.width * view.length * view.cw - anchor;
       paint();
     };
-    pan(e);
+    if (!target) pan(e);
     const tooltip = overview.onpointermove;
-    overview.onpointermove = pan;
-    overview.onlostpointercapture = () => { overview.onpointermove = tooltip; };
+    let moved = false;
+    overview.onpointermove = ev => {
+      if (Math.abs(ev.clientX - e.clientX) > 3) moved = true;
+      if (!target || moved) pan(ev);
+    };
+    overview.onpointerup = () => { if (!moved && target && view) focusFeature(target); };
+    overview.onlostpointercapture = () => { overview.onpointermove = tooltip; overview.onpointerup = null; };
   };
   overview.onkeydown = e => {
     if (!view) return;
@@ -367,12 +414,20 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     search.select();
   };
 
-  function open({ data, query, chain, hit, state, pin, pinSite, compare }) {
+  function open({ data, query, chain, hit, state, pin, pinSite, compare, inspect }) {
     const rows = layout(data, query);
     if (chain && rows[0].seq !== chain.seq) throw Error('The query differs from the structure');
     const length = query.L;
     const cw = 15;
-    view = { rows, length, state, pin, pinSite, compare, hit, cw, cursor:pin ?? 0,
+    const sites = (data.msa_tracks?.invisible_sites || []).filter(s =>
+      Number.isInteger(s?.col) && s.col > 0 && s.col <= length &&
+      Number.isFinite(s.cc) && Number.isFinite(s.aa_entropy) && Number.isFinite(s.occ)).sort((a, b) => a.col - b.col);
+    $('site-ticks').replaceChildren(...sites.map(entry => {
+      const tick = document.createElement('i');
+      tick.style.left = 100 * (entry.col - .5) / length + '%';
+      return tick;
+    }));
+    view = { rows, length, state, pin, pinSite, compare, inspect, sites, hit, cw, cursor:pin ?? 0,
       row:pin === state.last ? state.row ?? 0 : 0 };
     grid.setAttribute('aria-rowcount', rows.length);
     grid.setAttribute('aria-colcount', length);
@@ -402,6 +457,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
   }
   function close() {
     view = null;
+    $('find-feature').hidden = true;
+    $('find-feature').onclick = $('compare-site').onclick = null;
     drag = null;
     grid.replaceChildren();
   }

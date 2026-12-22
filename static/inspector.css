@@ -1,5 +1,6 @@
 /* Map controls and shared inspection styles */
 :root {
+  --feature:#ceb7ff;
   --mono:"SFMono-Regular",Menlo,Consolas,monospace;
   --bg:#070a10; --fg:#e5ebf7; --muted:#a7b3c6; --accent:#f8df9d;
   --plate:#0e131d; --edge:#2b3442; --shade:#141c2a; --bright:#263247;
@@ -9,6 +10,7 @@
   color-scheme:dark;
 }
 [data-theme="light"] {
+  --feature:#6734a0;
   --bg:#f7f6f2; --fg:#17202e; --muted:#535f70; --accent:#805805;
   --plate:#fffefa; --edge:#d9d9d7; --shade:#f2f1ed; --bright:#e8e9e9;
   --query:#225894; --hit:#955316; --input:#fff; --track:#dadde2;
@@ -437,4 +439,21 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
   #family-cell { max-width:100%; }
   #find-site { margin-right:0; }
   .query-tools { margin-right:8px; }
+}
+
+/* One accent for server-flagged columns. The gold pin always stays on top. */
+#site-ticks i { position:absolute; top:0; width:3px; height:11px; transform:translateX(-50%); background:var(--feature); box-shadow:0 0 0 1px var(--plate); }
+#family-tools #find-feature { color:var(--feature); font-variant-numeric:tabular-nums; }
+#family-tools #find-feature:hover, #compare-site:hover { text-decoration:underline; text-underline-offset:4px; }
+#compare-site { color:var(--accent); min-height:34px; white-space:nowrap; }
+.family-focus { flex-wrap:wrap; row-gap:2px; }
+#site-scores { font-variant-numeric:tabular-nums; color:var(--feature); }
+#identity-note { color:var(--muted); font-size:13px; margin-bottom:8px; }
+#hit-list .hit-row .hit-identity { color:var(--fg); font-variant-numeric:tabular-nums; }
+#hit-list .hit-row .hit-identity span { display:block; color:var(--muted); font-size:12px; }
+#hit-list .hit-row .hit-identity strong { font-weight:550; color:var(--accent); }
+
+@media (max-width:660px) {
+  #family-scroll { --row:clamp(23px,calc((100dvh - 435px) / var(--members)),29px); }
+  #family-view .family-focus { column-gap:9px; }
 }
