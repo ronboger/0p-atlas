@@ -37,8 +37,10 @@ function createAtlasRibbon(stage, trace) {
     uniform int chain;
     uniform bool picking;
     uniform bool light;
+    uniform bool isolate;
     out vec4 color;
     void main() {
+      if (isolate && strength < .5) discard;
       if (picking) {
         int i = int(round(site)) + 1;
         color = vec4(float(i & 255), float((i >> 8) & 255), float(chain), 255.) / 255.;
@@ -62,7 +64,7 @@ function createAtlasRibbon(stage, trace) {
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
   gl.useProgram(program); gl.enable(gl.DEPTH_TEST); gl.disable(gl.DITHER);
-  const uniform = Object.fromEntries(['view','center','scale','chain','picking','light'].map(k => [k, gl.getUniformLocation(program, k)]));
+  const uniform = Object.fromEntries(['view','center','scale','chain','picking','light','isolate'].map(k => [k, gl.getUniformLocation(program, k)]));
   // Pick the front surface of either visible ribbon with a one-pixel ID/depth buffer.
   const buffer = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
@@ -142,12 +144,30 @@ function createAtlasRibbon(stage, trace) {
   }
   let chains=[null,null], visible=[true,true], sites=[-1,-1], center=[0,0,0], view=eye();
   let w=0,h=0,unitPx=1,zoom=1,dirty=0;
+  let pairing=null, masks=null, fullPose=null;
+  // Crop the displayed traces only. The fit, residue mapping and distances
+  // stay fixed. The same mask controls rendering, picking and the camera.
+  function focus(maps) {
+    if (maps && !masks) fullPose={center,zoom};
+    masks=maps;
+    chains.forEach((m,k)=>m?.tint((maps || pairing)?.[k]));
+    if (maps) {
+      const pts=chains[0].pts.filter((_,i)=>maps[0][i]>=0);
+      center=[0,1,2].map(j=>pts.reduce((sum,p)=>sum+p[j],0)/pts.length);
+      zoom=1;
+    } else if (fullPose) {
+      ({center,zoom}=fullPose);
+      fullPose=null;
+    }
+    pose(); requestDraw();
+  }
   function pose() {
     if (!chains[0] || !w || !h) return;
     // Fit both chains around the same pivot. No camera changes on hide/show.
     // Preserve explicit user zoom, even when a long terminal segment would clip.
     let spanX=0, spanY=0;
-    for (const m of chains) if (m) for (const p of m.pts) {
+    for (const [k,m] of chains.entries()) if (m) for (const [i,p] of m.pts.entries()) {
+      if (masks && masks[k][i]<0) continue;
       const v=minus(p,center);
       spanX=Math.max(spanX,Math.abs(dot(v,view[0])));
       spanY=Math.max(spanY,Math.abs(dot(v,view[1])));
@@ -156,10 +176,13 @@ function createAtlasRibbon(stage, trace) {
   }
   function reset(all=true) {
     const lo=[Infinity,Infinity,Infinity], hi=[-Infinity,-Infinity,-Infinity];
-    for (const chain of all ? chains : chains.slice(0,1)) {
-      if (!chain) continue;
-      for (const p of chain.pts) for (let j=0;j<3;j++) {
-        lo[j]=Math.min(lo[j],p[j]); hi[j]=Math.max(hi[j],p[j]);
+    for (const [k,chain] of chains.entries()) {
+      if (!chain || (!all && k)) continue;
+      for (const [i,p] of chain.pts.entries()) {
+        if (masks && masks[k][i]<0) continue;
+        for (let j=0;j<3;j++) {
+          lo[j]=Math.min(lo[j],p[j]); hi[j]=Math.max(hi[j],p[j]);
+        }
       }
     }
     if (!Number.isFinite(lo[0])) return;
@@ -168,7 +191,7 @@ function createAtlasRibbon(stage, trace) {
   }
   function marks() {
     const points = sites.map((i,k) => {
-      const mark=k ? markB : markA, point=chains[k]?.pts[i];
+      const mark=k ? markB : markA, point=masks && !(masks[k][i]>=0) ? null : chains[k]?.pts[i];
       mark.style.display=point && visible[k] ? '' : 'none';
       if (!point || !visible[k]) return null;
       const v=minus(point,center);
@@ -188,6 +211,7 @@ function createAtlasRibbon(stage, trace) {
     gl.viewport(pick?-x:0,pick?-y:0,canvas.width,canvas.height);
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     gl.uniform1i(uniform.picking, +pick);
+    gl.uniform1i(uniform.isolate, +!!masks);
     gl.uniform1i(uniform.light, +(document.documentElement.dataset.theme==='light'));
     gl.uniform2f(uniform.scale,2*zoom*unitPx/w,2*zoom*unitPx/h);
     gl.uniform3fv(uniform.center,center);
@@ -262,12 +286,16 @@ function createAtlasRibbon(stage, trace) {
     e.preventDefault();
   };
   return {
+    focus,
     query(pts) {
+      fullPose=masks=pairing=null;
       stopPick(); for (const m of chains) m?.dispose();
       chains=[pts ? mesh(pts,false) : null,null]; visible=[true,true]; sites=[-1,-1];
       chains[0]?.tint(null); resize(); if (pts) reset(false); else requestDraw();
     },
     overlay(pts, a, b) {
+      if (masks) focus(null);
+      pairing=pts ? [a,b] : null;
       stopPick(); chains[1]?.dispose(); chains[1]=pts ? mesh(pts,true) : null;
       chains[0]?.tint(a); chains[1]?.tint(b); sites=[-1,-1]; if (zoom===1) pose(); requestDraw();
     },

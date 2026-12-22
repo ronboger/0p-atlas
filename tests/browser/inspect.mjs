@@ -150,6 +150,17 @@ try {
     await shown('#pair-evidence');
     await contains('#b-val', hit.seq[403] + (hit.target_index[403] + 1));
     await contains('#browse-hits', 'of ' + paired.length);
+    const pinned = await el('#pair-site').innerText();
+    await click('#focus-site');
+    assert.equal(await el('.trace-window').count(), 2);
+    assert.equal(await el('#pair-site').innerText(), pinned);
+    await click('#focus-site');
+    assert.equal(await el('.trace-window').count(), 0);
+    await click('#browse-hits');
+    if (await el('#check-distances').isVisible()) await click('#check-distances');
+    await contains('#check-progress', 'Cα distances');
+    assert.equal(await el('#hit-list .site-distance:visible').count(), paired.length);
+    await click('#close-hits');
     await click('#pair-back');
     await shown('#family-seqs');
     assert.ok(page.url().endsWith('/family/' + id + '/404/msa'));
