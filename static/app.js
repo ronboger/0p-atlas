@@ -2007,7 +2007,7 @@ self.onmessage = async (e) => {
   function syncPhyloCards() {
     const cards = [...$('phylo-families').querySelectorAll('.phylo-family-card')];
     const current = cards.find((card) => card.dataset.family === String(phylo.family?.family_id));
-    const active = current ?? (phylo.family?.source === 'neighborhood_3d'
+    const active = current ?? (['neighborhood_3d', 'deep_3d'].includes(phylo.family?.source)
       ? cards.find((card) => card.dataset.family === String(phylo.context?.summary.family_id))
       : null);
     for (const card of cards) card.setAttribute('aria-pressed', card === active);
@@ -2130,7 +2130,7 @@ self.onmessage = async (e) => {
       if (request.signal.aborted) return;
       if (protein) {
         phylo.context = { protein: response.protein, summary: response.phylo,
-          family: response.family, neighborhood: response.neighborhood };
+          family: response.family, neighborhood: response.neighborhood, deep: null };
         phylo.family = response.default_mode === 'neighborhood' && response.neighborhood
           ? response.neighborhood : response.family;
       } else {
@@ -2153,13 +2153,14 @@ self.onmessage = async (e) => {
 
   function phyloModeControls(context, active) {
     if (!context) return '';
-    const { neighborhood, family, summary } = context;
+    const { neighborhood, deep, family, summary } = context;
     const button = (mode, label, f) =>
       `<button type="button" data-phylo-mode="${mode}" aria-pressed="${mode === active}"
         class="${mode === active ? 'active' : ''}">${label}${f ? ` (${fmt(f.n_members)})` : ''}</button>`;
     return `<div class="phylo-mode-bar">
       <div class="seg small phylo-seg" role="group" aria-label="Protein alignment mode">
         ${button('neighborhood', '3D Homolog MSA', neighborhood)}
+        ${button('deep', 'Deep / Domain Ancestors', deep)}
         ${family ? button('family', summary.family_id != null ? 'Strict Core Family' : 'Closest Structural Family', family) : ''}
       </div><span class="phylo-mode-status" role="status"></span>
     </div>`;
@@ -2167,30 +2168,34 @@ self.onmessage = async (e) => {
   async function selectPhyloMode(button, context) {
     phylo.familyRequest?.abort();
     const mode = button.dataset.phyloMode;
+    const focusMode = () => $('phylo-main').querySelector(`[data-phylo-mode="${mode}"]`)?.focus({ preventScroll: true });
     if (context[mode]) {
       phylo.familyRequest = null;
       phylo.family = context[mode];
       syncPhyloCards();
       if (button.getAttribute('aria-pressed') !== 'true') {
         renderPhyloFamily();
-        $('phylo-main').querySelector(`[data-phylo-mode="${mode}"]`)?.focus({ preventScroll: true });
+        focusMode();
       } else $('phylo-main').querySelector('.phylo-mode-status').textContent = '';
       return;
     }
     const request = new AbortController();
     phylo.familyRequest = request;
+    const deep = mode === 'deep';
     const status = $('phylo-main').querySelector('.phylo-mode-status');
-    status.textContent = 'Aligning 3D homologs…';
+    status.textContent = deep ? 'Searching deep domain relatives…' : 'Aligning 3D homologs…';
     try {
-      const family = await phyloFetch(`neighborhood/${encodeURIComponent(context.protein.uniprot)}`, request.signal);
+      const family = await phyloFetch(`${mode}/${encodeURIComponent(context.protein.uniprot)}${deep ? '?limit=24' : ''}`, request.signal);
       if (request.signal.aborted) return;
       if (!family) throw new Error('404');
-      context.neighborhood = phylo.family = family;
+      context[mode] = phylo.family = family;
       syncPhyloCards();
       renderPhyloFamily();
-      $('phylo-main').querySelector('[data-phylo-mode="neighborhood"]')?.focus({ preventScroll: true });
+      focusMode();
     } catch (e) {
-      if (!request.signal.aborted) status.textContent = e.message === '503'
+      if (request.signal.aborted) return;
+      if (deep) status.textContent = 'Deep domain relatives could not be loaded. Select Deep / Domain Ancestors to retry.';
+      else status.textContent = e.message === '503'
         ? '3D neighborhood alignments are unavailable.' : 'Could not load the 3D alignment. Select 3D Homolog MSA to retry.';
     } finally {
       if (phylo.familyRequest === request) phylo.familyRequest = null;
@@ -2224,10 +2229,30 @@ self.onmessage = async (e) => {
           <b>${esc(d.family_name)}</b> · ${fmt(d.p_start)}–${fmt(d.p_end)} aa · TM ${phyloNumber(d.tm_core)}</button>`).join('')}</div>
     </section>` };
   }
+  function renderDeepProvenance({ caveat, retrieval }) {
+    const badges = [];
+    if (retrieval?.incoming_available === false || retrieval?.outgoing_available === false) {
+      const available = [
+        retrieval.outgoing_available && 'Outgoing',
+        retrieval.incoming_available && 'Incoming',
+        retrieval.placements_available && 'placements',
+      ].filter(Boolean).join(' + ');
+      const missing = retrieval.incoming_available === false && retrieval.outgoing_available === false
+        ? 'edge indexes' : retrieval.incoming_available === false ? 'reverse index' : 'outgoing index';
+      badges.push(available ? `${available} only (${missing} unavailable)` : `${missing} unavailable`);
+    }
+    if (retrieval?.truncated) badges.push('Compute-budgeted preview');
+    return `<div class="phylo-deep-provenance">
+      ${caveat ? `<p class="phylo-caveat">${esc(caveat)}</p>` : ''}
+      ${phyloBadges(badges)}
+    </div>`;
+  }
   function renderPhyloFamily() {
     const f = phylo.family, ctx = phylo.context, main = $('phylo-main');
     const neighborhood = f?.source === 'neighborhood_3d';
-    const modes = phyloModeControls(ctx, f && (neighborhood ? 'neighborhood' : 'family'));
+    const deep = f?.source === 'deep_3d';
+    const deepEmpty = deep && (f.aligned_seqs?.length ?? 0) <= 1;
+    const modes = phyloModeControls(ctx, f && (deep ? 'deep' : neighborhood ? 'neighborhood' : 'family'));
     main.onclick = (e) => {
       const button = e.target.closest('[data-phylo-mode]');
       if (button && ctx) selectPhyloMode(button, ctx);
@@ -2255,7 +2280,7 @@ self.onmessage = async (e) => {
         <p class="phylo-mode-status">${esc(ctx.summary.status_label || 'No structural family match is available.')}</p></header>`;
       return;
     }
-    const nearest = !neighborhood && ctx?.summary.family_id == null ? ctx?.summary.nearest_family : null;
+    const nearest = !neighborhood && !deep && ctx?.summary.family_id == null ? ctx?.summary.nearest_family : null;
     const attached = f.attached_members || [];
     const architecture = ctx && renderPhyloArchitecture(ctx, f.family_id);
     const annotation = (db, hit) => hit ? [db, hit.acc || hit, hit.name].filter(Boolean).join(' · ') : null;
@@ -2263,17 +2288,19 @@ self.onmessage = async (e) => {
     if (/novel|dark/i.test(`${f.novelty_tier} ${f.display_name}`)) annotations.push('Novel dark-proteome family');
     main.innerHTML = `<header class="phylo-hero">
       <div class="phylo-hero-meta">
-        <span class="phylo-badge mono">${neighborhood ? '3D Structural Neighborhood MSA' : `Family #${esc(f.family_id)}`}</span>
+        <span class="phylo-badge mono">${deep ? 'Deep Domain Relatives' : neighborhood ? '3D Structural Neighborhood MSA' : `Family #${esc(f.family_id)}`}</span>
         <span>${f.n_attached > 0 ? `${fmt(f.n_members)} core · ${fmt(f.n_attached)} attached` : `${fmt(f.n_members)} members`}</span>
       </div>
       <h1>${esc(f.display_name)}</h1>
-      <nav class="phylo-jump" aria-label="Jump to section">
-        <button type="button" data-phylo-jump="phylo-tree-sec">Tree</button>
+      ${deepEmpty ? '' : `<nav class="phylo-jump" aria-label="Jump to section">
+        <button type="button" data-phylo-jump="phylo-tree-sec">${deep ? 'Domain trees' : 'Tree'}</button>
         <button type="button" data-phylo-jump="phylo-msa-sec">MSA &amp; Logo</button>
         <button type="button" data-phylo-jump="phylo-members-sec">Members</button>
-      </nav>
+      </nav>`}
       ${modes}
       ${neighborhood ? '<p class="phylo-source-note">Live 0p 3D structural alignment &amp; Neighbor-Joining phylogeny of the closest structural homologs in AFDB-2M.</p>' : ''}
+      ${deep ? renderDeepProvenance(f) : ''}
+      ${deepEmpty ? '<p class="phylo-empty deep-empty">No cross-architecture or twilight-zone domain relatives passed structural quality gates for this protein.</p>' : ''}
       <div class="phylo-badges">${phyloBadges([...annotations, ...(f.badges || [])])}</div>
       ${phyloComposition(f.superkingdom_counts, true, f.n_human)}
       ${nearest ? `<div class="phylo-context"><strong>${esc(ctx.protein.uniprot)} · ${esc(ctx.summary.status_label || 'Structural singleton')}.</strong>
@@ -2283,16 +2310,16 @@ self.onmessage = async (e) => {
         <h3>Evolutionary discoveries</h3><div>${f.discovery_notes.map((note) =>
           `<article><h4>${esc(note.title)}</h4><p>${esc(note.detail)}</p></article>`).join('')}</div></section>` : ''}
     </header>
-    <section id="phylo-tree-sec" class="phylo-panel" aria-labelledby="phylo-tree-title">
-      <div class="phylo-panel-head"><h2 id="phylo-tree-title">Phylogenetic tree</h2></div>
+    ${deepEmpty ? '' : `<section id="phylo-tree-sec" class="phylo-panel" aria-labelledby="phylo-tree-title">
+      <div class="phylo-panel-head"><h2 id="phylo-tree-title">${deep ? 'Domain structural similarity trees' : 'Phylogenetic tree'}</h2></div>
       <div id="phylo-tree-panel"></div>
     </section>
     <section id="phylo-msa-sec" class="phylo-panel" aria-labelledby="phylo-msa-title">
       <div class="phylo-panel-head"><h2 id="phylo-msa-title">Structural MSA &amp; sequence logo</h2></div>
       <div id="phylo-msa-panel"></div>
     </section>
-    <details id="phylo-members-sec" class="phylo-panel phylo-members"><summary>${neighborhood ? '3D homologs' : 'Core members'}
-      <span class="mono">(${fmt(f.members.length)})</span></summary><div id="phylo-members"></div></details>
+    <details id="phylo-members-sec" class="phylo-panel phylo-members"><summary>${deep ? 'Domain relatives and query' : neighborhood ? '3D homologs' : 'Core members'}
+      <span class="mono">(${fmt(f.members.length)})</span></summary><div id="phylo-members"></div></details>`}
     ${attached.length ? `<details class="phylo-panel phylo-members"><summary>Attached &amp; multi-domain
       <span class="mono">(${fmt(f.n_attached ?? attached.length)})</span></summary><div id="phylo-attached"></div></details>` : ''}`;
     main.scrollTop = 0;
@@ -2308,8 +2335,8 @@ self.onmessage = async (e) => {
         };
       });
     }
-    const tree = setupPhyloTree(f, ctx);
-    const resizeMsa = setupPhyloMsa(f, tree?.leafOrder);
+    const tree = deepEmpty ? null : setupPhyloTree(f, ctx);
+    const resizeMsa = deepEmpty ? null : setupPhyloMsa(f, deep ? [] : tree?.leafOrder);
     phylo.resizeCharts = () => { tree?.resize(); resizeMsa?.(); };
     for (const [id, rows] of [['phylo-members', f.members], ['phylo-attached', attached]]) {
       const container = $(id);
@@ -2421,21 +2448,33 @@ self.onmessage = async (e) => {
   }
   function setupPhyloTree(f, context) {
     const panel = $('phylo-tree-panel');
-    const neighborhood = f.source === 'neighborhood_3d', preferred = f.trees?.default_tree;
-    const sources = neighborhood && f.trees?.[preferred]?.trim()
-      ? [[preferred, 'Neighbor-Joining']] : TREE_SOURCES.filter(([key]) => f.trees?.[key]?.trim());
-    if (!sources.length) { panel.innerHTML = '<p class="phylo-empty">No tree is available for this family.</p>'; return; }
-    let source = sources.find(([key]) => key === f.trees.default_tree)?.[0] || sources[0][0];
+    const neighborhood = f.source === 'neighborhood_3d', deep = f.source === 'deep_3d';
+    const preferred = f.trees?.default_tree;
+    const globalSources = neighborhood && f.trees?.[preferred]?.trim() ? [[preferred, 'Neighbor-Joining']] : TREE_SOURCES;
+    const sources = (deep
+      ? (f.domain_trees || []).map((tree) => [tree.id, `Domain tree: ${tree.label} (${fmt(tree.n_members)})`, tree.newick])
+      : globalSources.map(([key, label]) => [key, label, f.trees?.[key]]))
+      .filter(([, , newick]) => newick?.trim());
+    if (!sources.length) {
+      panel.innerHTML = deep
+        ? '<p class="phylo-empty">The relatives cover separate query regions with too little shared overlap for a single tree. See the domain coverage map and MSA below.</p>'
+        : '<p class="phylo-empty">No tree is available for this family.</p>';
+      return;
+    }
+    const newickBySource = new Map(sources.map(([key, , newick]) => [key, newick]));
+    let source = newickBySource.has(preferred) ? preferred : sources[0][0];
     panel.innerHTML = `<div class="phylo-tree-controls">
-      ${sources.length > 1 ? `<div class="seg small phylo-seg" role="group" aria-label="Tree source">${sources.map(([key, name]) =>
-        `<button data-source="${key}">${name}</button>`).join('')}</div>` : ''}
+      ${deep ? `<div class="deep-domain-trees" role="group" aria-label="Domain structural similarity trees">${sources.map(([key, name]) =>
+        `<button type="button" class="phylo-badge" data-source="${esc(key)}">${esc(name)}</button>`).join('')}</div>`
+        : sources.length > 1 ? `<div class="seg small phylo-seg" role="group" aria-label="Tree source">${sources.map(([key, name]) =>
+          `<button data-source="${key}">${name}</button>`).join('')}</div>` : ''}
       <div class="seg small phylo-seg" role="group" aria-label="Branch layout">
         <button data-layout="phylogram">Phylogram</button><button data-layout="cladogram">Cladogram</button>
       </div>
       <input class="phylo-input" id="phylo-leaf-search" type="search" placeholder="Find a tree member…" aria-label="Highlight tree members">
     </div>
     <div id="phylo-tree-actions" class="hidden"></div>
-    <div id="phylo-tree-scroll" tabindex="0" role="region" aria-label="Scrollable phylogenetic tree"></div>
+    <div id="phylo-tree-scroll" tabindex="0" role="region" aria-label="${deep ? 'Scrollable domain similarity tree' : 'Scrollable phylogenetic tree'}"></div>
     <div id="phylo-tree-scale" class="phylo-tree-scale mono"></div>`;
     const scroll = $('phylo-tree-scroll'), actions = $('phylo-tree-actions'), search = $('phylo-leaf-search'), scale = $('phylo-tree-scale');
     const representative = phyloRepresentative(f), memberByLabel = new Map(), cache = new Map();
@@ -2445,7 +2484,7 @@ self.onmessage = async (e) => {
     }
     const highlighted = f.members.find((m) => f.highlight_dom_id != null && String(m.dom_id) === String(f.highlight_dom_id));
     const core = context?.summary.architecture?.find((d) => String(d.family_id) === String(f.family_id))?.core_uniprot;
-    const highlight = neighborhood ? f.aligned_seqs?.find((row) => row.is_query)?.uniprot || highlighted?.uniprot
+    const highlight = neighborhood || deep ? f.query_uniprot || f.aligned_seqs?.find((row) => row.is_query)?.uniprot || highlighted?.uniprot
       : highlighted?.uniprot || core || context?.summary.nearest_family?.via_uniprot;
     const isHighlighted = (member) => Boolean(highlight && member.uniprot === highlight);
     let leaves = [], selected = null, lastWidth = 0, phylogram = true, treeHasLengths = true;
@@ -2500,7 +2539,7 @@ self.onmessage = async (e) => {
       let tree;
       try {
         if (!cache.has(source)) {
-          const parsed = parseNewick(f.trees[source], !neighborhood);
+          const parsed = parseNewick(newickBySource.get(source), !neighborhood && !deep);
           if (neighborhood && highlight) {
             // Rotate the clades along the query's lineage so it leads both the tree and alignment.
             let node = parsed.nodes.find((n) => !n.children.length &&
@@ -2603,7 +2642,7 @@ self.onmessage = async (e) => {
         const unit = (target >= 5 * order ? 5 : target >= 2 * order ? 2 : 1) * order;
         scale.innerHTML = `<svg width="${branchWidth * unit / span + 2}" height="9" aria-hidden="true">
           <path class="phylo-axis" d="M1,1V7H${branchWidth * unit / span + 1}V1" fill="none"/></svg>
-          ${Number(unit.toPrecision(2))} ${neighborhood || source === 'struct_dist' ? 'structural distance' :
+          ${Number(unit.toPrecision(2))} ${neighborhood || deep || source === 'struct_dist' ? 'structural distance' :
             source === 'joint_ml' ? 'substitutions per site (joint model)' : 'structural substitutions per site'} · ${fmt(leaves.length)} tips`;
       } else scale.textContent = `${fmt(leaves.length)} tips · Branching order`;
       if (highlight && !leaves.some((n) => isHighlighted(n.member))) scale.append(' · Selected protein is outside this tree.');
@@ -2696,8 +2735,50 @@ self.onmessage = async (e) => {
     }
     return a > 0 && pos - position(items[a - 1]) < position(items[a]) - pos ? a - 1 : a;
   }
+  function renderDeepMsaLabel(row, queryLength) {
+    const roles = {
+      query: 'Query',
+      compact_domain: 'Compact',
+      larger_host: 'Larger host',
+      distant_homolog: 'Distant',
+    };
+    const role = Object.hasOwn(roles, row.role) ? row.role : row.is_query ? 'query' : 'distant_homolog';
+    const direction = { outgoing: 'out', incoming: 'in' }[row.direction] ?? row.direction ?? '—';
+    const metrics = [
+      `Role: ${row.role || role} · Retrieval: ${direction}`,
+      `TM_q / TM_t: ${row.tm_q ?? '—'} / ${row.tm_t ?? '—'}`,
+      `lrLDDT_q / lrLDDT_t: ${row.lrlddt_q ?? '—'} / ${row.lrlddt_t ?? '—'}`,
+      `k / kh: ${row.k ?? '—'} / ${row.kh ?? '—'}`,
+    ];
+    const title = [row.uniprot, row.title, row.organism, ...metrics].filter(Boolean).join('\n');
+    const tm = (value) => phyloNumber(value).replace(/^0\./, '.');
+    const segments = (row.blocks || []).map((block) => {
+      const { q_start, q_end, t_start, t_end } = block;
+      if (![q_start, q_end, t_start, t_end].every(Number.isInteger) ||
+          q_start < 1 || q_end < q_start || q_end > queryLength ||
+          t_start < 1 || t_end < t_start || (Number.isFinite(row.L) && t_end > row.L)) return '';
+      const left = 100 * (q_start - 1) / queryLength;
+      const width = 100 * (q_end - q_start + 1) / queryLength;
+      const coordinates = `Query aa ${q_start}–${q_end} · Target aa ${t_start}–${t_end}`;
+      return `<button type="button" class="deep-cov-seg" data-query-start="${q_start}"
+        style="left:${left}%;width:${width}%" title="${esc([coordinates, ...metrics].join('\n'))}"
+        aria-label="${esc(`${row.uniprot}: ${coordinates}. Go to query residue ${q_start}.`)}"></button>`;
+    }).join('');
+    return `<div class="phylo-seq-label deep-seq-label" data-role="${role}" title="${esc(title)}">
+      <div class="deep-seq-meta"><b class="mono">${esc(row.uniprot)}</b>
+        ${row.title ? `<span class="deep-seq-title">${esc(row.title)}</span>` : ''}
+        <span class="deep-seq-length mono">${fmt(row.L)} aa</span></div>
+      <div class="deep-cov-bar">${segments}</div>
+      <div class="deep-seq-meta"><span class="deep-role">${roles[role]}</span>
+        <span class="phylo-tm mono">TM q/t ${tm(row.tm_q)}/${tm(row.tm_t)}</span></div>
+    </div>`;
+  }
   function setupPhyloMsa(f, leafOrder = []) {
     const panel = $('phylo-msa-panel'), tracks = f.msa_tracks || {}, logo = f.logo;
+    const deep = f.source === 'deep_3d', neighborhood = f.source === 'neighborhood_3d';
+    // Older core exports use nats; live neighborhood entropy already uses bits.
+    const entropyIsBits = (f.track_units?.aa_entropy ?? (neighborhood || deep ? 'bits' : 'nats')) === 'bits';
+    const confidenceIsClippedPlddt = (f.track_units?.mean_conf ?? (neighborhood || deep ? 'clipped_plddt' : null)) === 'clipped_plddt';
     const positions = tracks.positions || [];
     const columns = (logo?.columns || []).filter((c) => Number.isFinite(c.pos)).sort((a, b) => a.pos - b.pos);
     const width = tracks.msa_width || positions.at(-1) || 1;
@@ -2712,7 +2793,8 @@ self.onmessage = async (e) => {
     const sequences = [...(f.aligned_seqs || [])].sort((a, b) =>
       Number(Boolean(b.is_query)) - Number(Boolean(a.is_query)) ||
       (order.get(a.uniprot) ?? leafOrder.length) - (order.get(b.uniprot) ?? leafOrder.length));
-    const querySeq = sequences.find((row) => row.is_query)?.seq;
+    const query = sequences.find((row) => row.is_query);
+    const querySeq = query?.seq, queryLength = query?.L || width;
     const consensus = sequences.length ? columns.map((c) => {
       const aas = c.aas || c.top_aas || [];
       return aas.reduce((best, aa) => aa[1] > (best?.[1] ?? 0) ? aa : best, null)?.[0];
@@ -2738,24 +2820,24 @@ self.onmessage = async (e) => {
       <div id="phylo-profile-readout" class="phylo-readout mono" aria-live="off"></div>` : '<p class="phylo-empty">No alignment tracks are available.</p>'}
       </section>
       <section class="phylo-logo-section">
-        <div class="phylo-subhead"><h3>${f.source === 'neighborhood_3d' ? 'Sequence logo' : 'Core sequence logo'}</h3>
+        <div class="phylo-subhead"><h3>${neighborhood || deep ? 'Sequence logo' : 'Core sequence logo'}</h3>
           <span class="mono">${columns.length ? `${fmt(logo.profile_len || columns.length)} positions · 0–4.32 bits` : ''}</span></div>
         ${columns.length ? `<div class="phylo-logo-legend">
           <span class="phylo-heat-key"><i></i>3D conservation</span>
           ${AA_CHEMISTRY.map(([letters, name], i) => `<span class="phylo-aa-${i}" title="${letters}"><i></i>${name}</span>`).join('')}
         </div>
-        <div id="phylo-logo-scroll" class="${sequences.length ? 'phylo-has-sequences' : ''}" tabindex="0" role="region"
+        <div id="phylo-logo-scroll" class="${sequences.length ? 'phylo-has-sequences' : ''}${deep ? ' deep-msa' : ''}" tabindex="0" role="region"
           aria-label="Sequence logo${sequences.length ? ' and aligned sequences' : ''}. Scroll horizontally or use arrow keys to inspect residues.">
           <div class="phylo-logo-content" style="--phylo-logo-width:${logoWidth}px">
             ${sequences.length ? '<div class="phylo-logo-gutter" aria-hidden="true"></div>' : ''}
             <div id="phylo-logo-track"><svg id="phylo-logo-svg" height="128" aria-hidden="true"></svg></div>
-            ${sequences.length ? `<h4 class="phylo-aligned-heading">Aligned Sequences</h4>
+            ${sequences.length ? `<h4 class="phylo-aligned-heading">${deep ? `Query coverage <span class="mono">1–${fmt(queryLength)} aa</span>` : 'Aligned Sequences'}</h4>
               <div class="phylo-aligned-rows">
                 <canvas id="phylo-aligned-canvas" aria-hidden="true"></canvas>
                 ${sequences.map((row) => `<div class="phylo-seq-row${row.is_query ? ' phylo-seq-query' : ''}">
-                  <div class="phylo-seq-label mono" title="${esc([row.uniprot, row.title, row.organism, row.is_query ? 'Query' : null].filter(Boolean).join(' · '))}">
+                  ${deep ? renderDeepMsaLabel(row, queryLength) : `<div class="phylo-seq-label mono" title="${esc([row.uniprot, row.title, row.organism, row.is_query ? 'Query' : null].filter(Boolean).join(' · '))}">
                     <b>${esc(row.uniprot)}</b><span class="phylo-tm">TM ${phyloNumber(row.tm_q)}</span>
-                  </div></div>`).join('')}
+                  </div>`}</div>`).join('')}
               </div>` : ''}
           </div>
         </div>
@@ -2793,13 +2875,16 @@ self.onmessage = async (e) => {
       crosshair.setAttribute('d', `M${x},${plot.top}V${plot.bottom}`);
       crosshair.removeAttribute('visibility');
       crossDot.setAttribute('cx', x);
-      crossDot.setAttribute('cy', cy(conservation, 1, ccMin));
-      crossDot.setAttribute('visibility', Number.isFinite(conservation) ? 'visible' : 'hidden');
+      const hasConservation = Number.isFinite(conservation);
+      if (hasConservation) crossDot.setAttribute('cy', cy(conservation, 1, ccMin));
+      crossDot.setAttribute('visibility', hasConservation ? 'visible' : 'hidden');
       const occupancy = site?.occ ?? tracks.occ?.[idx];
-      const entropyBits = (site?.aa_entropy ?? tracks.aa_entropy?.[idx]) / Math.LN2;
+      const entropy = site?.aa_entropy ?? tracks.aa_entropy?.[idx];
+      const entropyBits = Number.isFinite(entropy) ? entropy / (entropyIsBits ? 1 : Math.LN2) : null;
       const confidence = tracks.mean_conf?.[idx];
-      // The export averages clamp((pLDDT - 50) / 30, 0, 1) over aligned residues.
-      const clippedMean = Number.isFinite(confidence) && occupancy > 0 ? 50 + 30 * confidence : null;
+      // Legacy tracks average clamp((pLDDT - 50) / 30, 0, 1).
+      const clippedMean = confidenceIsClippedPlddt ? confidence
+        : Number.isFinite(confidence) && occupancy > 0 ? 50 + 30 * confidence : null;
       const label = `Col ${fmt(pos)} · 3D conservation ${phyloNumber(conservation)} · Sequence entropy ${phyloNumber(entropyBits)} bits · Occupancy ${percent(occupancy)} · Mean clipped pLDDT ${phyloNumber(clippedMean, 1)}`;
       profileReadout.textContent = (site ? 'Sequence-invisible site · ' : '') + label;
       return label;
@@ -2836,7 +2921,7 @@ self.onmessage = async (e) => {
         <path d="${makePath(tracks.occ, 1, true)}" class="phylo-occ-area"/>
         <path d="${makePath(tracks.cc, 1, true, ccMin)}" class="phylo-cc-area"/>
         <path d="${makePath(tracks.cc, 1, false, ccMin)}" class="phylo-cc-line"/>
-        <path d="${makePath(tracks.aa_entropy, Math.log(20), false)}" class="phylo-entropy-line"/>
+        <path d="${makePath(tracks.aa_entropy, entropyIsBits ? MAX_AA_BITS : Math.log(20), false)}" class="phylo-entropy-line"/>
         ${losses.map((pos) => `<path d="M${cx(pos)},${plot.bottom}v5" class="phylo-core-loss"/>`).join('')}
         ${markers.map((site, i) => {
           const y = cy(site.cc ?? tracks.cc?.[profileMove(site.pos)] ?? 1, 1, ccMin), x = cx(site.pos);
@@ -2982,8 +3067,12 @@ self.onmessage = async (e) => {
         positionTip(e.clientX, e.clientY);
       };
       logoScroll.onpointerleave = hideTip;
+      if (deep) logoScroll.onclick = (e) => {
+        const start = e.target.closest('[data-query-start]')?.dataset.queryStart;
+        if (start != null) showLogoColumn(nearestColumn(columns, Number(start), msaPos), true);
+      };
       logoScroll.onkeydown = (e) => {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+        if (e.target !== logoScroll || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
         e.preventDefault();
         const current = logoIndex < 0 ? Math.floor(logoScroll.scrollLeft / LOGO_COL_WIDTH) : logoIndex;
         const idx = e.key === 'Home' ? 0 : e.key === 'End' ? columns.length - 1

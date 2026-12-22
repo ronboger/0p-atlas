@@ -464,6 +464,12 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .phylo-mode-bar .phylo-seg button { border-radius: 999px; }
 .phylo-mode-status, .phylo-source-note { color: var(--phylo-ink); font-size: 12px; }
 .phylo-source-note { margin: 0 0 6px; }
+.phylo-deep-provenance { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; margin-block: 7px; }
+.phylo-caveat {
+  margin: 0; padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--phylo-side); color: var(--phylo-ink); font-size: 12px;
+}
+.phylo-empty.deep-empty { padding: 6px 0; font-size: 13px; }
 .phylo-hero > .phylo-composition { max-width: 650px; margin-top: 8px; }
 .phylo-domain-key { gap: 7px 16px; margin-top: 6px; font-size: 11px; color: var(--phylo-ink); }
 .phylo-domain-key b { font-weight: 600; color: var(--fg); }
@@ -504,6 +510,9 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .phylo-panel-head { padding: 12px 15px 10px; border-bottom: 1px solid var(--line); }
 .phylo-panel-head h2 { margin: 0; font: 500 23px/1.15 var(--phylo-serif); letter-spacing: -.012em; }
 .phylo-tree-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 9px; padding: 9px 12px; }
+.deep-domain-trees { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 5px; }
+.deep-domain-trees .phylo-badge { border-radius: 999px; }
+.deep-domain-trees .phylo-badge:hover { border-color: var(--accent); }
 .phylo-seg { background: var(--phylo-base); border: 1px solid var(--line); border-radius: 8px; }
 .phylo-seg button { color: var(--phylo-ink); border-radius: 5px; }
 .phylo-seg button.active { color: var(--fg); }
@@ -588,6 +597,7 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
   --phylo-seq-label: 0px;
 }
 :is(#phylo-logo-scroll, .phylo-logo-scroll).phylo-has-sequences { --phylo-seq-label: 136px; }
+:is(#phylo-logo-scroll, .phylo-logo-scroll).phylo-has-sequences.deep-msa { --phylo-seq-label: 214px; }
 .phylo-logo-content { width: calc(var(--phylo-logo-width) + var(--phylo-seq-label)); min-width: 100%; }
 #phylo-logo-track { position: relative; height: 128px; width: var(--phylo-logo-width); margin-left: var(--phylo-seq-label); }
 #phylo-logo-svg { display: block; position: absolute; top: 0; }
@@ -616,6 +626,33 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 }
 .phylo-tm { padding: 1px 3px; border-radius: 4px; background: var(--phylo-side); color: var(--phylo-ink); }
 .phylo-seq-query .phylo-tm { color: var(--accent); }
+.deep-msa .phylo-seq-row { height: 44px; }
+.deep-msa .phylo-aligned-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.deep-msa .phylo-aligned-heading span { color: var(--phylo-ink); font-size: 10px; }
+.deep-msa .deep-seq-label {
+  display: grid; grid-template: 14px 8px 14px / minmax(0, 1fr); align-content: center; gap: 2px;
+  --deep-role-color: var(--phylo-aa-0);
+}
+.deep-seq-label[data-role="query"] { --deep-role-color: var(--phylo-gold); }
+.deep-seq-label[data-role="compact_domain"] { --deep-role-color: var(--phylo-aa-1); }
+.deep-seq-label[data-role="larger_host"] { --deep-role-color: var(--phylo-aa-3); }
+.deep-seq-meta { display: flex; align-items: center; gap: 4px; line-height: 1; }
+.deep-seq-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.deep-seq-length { margin-inline-start: auto; color: var(--phylo-ink); }
+.deep-cov-bar {
+  position: relative; height: 8px; border-radius: 3px;
+  background: color-mix(in srgb, var(--phylo-branch) 24%, var(--phylo-side));
+}
+.deep-cov-seg {
+  position: absolute; top: 0; height: 100%; min-width: 1px; padding: 0;
+  border: 0; border-radius: 2px; background: var(--deep-role-color); cursor: pointer;
+}
+.deep-cov-seg:hover { background: var(--fg); z-index: 1; }
+#phylo-workspace .deep-cov-seg:focus-visible { outline-color: var(--fg); outline-offset: 1px; z-index: 1; }
+.deep-role {
+  padding: 2px 4px; border-radius: 999px; color: var(--deep-role-color);
+  background: color-mix(in srgb, var(--deep-role-color) 10%, var(--phylo-paper));
+}
 
 .phylo-members summary { padding: 10px 14px; font: 500 20px var(--phylo-serif); cursor: pointer; }
 .phylo-members summary span { color: var(--phylo-ink); font-size: 11px; }
@@ -649,6 +686,7 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
   #phylo-main { padding: 12px; }
   .phylo-hero { padding: 10px 8px; }
   .phylo-tree-controls input { max-width: none; }
+  :is(#phylo-logo-scroll, .phylo-logo-scroll).phylo-has-sequences.deep-msa { --phylo-seq-label: 164px; }
 }
 @media (max-width: 420px) {
   #views { max-width: calc(100vw - 12px); white-space: normal; }
