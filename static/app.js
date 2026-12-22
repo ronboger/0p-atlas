@@ -12,7 +12,7 @@
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
   const smoother = (l) => l * l * l * (l * (l * 6 - 15) + 10);
   const api = async (u, options) => { const r = await fetch(u, options); if (!r.ok) throw new Error(`${u} → ${r.status}`); return r.json(); };
-  const STATS_URL = '/api/stats?compact=true';
+  const STATS_URL = '/api/stats?compact=1';
   const workbench = document.querySelector('meta[name="atlas-workbench"]')?.content;
   function workbenchLink(label, params) {
     if (!workbench) return '';
@@ -20,8 +20,9 @@
     return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)} ↗</a>`;
   }
   if (workbench) {
+    $('add-protein').innerHTML = workbenchLink('+ Add protein', { add: 1 });
     $('map-guide').insertAdjacentHTML('afterend', `<div class="links">
-      ${workbenchLink('Add protein', { add: 1 })}
+      <span class="mobile-add">${workbenchLink('+ Add protein', { add: 1 })}</span>
       ${workbenchLink('Distinct regions', { view: 'roles', list: 1, basis: 'supported', screen: 'distinct' })}
     </div>`);
   }
@@ -48,7 +49,7 @@
     exposure: 1, size: 1.8, glow: 0.35, spot: -1, light: false,
     n: 0, nTotal: 0, coordLim: 1.25, plddtAvail: false, version: 0, stage: 'init',
     stats: null, continents: new Map(), sel: null, selT0: 0, hover: null, hubLabels: [], dirty: true, hdr: true,
-    phyloOpen: false, showLabels: true,
+    phyloOpen: false, showLabels: false, showLinks: false,
     fps: 0, lenMax: 2700, sig: '', isFull: false,
     ovDirty: true,      // 2-D overlay only (hover, labels, tooltip): never forces the 2M-point WebGL pass
     glFrames: 0, ovFrames: 0,
@@ -339,10 +340,11 @@ void main() {
     async function fetchBuf(url, onProg, priority) {
       let r;
       try {
-        r = priority ? await fetch(url, { priority }) : await fetch(url);
+        // Match the credentials mode of the same-origin preload link in the HTML.
+        r = await fetch(url, { priority: priority || 'auto', credentials: 'include' });
       } catch (err) {
         if (!priority || !(err instanceof TypeError)) throw err;
-        r = await fetch(url);
+        r = await fetch(url, { credentials: 'include' });
       }
       if (!r.ok) throw new Error(url + ' → ' + r.status);
       const sig = r.headers.get('x-content-sig');
@@ -511,10 +513,14 @@ self.onmessage = async (e) => {
 
   // ---------------------------------------------------------------- camera
   let leftInset = 0, rightInset = 0;
+  const compactMap = () => S.W < 760 && S.sel;
+  const compactHeight = () => Math.max(100, $('detail').offsetTop - 56);
   function visibleCenter() {
+    if (compactMap()) return [S.W / 2, 54 + compactHeight() / 2];
     return [S.W < 760 ? S.W / 2 : leftInset + (S.W - leftInset - rightInset) / 2, S.H / 2];
   }
-  const ppu = () => S.zoom * Math.min(S.W < 760 ? S.W : Math.max(1, S.W - leftInset - rightInset), S.H) / 2.6;
+  const ppu = () => compactMap() ? S.zoom * Math.min(S.W, compactHeight() * 1.15) / 2.6
+    : S.zoom * Math.min(S.W < 760 ? S.W : Math.max(1, S.W - leftInset - rightInset), S.H) / 2.6;
   function toScreen(x, y) {
     const [vcx, vcy] = visibleCenter(), k = ppu();
     return [vcx + (x - S.cx) * k, vcy - (y - S.cy) * k];
@@ -538,7 +544,10 @@ self.onmessage = async (e) => {
   }
 
   function syncPlotLayout() {
-    const drawerWidth = document.body.classList.contains('drawer-closed') ? 0 : ($('drawer')?.offsetWidth || 276) + 14;
+    const closed = document.body.classList.contains('drawer-closed');
+    $('drawer').inert = closed;
+    $('drawer-toggle').setAttribute('aria-expanded', String(!closed));
+    const drawerWidth = closed ? 0 : ($('drawer')?.offsetWidth || 276) + 14;
     const detailWidth = $('detail')?.classList.contains('hidden') ? 0 : ($('detail')?.offsetWidth || 380) + 14;
     if (drawerWidth !== leftInset || detailWidth !== rightInset) {
       leftInset = drawerWidth; rightInset = detailWidth;
@@ -634,8 +643,8 @@ self.onmessage = async (e) => {
   }
 
   // ---------------------------------------------------------------- overlay (§5 §6)
-  const FONT_SANS = '"Inter", "SF Pro Text", "Segoe UI", system-ui, sans-serif';
-  const FONT_MONO = '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace';
+  const FONT_SANS = getComputedStyle(document.documentElement).getPropertyValue('--sans').trim();
+  const FONT_MONO = getComputedStyle(document.documentElement).getPropertyValue('--mono').trim();
   const contName = (c) => S.continents.get(c)?.short_name || `Galaxy ${String(c + 1).padStart(2, '0')}`;
   const contSummary = (c) => (S.continents.get(c)?.summary || '')
     .replace(/\bno (?:structural )?neighbou?r at S_norm\s*>=\s*8\b/g, 'no closely related structures')
@@ -765,6 +774,7 @@ self.onmessage = async (e) => {
     ctx.globalCompositeOperation = S.light ? 'source-over' : 'lighter';
     ctx.lineCap = 'round';
     nbs.forEach((nb, k) => {
+      if (!S.showLinks) return;
       const g = REDUCED ? 1 : smoother(clamp((now - S.selT0 - k * 18) / 520, 0, 1));          // §6.4 grow by rank
       if (g <= 0) return;
       const p1 = foldPointToScreen(nb);
@@ -787,7 +797,7 @@ self.onmessage = async (e) => {
       }
       ctx.setLineDash([]);
       if (g >= 1) {
-        const ph = ((now / 1700) + k * 0.137) % 1;                                              // direction pulse
+        const ph = REDUCED ? .5 : ((now / 1700) + k * 0.137) % 1;                                              // direction pulse
         const q = bez(p0, c, p1, ph);
         ctx.fillStyle = S.light ? `rgba(60,60,60,0.5)` : `rgba(255,250,235,${0.35 + 0.4 * rel})`;
         ctx.beginPath(); ctx.arc(q[0], q[1], 1.2 + rel, 0, Math.PI * 2); ctx.fill();
@@ -798,14 +808,24 @@ self.onmessage = async (e) => {
     });
     ctx.restore();
     // selection reticle
-    const pulse = 0.5 + 0.5 * Math.sin(now / 380);
-    ctx.strokeStyle = S.light ? 'rgba(138,90,0,0.95)' : `rgba(233,216,166,${0.65 + 0.3 * pulse})`;
+    const pulse = REDUCED ? .5 : 0.5 + 0.5 * Math.sin(now / 380);
+    ctx.fillStyle = 'rgba(10,15,24,.92)';
+    ctx.beginPath(); ctx.arc(p0[0], p0[1], 10 + 2*pulse, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#ffe5a5';
     ctx.lineWidth = 1.4;
     ctx.beginPath(); ctx.arc(p0[0], p0[1], 7 + 2 * pulse, 0, Math.PI * 2); ctx.stroke();
-    ctx.beginPath(); ctx.arc(p0[0], p0[1], 2, 0, Math.PI * 2); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
-    ctx.font = `600 12px ${FONT_MONO}`;
+    ctx.beginPath(); ctx.arc(p0[0], p0[1], 4.8, 0, Math.PI * 2); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
+    // Keep the label on the free side of the marker, inside the visible plot.
+    ctx.font = '600 12px ' + FONT_SANS;
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-    textHalo(sel.uniprot, p0[0] + 13, p0[1] - 12, S.light ? '#1e2228' : '#f4ecd2', S.light ? 'rgba(243,240,232,.9)' : 'rgba(0,0,0,.75)', 3.5);
+    const name = sel.uniprot === 'Q99ZW2' ? 'SpCas9' : sel.uniprot;
+    const width = ctx.measureText(name).width + 18;
+    const right = S.W - (S.W < 760 ? 0 : rightInset);
+    const x = p0[0] + 16 + width > right ? p0[0] - width - 14 : p0[0] + 14;
+    const y = p0[1] < 90 ? p0[1] + 8 : p0[1] - 12;
+    ctx.fillStyle = 'rgba(10,15,24,.91)';
+    roundedRectPath(x, y - 13, width, 26, 13); ctx.fill();
+    ctx.fillStyle = '#fbf1d6'; ctx.fillText(name, x + 9, y);
   }
   function rolesToScreen(degree, bridge) {
     const { left, right, top, bottom } = S.plot;
@@ -1139,11 +1159,12 @@ self.onmessage = async (e) => {
       if (S.morphT >= 1) { S.fromView = S.toView; setView(wantView); scheduleHubLabels(); }
     }
     if (S.phyloOpen) return;
+    if (S.dirty) $('map-reset').hidden = Math.abs(S.zoom - 1) < .01 && Math.abs(S.cx) + Math.abs(S.cy) < .01;
     // WebGL splat pass only when camera / morph / filters / sliders / theme / spotlight / data changed;
     // the overlay redraws when it changed or animates (selection arcs + reticle pulse).
     let drew = false;
     if (S.dirty && S.toView !== 2) { drawGL(); S.dirty = false; drew = true; S.glFrames++; }
-    if (drew || S.ovDirty || (S.sel && S.toView === 0)) { drawOverlay(now); S.ovDirty = false; S.ovFrames++; }
+    if (drew || S.ovDirty || (!REDUCED && S.sel && S.toView === 0)) { drawOverlay(now); S.ovDirty = false; S.ovFrames++; }
   }
 
   // ---------------------------------------------------------------- interaction: pan/zoom/hover/click
@@ -1276,7 +1297,7 @@ self.onmessage = async (e) => {
       setTipContent(roles
         ? `<b>${esc(h.uniprot)}</b><br>${esc(title || 'Description unavailable')}<br>` +
           `${fmt(h.deg_snorm8)} structural neighbors · Bridge score ${fixed(h.bridge_p, 2)}`
-        : `<b>${esc(h.uniprot)}</b> · ${fmt(h.L)} aa<br>${contDot(h.cluster)} ${esc(contName(h.cluster))}<br>${fmt(h.deg_snorm8)} structural neighbors` +
+        : `<b>${esc(h.title || h.uniprot)}</b><br>${h.organism ? esc(h.organism) + '<br>' : ''}${h.title ? esc(h.uniprot) + ' · ' : ''}${fmt(h.L)} aa · ${contDot(h.cluster)} ${esc(contName(h.cluster))}` +
           (h.plddt != null ? ` · pLDDT ${h.plddt.toFixed(1)}` : ''));
       lastTipKey = key;
       lastTipTitle = title;
@@ -1362,12 +1383,20 @@ self.onmessage = async (e) => {
     if (seq !== selectionSeq) return;
     S.sel = p; S.selT0 = performance.now(); network.selected = null;
     setProteinHash(p.uniprot, fromHash);
+    document.body.classList.add('drawer-closed');
+    clearHover();
+    updateMapControls();
     renderDetail(p);
-    if (fly && S.toView === 0) flyTo(...p.coords[0], Math.max(S.zoom, 3.5));
+    if (fly && S.toView === 0) {
+      // Keep the whole atlas in view on entry. Recenter searches when already zoomed.
+      if (S.zoom > 1.08) flyTo(...p.coords[0], S.zoom, 520);
+      else if (S.cx || S.cy) flyTo(0, 0, 1, 480);
+    }
   }
   function clearSelection(fromHash = false) {
     selectionSeq++;
     S.sel = null; S.ovDirty = true; network.selected = null;
+    updateMapControls();
     renderContinentGuide();
     if (!fromHash) setProteinHash('');
   }
@@ -1596,36 +1625,82 @@ self.onmessage = async (e) => {
   }
   $('detail-close').onclick = () => S.sel ? clearSelection() : spotlightContinent(-1);
 
+  function updateMapControls() {
+    document.body.classList.toggle('has-protein', !!S.sel);
+    $('toggle-arcs').hidden = !S.sel;
+    $('map-examples').hidden = !!S.sel;
+  }
+  $('map-info').onclick = () => {
+    $('map-guide').open = true;
+    toggleDrawer();
+    $('drawer').scrollTop = 0;
+    $('map-guide').querySelector('summary').focus({preventScroll:true});
+  };
+  $('map-reset').onclick = () => flyTo(0, 0, 1, 550);
+  $('toggle-arcs').onclick = () => {
+    S.showLinks = !S.showLinks;
+    S.ovDirty = true;
+    S.selT0 = performance.now();
+    $('toggle-arcs').setAttribute('aria-pressed', String(S.showLinks));
+    $('toggle-arcs').textContent = S.showLinks ? 'Hide connections' : 'Show connections';
+  };
+  for (const el of document.querySelectorAll('[data-example]')) el.onclick = () => pickSearch(el.dataset.example);
+
   // ---------------------------------------------------------------- search
+  const suggestions=[['Q99ZW2','SpCas9'],['A0A420E610','DUF2057 domain-containing protein'],['K1MKE3','Hydroxymethylglutaryl-CoA synthase'],['A0A1Z5T3N8','Compare structural neighbors']];
+  function searchExamples() {
+    const box=$('search-results');
+    box.innerHTML='<div class="suggest-label">Examples</div>';
+    for (const [id,name] of suggestions) {
+      const b=document.createElement('button');
+      b.className='item ex-item'; b.type='button';
+      b.innerHTML='<b class="mono">'+id+'</b> '+name;
+      b.onmousedown=e=>e.preventDefault(); b.onclick=()=>pickSearch(id); box.append(b);
+    }
+    box.classList.remove('hidden');
+  }
   const sIn = $('search'), sRes = $('search-results');
   const mapSearchPlaceholder = sIn.placeholder;
+  function updateSearchPlaceholder() {
+    sIn.placeholder = innerWidth < 760 ? 'Search proteins' : innerWidth < 1040 ? 'Protein, gene or UniProt ID'
+      : S.phyloOpen ? 'Open a protein in Phylogeny & MSAs' : mapSearchPlaceholder;
+  }
+  updateSearchPlaceholder();
+  window.addEventListener('resize', updateSearchPlaceholder);
   let sTimer = 0, sItems = [], sIdx = -1, searchAbort = null;
   function hideSearch() {
-    clearTimeout(sTimer); searchAbort?.abort();
+    clearTimeout(sTimer); searchAbort?.abort(); searchAbort = null; openFirstResult = false;
     sItems = []; sIdx = -1;
     sRes.classList.add('hidden');
   }
-  sIn.addEventListener('input', () => {
-    hideSearch();
+  let openFirstResult = false;
+  async function runSearch() {
     const q = sIn.value.trim();
     if (!q) return;
-    sTimer = setTimeout(async () => {
-      const request = new AbortController();
-      searchAbort = request;
-      try {
-        const r = await fetch(`/api/search?q=${encodeURIComponent(q)}&limit=12`, { signal: request.signal });
-        if (!r.ok) throw new Error('search unavailable');
-        const j = await r.json();
-        if (request.signal.aborted) return;
-        sItems = j.results; sIdx = sItems.length ? 0 : -1;
-        renderSearch();
-      } catch {
-        if (!request.signal.aborted) {
-          sRes.innerHTML = '<div class="item muted">Search is temporarily unavailable</div>';
-          sRes.classList.remove('hidden');
-        }
+    const request = new AbortController();
+    searchAbort = request;
+    try {
+      const r = await fetch(`/api/search?q=${encodeURIComponent(q)}&limit=12`, { signal: request.signal });
+      if (!r.ok) throw new Error('search unavailable');
+      const j = await r.json();
+      if (request.signal.aborted) return;
+      sItems = j.results;
+      sIdx = sItems.length ? 0 : -1;
+      if (openFirstResult && sItems.length) pickSearch(sItems[0].uniprot);
+      else renderSearch();
+    } catch {
+      if (!request.signal.aborted) {
+        sRes.innerHTML = '<div class="item muted">Search is temporarily unavailable</div>';
+        sRes.classList.remove('hidden');
       }
-    }, 170);
+    } finally {
+      if (searchAbort === request) { searchAbort = null; openFirstResult = false; }
+    }
+  }
+  sIn.addEventListener('input', () => {
+    hideSearch();
+    if (!sIn.value.trim()) { searchExamples(); return; }
+    sTimer = setTimeout(runSearch, 170);
   });
   function renderSearch() {
     sRes.innerHTML = sItems.length ? sItems.map((r, i) => {
@@ -1645,14 +1720,34 @@ self.onmessage = async (e) => {
   }
   function pickSearch(u) {
     hideSearch(); sIn.blur();
-    if (u) (S.toView === 3 ? openProteinPhylo(u) : selectProtein(u, true));
+    if (u) {
+      sIn.value = '';
+      if (S.toView === 3) openProteinPhylo(u);
+      else selectProtein(u, true);
+    }
   }
   sIn.addEventListener('keydown', (e) => {
-    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && sItems.length) {
-      sIdx = clamp(sIdx + (e.key === 'ArrowDown' ? 1 : -1), 0, sItems.length - 1);
-      renderSearch(); sRes.querySelector('.sel')?.scrollIntoView({ block: 'nearest' }); e.preventDefault();
-    } else if (e.key === 'Enter') pickSearch(sItems[sIdx]?.uniprot || sIn.value.trim());
-    else if (e.key === 'Escape') { hideSearch(); sIn.blur(); }
+    if (e.isComposing) return;
+    const rows = sRes.classList.contains('hidden') ? [] : sRes.querySelectorAll('button.item');
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && rows.length) {
+      e.preventDefault();
+      sIdx = clamp(sIdx + (e.key === 'ArrowDown' ? 1 : -1), 0, rows.length - 1);
+      rows.forEach((row,i) => row.classList.toggle('sel', i === sIdx));
+      rows[sIdx].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (rows[sIdx] && !sRes.classList.contains('hidden')) rows[sIdx].click();
+      else if (sIn.value.trim()) {
+        // A fast Enter should resolve a name through the same ranked search as typing.
+        clearTimeout(sTimer);
+        openFirstResult = true;
+        if (!searchAbort) runSearch();
+      }
+    } else if (e.key === 'Escape') { e.preventDefault(); hideSearch(); sIn.blur(); }
+  });
+  sIn.addEventListener('focus', () => {
+    if (!sIn.value) searchExamples();
+    else { hideSearch(); sIn.select(); runSearch(); }
   });
   sIn.addEventListener('blur', hideSearch);
 
@@ -1670,7 +1765,7 @@ self.onmessage = async (e) => {
         selectionSeq++;
         clearHover();
         hideSearch();
-        sIn.placeholder = 'Open a protein in Phylogeny & MSAs';
+        updateSearchPlaceholder();
         document.body.classList.add('phylo-view');
         $('phylo-workspace').classList.remove('hidden');
         syncButtons('#views', 'view', v);
@@ -1686,7 +1781,7 @@ self.onmessage = async (e) => {
       document.body.classList.remove('phylo-view');
       $('phylo-workspace').classList.add('hidden');
       hideSearch();
-      sIn.placeholder = mapSearchPlaceholder;
+      updateSearchPlaceholder();
       hideTip();
       syncPlotLayout();
     }
@@ -1893,6 +1988,7 @@ self.onmessage = async (e) => {
     const el = $('legend');
     el.classList.toggle('hidden', S.colorMode === 0);
     const grad = (ramp) => `linear-gradient(90deg, ${[0, 0.25, 0.5, 0.75, 1].map((t) => lin2css(ramp[Math.round(t * 255)])).join(',')})`;
+    $('map-color-note').hidden = S.colorMode !== 0;
     if (S.colorMode === 0) {
       el.replaceChildren();
     } else if (S.colorMode === 1) {
@@ -1996,9 +2092,11 @@ self.onmessage = async (e) => {
   }
 
   window.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented) return;
     if (e.key === 'Escape' && $('about-modal') && !$('about-modal').classList.contains('hidden')) { closeAbout(); return; }
     if (e.key === 'Escape' && !$('viewer').classList.contains('hidden')) { closeViewer(); return; }
     if (e.key === 'Escape' && ego.open) { closeEgo(); return; }
+    if (e.key === 'Escape' && e.target !== sIn && !S.phyloOpen && !document.body.classList.contains('drawer-closed')) { toggleDrawer(); return; }
     if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
     if (e.key === '1') setView(0);
     else if (e.key === '2') setView(3);
@@ -4032,7 +4130,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     galaxyAnchors = layoutGalaxyAnchors(S.stats.clusters);
     S.nTotal = S.nTotal || st.n_proteins; S.lenMax = st.length.max;
     if (!S.n) S.plddtAvail = st.plddt_status === 'ready';
-    $('hud-count').textContent = `${fmt(st.n_proteins)} proteins · ${(st.total_pairs_screened / 1e12).toFixed(1)}T pairs searched`;
+    $('hud-count').textContent = `${fmt(st.n_proteins)} proteins`;
     $('hud-count').title = `All-vs-all search across ${(st.n_proteins / 1e6).toFixed(2)}M proteins: ` +
       `${(st.total_pairs_screened / 1e12).toFixed(2)} trillion pairs screened → ` +
       `${Math.round(st.total_local_alignments / 1e9)} billion local alignments`;
@@ -4058,7 +4156,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     const bar = $('progress-bar');
     // the tiny preview decodes on the main thread (~1 ms): no worker start-up latency before first paint
     const prevP = fetchBuf(withSig('/api/points/preview_v2', SIG0), (f) => { bar.style.width = (8 * f) + '%'; }, 'high');
-    const statsP = api(STATS_URL);
+    const statsP = api(STATS_URL, { credentials: 'include' });
     resize();
     renderLegend();
     requestAnimationFrame(frame);

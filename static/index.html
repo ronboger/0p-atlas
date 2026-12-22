@@ -19,25 +19,28 @@
 <meta name="twitter:description" content="All-vs-all alignment and phylogeny of 2M AlphaFold DB structures using zero-parameter (0p) structural alignment.">
 <meta name="twitter:image" content="https://atlas.0psearch.com/static/og-preview.png">
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/inspector.css">
 </head>
-<body>
+<body class="drawer-closed">
 <canvas id="gl"></canvas>
 <canvas id="overlay"></canvas>
 
 <!-- §7 minimal HUD -->
 <header id="hud">
-  <button id="drawer-toggle" class="icon-btn" title="Toggle drawer (F)" aria-label="Toggle drawer">☰</button>
+  <button id="drawer-toggle" class="icon-btn" title="Map controls (F)" aria-label="Map controls" aria-controls="drawer" aria-expanded="false">☰</button>
   <div class="brand">
     <div class="brand-row">
-      <span class="title">0p-Atlas</span>
+      <span class="title"><b>0p</b>-Atlas</span>
       <span class="sub" id="hud-tagline">Mapping the universe of folds</span>
     </div>
     <span class="sub mono" id="hud-count">loading…</span>
   </div>
   <div class="search-wrap">
-    <input id="search" type="search" placeholder="Search protein, gene, organism, or UniProt ID  ( / )" aria-label="Search protein, gene, organism, or UniProt ID" autocomplete="off" spellcheck="false">
+    <input id="search" type="search" placeholder="Protein, gene, organism or UniProt ID" aria-label="Search protein, gene, organism, or UniProt ID" autocomplete="off" spellcheck="false">
+    <kbd aria-hidden="true">/</kbd>
     <div id="search-results" class="glass hidden"></div>
   </div>
+  <span id="add-protein"></span>
 </header>
 
 <nav id="views" class="glass seg" aria-label="Atlas view">
@@ -56,7 +59,7 @@
       <summary>How to read this map</summary>
       <ul>
         <li><b>Fold Map.</b> Each luminous point is one AlphaFold DB protein structure. Click any star to inspect its 3D structural neighbors and phylogeny.</li>
-        <li><b>Galaxies</b> group proteins with shared 3D structural neighborhoods, like constellations in fold space. Select any galaxy to see its fold types, Pfam domains, and landmark proteins.</li>
+        <li><b>Galaxies</b> are groups of proteins with similar sets of structural neighbors. Each group can contain several folds and functions. Select a group to highlight it.</li>
         <li><b>Phylogeny &amp; MSAs</b> shows how proteins in a family are related. Compare which parts of their shapes and amino-acid sequences stay similar across the family.</li>
         <li><b>Neighborhood graph</b> in the protein inspector shows how a protein’s closest matches relate to one another.</li>
         <li>Use Kingdom to color or filter by domain of life.</li>
@@ -65,15 +68,15 @@
     </details>
   </section>
   <section>
-    <h3 class="galaxies-heading">Galaxies <span class="muted">click to spotlight</span>
-      <button id="toggle-labels" class="mini-toggle active" type="button" aria-pressed="true" title="Show or hide galaxy labels on the map">Labels</button>
+    <h3 class="galaxies-heading">Structural groups
+      <button id="toggle-labels" class="mini-toggle" type="button" aria-pressed="false" title="Show or hide galaxy labels on the map">Labels</button>
     </h3>
     <div id="clusters"></div>
   </section>
   <section>
     <h3>Color</h3>
     <div class="seg small" id="color-modes">
-      <button data-mode="0" class="active" aria-pressed="true">Galaxy</button>
+      <button data-mode="0" class="active" aria-pressed="true">Group</button>
       <button data-mode="5" aria-pressed="false" title="Color by macro fold architecture (All-α, Transmembrane, α/β, Disordered)">Fold type</button>
       <button data-mode="4" aria-pressed="false" title="Color by domain of life">Kingdom</button>
       <button data-mode="1" aria-pressed="false">Length</button>
@@ -189,7 +192,7 @@
   <div class="viewer-head">
     <h2 id="ego-title">Neighborhood graph</h2>
     <div class="seg small" id="ego-color" role="group" aria-label="Color graph nodes by">
-      <button data-mode="0" class="active" aria-pressed="true">Galaxy</button>
+      <button data-mode="0" class="active" aria-pressed="true">Group</button>
       <button data-mode="1" aria-pressed="false">Sub-cluster</button>
     </div>
     <button class="close icon-btn" id="ego-close" aria-label="Close neighborhood graph">×</button>
@@ -257,6 +260,17 @@
       <a href="https://github.com/ronboger/zerop" target="_blank" rel="noopener">GitHub · 0p</a>
     </div>
   </div>
+</div>
+
+<div id="map-intro" class="inspect-ui">
+  <div id="map-reading">Nearby points tend to have similar structures.</div>
+  <span id="map-color-note">Color marks a structural group.</span>
+  <div id="map-examples"><span>Try</span> <button data-example="Q99ZW2">SpCas9</button> <button data-example="A0A420E610">DUF2057</button></div>
+</div>
+<div id="map-tools" class="inspect-ui">
+  <button id="map-info">About the map</button>
+  <button id="toggle-arcs" aria-pressed="false" hidden>Show connections</button>
+  <button id="map-reset" hidden>Reset zoom</button>
 </div>
 
 <div id="tooltip" class="glass mono hidden"></div>
