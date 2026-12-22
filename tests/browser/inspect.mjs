@@ -32,6 +32,19 @@ try {
   await click('#toggle-arcs');
   assert.equal(await el('#toggle-arcs').getAttribute('aria-pressed'), 'true');
   await click('#toggle-arcs');
+
+  await shown('#small-model canvas');
+  await page.waitForFunction(() => !document.querySelector('#model-message').textContent);
+  await click('#open-record');
+  await shown('#btn-struct');
+  await click('#record-back');
+  const firstHit = await el('#two-hits button:first-child b').innerText();
+  await click('#all-hits');
+  await el('#filter-hits').fill(firstHit);
+  assert.equal(await el('#hit-list button').count(), 1);
+  await el('#filter-hits').press('Escape');
+  await shown('#protein-card');
+  assert.equal(await el('#hit-picker').isVisible(), false);
   assert.deepEqual(errors, []);
   console.log('Atlas inspection checks passed');
 } finally {

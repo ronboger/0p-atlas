@@ -49,7 +49,7 @@
     exposure: 1, size: 1.8, glow: 0.35, spot: -1, light: false,
     n: 0, nTotal: 0, coordLim: 1.25, plddtAvail: false, version: 0, stage: 'init',
     stats: null, continents: new Map(), sel: null, selT0: 0, hover: null, hubLabels: [], dirty: true, hdr: true,
-    phyloOpen: false, showLabels: false, showLinks: false,
+    phyloOpen: false, showLabels: false, showLinks: false, previewHit: null,
     fps: 0, lenMax: 2700, sig: '', isFull: false,
     ovDirty: true,      // 2-D overlay only (hover, labels, tooltip): never forces the 2M-point WebGL pass
     glFrames: 0, ovFrames: 0,
@@ -769,13 +769,15 @@ self.onmessage = async (e) => {
     const sel = S.sel; if (!sel) return;
     const p0 = foldPointToScreen(sel);
     const nbs = sel.neighbors || [];
+    const highlight = S.previewHit;
+    const show = S.showLinks || highlight;
     const sMax = Math.max(1e-6, ...nbs.map((n) => n.s_norm ?? n.spectral_cos ?? 0));
     ctx.save();
     ctx.globalCompositeOperation = S.light ? 'source-over' : 'lighter';
     ctx.lineCap = 'round';
     nbs.forEach((nb, k) => {
-      if (!S.showLinks) return;
-      const g = REDUCED ? 1 : smoother(clamp((now - S.selT0 - k * 18) / 520, 0, 1));          // §6.4 grow by rank
+      if (!show || (highlight && nb.uniprot !== highlight)) return;
+      const g = REDUCED || highlight ? 1 : smoother(clamp((now - S.selT0 - k * 18) / 520, 0, 1));          // §6.4 grow by rank
       if (g <= 0) return;
       const p1 = foldPointToScreen(nb);
       const dx = p1[0] - p0[0], dy = p1[1] - p0[1], L = Math.hypot(dx, dy);
@@ -826,6 +828,11 @@ self.onmessage = async (e) => {
     ctx.fillStyle = 'rgba(10,15,24,.91)';
     roundedRectPath(x, y - 13, width, 26, 13); ctx.fill();
     ctx.fillStyle = '#fbf1d6'; ctx.fillText(name, x + 9, y);
+    if (highlight && arcHits.length) {
+      const a = arcHits[0];
+      ctx.strokeStyle = '#fff4be'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(a.x, a.y, 6, 0, Math.PI * 2); ctx.stroke();
+    }
   }
   function rolesToScreen(degree, bridge) {
     const { left, right, top, bottom } = S.plot;
@@ -1388,6 +1395,7 @@ self.onmessage = async (e) => {
     clearHover();
     updateMapControls();
     renderDetail(p);
+    inspection.select(p);
     if (fly && S.toView === 0) {
       // Keep the whole atlas in view on entry. Recenter searches when already zoomed.
       if (S.zoom > 1.08) flyTo(...p.coords[0], S.zoom, 520);
@@ -1398,6 +1406,7 @@ self.onmessage = async (e) => {
     selectionSeq++;
     S.sel = null; S.ovDirty = true; network.selected = null;
     updateMapControls();
+    inspection.clear();
     renderContinentGuide();
     if (!fromHash) setProteinHash('');
   }
@@ -1447,6 +1456,7 @@ self.onmessage = async (e) => {
         if (entry[key] && (prefer || !p[key])) p[key] = entry[key];
       }
       updateProteinHeader(p);
+      inspection.metadata(p);
     };
     const loadBatch = (proteins, retry) => {
       if (S.sel !== p || !proteins.length) return;
@@ -1463,6 +1473,7 @@ self.onmessage = async (e) => {
             renderDescription(rows.get(n.uniprot), n);
           }
         }
+        inspection.metadata(p);
         // The index can finish slower PDB reads after the first response.
         if (retry) setTimeout(() => loadBatch(proteins.filter((n) => !n.title), false), 900);
       }).catch(() => {});
@@ -1531,7 +1542,8 @@ self.onmessage = async (e) => {
     const moreLabel = (shown, total, cap) => `Show ${fmt(Math.min(total, cap) - shown)} more (top ${fmt(cap)})`;
     const universe = (S.stats?.n_proteins / 1e6 || 2.026453).toFixed(2) + 'M';
     const bridgeRole = p.bridge_p === 0 ? 'Fold specialist' : 'Inter-galaxy';
-    const nTm05 = p.n_tm_ge_05 ?? nb.filter((n) => (n.tm_q || 0) >= 0.5).length;
+    const nTm05 = p.n_tm_ge_05 ?? (nb.length && nb.every(n => n.tm_q != null)
+      ? nb.filter(n => n.tm_q >= 0.5).length : null);
     const quality = p.plddt >= 90 ? 'Very high' : p.plddt >= 70 ? 'Confident' : p.plddt >= 50 ? 'Low' : 'Very low';
     const confidence = p.plddt == null ? '—'
       : `${p.plddt.toFixed(1)} <span class="quality">${quality}</span>`;
@@ -1560,7 +1572,7 @@ self.onmessage = async (e) => {
       <div class="neighbor-header">
         <h3 class="neighbor-heading" id="nb-heading">Top ${fmt(nb.length)} closest structures</h3>
         <div class="neighbor-sub">
-          <span class="tm-badge${nTm05 > 0 ? ' hi' : ''}" title="Matches whose 3D shapes meet the same-fold threshold">${fmt(nTm05)} same-fold matches (TM ≥ 0.5)</span>
+          <span ${nTm05 == null ? 'hidden' : ''} class="tm-badge${nTm05 > 0 ? ' hi' : ''}" title="Matches whose 3D shapes meet the same-fold threshold">${fmt(nTm05)} same-fold matches (TM ≥ 0.5)</span>
           <span class="muted">Ranked across all ${universe} proteins</span>
           <span class="muted">· dashed arc = one-way</span>
         </div>
@@ -2093,11 +2105,12 @@ self.onmessage = async (e) => {
   }
 
   window.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented || $('hit-picker').open) return;
     if (e.key === 'Escape' && $('about-modal') && !$('about-modal').classList.contains('hidden')) { closeAbout(); return; }
     if (e.key === 'Escape' && !$('viewer').classList.contains('hidden')) { closeViewer(); return; }
     if (e.key === 'Escape' && ego.open) { closeEgo(); return; }
     if (e.key === 'Escape' && e.target !== sIn && !S.phyloOpen && !document.body.classList.contains('drawer-closed')) { toggleDrawer(); return; }
+    if (e.key === 'Escape' && e.target !== sIn && inspection.escape()) return;
     if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
     if (e.key === '1') setView(0);
     else if (e.key === '2') setView(3);
@@ -4206,6 +4219,9 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
       } catch (e) { /* server restarting */ }
     }, 60000);
   }
+  const inspection = createAtlasInspector({
+    $, S, api, fmt, openProteinPhylo, openSuperpose,
+  });
   window.__atlas = S;          // read-only debugging / perf probes
   gl.bindVertexArray(vaoQuad); gl.bindVertexArray(null);
   boot().catch((e) => { console.error(e); setStatusMsg('Could not load the protein map'); });

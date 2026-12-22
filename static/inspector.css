@@ -126,3 +126,67 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
 @media (prefers-reduced-motion:reduce) {
   #detail,.inspect-page,.inspect-ui button { animation:none; transition:none; }
 }
+
+/* Protein summary and the searchable neighbor list */
+#protein-card { display:none; }
+.has-protein #detail:not(.record-open) #detail-body { display:none; }
+.has-protein #detail:not(.record-open) #protein-card { display:flex; flex-direction:column; height:100%; min-height:410px; }
+#detail.record-open { padding-top:14px; }
+#record-back { margin-bottom:13px; color:var(--accent); min-height:33px; font-size:13px; }
+#detail .links :is(a,button) { font-size:12.5px; min-height:34px; padding:7px 9px; }
+#detail .phylo-primary { font-size:14px; min-height:40px; }
+#open-record { display:block; text-align:left; width:calc(100% - 25px); flex-shrink:0; }
+#detail #protein-name { font:550 clamp(21px,1.8vw,28px)/1.18 var(--sans); padding:0; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+#open-record .identity,#open-record .species { display:block; line-height:1.45; color:var(--muted); text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
+#open-record .identity { margin-top:6px; font-size:12.5px; }
+#open-record .identity:after { content:"⌄"; margin-left:7px; font:15px/1 var(--sans); color:var(--muted); }
+#open-record:hover .identity { color:var(--accent); }
+#open-record .species { font-style:italic; font-size:13.5px; }
+.model-mount { position:relative; min-width:0; }
+#small-model { flex:1 1 auto; min-height:130px; margin:9px 0 13px; }
+#model-stage { position:absolute; inset:0; overflow:hidden; }
+#model-stage canvas { display:block; width:100%; height:100%; touch-action:none; cursor:grab; }
+#model-stage canvas:active { cursor:grabbing; }
+#model-stage #site-marks { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; overflow:hidden; }
+#site-marks line { stroke:#ffc878; stroke-width:2; }
+#site-marks circle { fill:#389ffc; stroke:#bfdeff; stroke-width:1.7; filter:drop-shadow(0 0 2px #121824); }
+#site-marks circle:last-child { fill:#f9b44e; stroke:#fff2ce; }
+#model-message { position:absolute; inset:0; display:grid; place-items:center; pointer-events:none; color:var(--muted); }
+#model-site { position:absolute; bottom:8px; left:3px; font-size:12px; color:var(--query); padding:3px 7px; border-radius:5px; background:var(--plate); }
+#reset-model { position:absolute; bottom:2px; right:2px; width:34px; height:34px; border-radius:7px; border:1px solid var(--edge); background:color-mix(in srgb,var(--plate) 85%,transparent); color:var(--muted); font-size:20px; line-height:1; }
+#reset-model:hover { background:var(--bright); color:var(--fg); }
+.protein-actions { display:grid; gap:7px; }
+.protein-actions button { display:flex; align-items:center; justify-content:space-between; min-height:42px; text-align:left; padding:0 14px; font-size:14px; font-weight:600; border-radius:8px; border:1px solid color-mix(in srgb,var(--muted) 40%,transparent); }
+.protein-actions button:hover { background:var(--bright); }
+.protein-actions .gold { color:#1b1608; background:#f8df9d; border-color:#f8df9d; }
+.protein-actions .gold:hover { background:#ffebbb; }
+.protein-actions span { font-size:18px; line-height:1; }
+.hits-title { display:flex; align-items:center; }
+.hits-title { justify-content:space-between; }
+#protein-card .hits-title { margin-top:13px; font-size:13.5px; border-bottom:1px solid var(--edge); }
+.hits-title strong { font-weight:550; }
+#all-hits { min-height:34px; padding:0 0 0 14px; }
+.hit-row { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:11px; padding:9px 3px;
+  text-align:left; width:100%; border-bottom:1px solid var(--line); min-height:54px; }
+.hit-row:last-child { border-bottom:0; }
+.hit-row[aria-current=true],.hit-row:hover { background:var(--bright); border-radius:6px; }
+.hit-row .hit-rank { color:var(--muted); font-size:12px; }
+.hit-row b,.hit-row em,.hit-row small { display:block; }
+.hit-row b { font-size:13px; font-weight:550; }
+.hit-row em { color:var(--muted); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-style:normal; font-size:12.5px; }
+.hit-row small { color:var(--accent); font-size:13px; }
+#hit-picker { width:min(540px,94vw); max-height:90dvh; padding:21px; background:var(--plate); border:1px solid var(--edge); border-radius:15px; overflow:auto; box-shadow:var(--ui-shadow); }
+#hit-picker::backdrop { background:#04070c9c; backdrop-filter:blur(5px); }
+#close-hits { height:38px; width:38px; font-size:23px; line-height:1; border-radius:7px; }
+#filter-hits { width:100%; border:1px solid var(--edge); border-radius:7px; background:var(--input); padding:9px 12px; margin:14px 0; font-size:15px; }
+#hit-list { height:clamp(140px,55dvh,550px); overflow:auto; overscroll-behavior:contain; }
+@media (max-height:760px) and (min-width:760px) {
+  #protein-card .hits-title { margin-top:9px; }
+  .hit-row { min-height:50px; padding-block:6px; }
+}
+@media (max-width:759px) {
+  #small-model { margin:6px 0 10px; min-height:116px; }
+  .hit-row { min-height:45px; padding:5px 3px; }
+  #protein-card .hits-title { margin-top:7px; }
+  .protein-actions button { min-height:40px; }
+}

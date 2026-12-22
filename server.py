@@ -3156,7 +3156,7 @@ def index(request: Request):
     if url := workbench_url():
         html = html.replace("</head>", f'<meta name="atlas-workbench" content="{escape(url)}">\n</head>', 1)
     sig = STATE.content_sig if STATE is not None else ""
-    urls = {name: f"/static/{name}?v={asset_hash(name)}" for name in ("style.css", "inspector.css", "app.js")}
+    urls = {name: f"/static/{name}?v={asset_hash(name)}" for name in ("style.css", "inspector.css", "ribbon.js", "inspector.js", "app.js")}
     for name, url in urls.items():
         html = html.replace(f'"/static/{name}"', f'"{url}"')
     pre = f'/api/points/preview_v2?v={sig}' if sig else '/api/points/preview_v2'
