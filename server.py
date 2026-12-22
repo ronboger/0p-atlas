@@ -2240,10 +2240,50 @@ def superpose_ep(u1: str, u2: str, exact: bool = False):
     return superpose(u1, u2, exact)
 
 
+_MAX_SUPERPOSE_BODY_BYTES = 256 * 1024
+
+
+def _is_nondegenerate_3d(pts: np.ndarray) -> bool:
+    if len(pts) < 3 or not np.all(np.isfinite(pts)):
+        return False
+    centered = pts - pts.mean(0)
+    s = np.linalg.svd(centered, compute_uv=False)
+    return len(s) >= 2 and float(s[1]) > 1e-6
+
+
 @app.post("/api/superpose/{u1}/{u2}")
-def superpose_fixed(u1: str, u2: str, target_index: list[StrictInt] = Body(min_length=3, max_length=10000),
-                    target_length: StrictInt = Body()):
+async def superpose_fixed(request: Request, u1: str, u2: str):
     """Fit an existing alignment without running DP again. Only indices cross the wire."""
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        try:
+            if int(cl) > _MAX_SUPERPOSE_BODY_BYTES:
+                raise HTTPException(413, "Request body too large")
+        except ValueError:
+            raise HTTPException(400, "Invalid Content-Length")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _MAX_SUPERPOSE_BODY_BYTES:
+            raise HTTPException(413, "Request body too large")
+        chunks.append(chunk)
+    try:
+        payload = json.loads(b"".join(chunks))
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(422, "Invalid JSON payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "Expected JSON object")
+    target_index = payload.get("target_index")
+    target_length = payload.get("target_length")
+    if (
+        not isinstance(target_index, list)
+        or not (3 <= len(target_index) <= 10000)
+        or any(type(j) is not int for j in target_index)
+        or type(target_length) is not int
+    ):
+        raise HTTPException(422, "Invalid alignment payload")
+
     t0 = time.time()
     p1, p2 = load_chain(u1), load_chain(u2)
     X, Y = p1["ca"], p2["ca"]
@@ -2254,8 +2294,11 @@ def superpose_fixed(u1: str, u2: str, target_index: list[StrictInt] = Body(min_l
     pairs = np.array([(i, j) for i, j in enumerate(target_index) if j >= 0], dtype=np.int64)
     if len(pairs) < 3 or np.any(np.diff(pairs[:, 1]) <= 0):
         raise HTTPException(422, "Expected at least three ordered residue pairs")
+    A, B = X[pairs[:, 0]], Y[pairs[:, 1]]
+    if not (_is_nondegenerate_3d(A) and _is_nondegenerate_3d(B)):
+        raise HTTPException(422, "Degenerate coordinates for 3D superposition")
     length = min(len(X), len(Y))
-    tm, R, t = tm_superpose(X[pairs[:, 0]], Y[pairs[:, 1]], d0_of(length), length)
+    tm, R, t = tm_superpose(A, B, d0_of(length), length)
     return _superposition_result(p1, p2, pairs, tm, R, t, t0, "TM-style fit on fixed residue pairs")
 
 

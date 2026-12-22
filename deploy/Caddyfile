@@ -18,6 +18,14 @@
     # basic_auth {
     #     your_username <hashed_password>
     # }
+    @superpose_post {
+        method POST
+        path /api/superpose/*
+    }
+    request_body @superpose_post {
+        max_size 256KB
+    }
+
     reverse_proxy atlas:8095 {
         transport http {
             # Forward the client's Accept-Encoding without injecting gzip for clients that omit it.

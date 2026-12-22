@@ -128,6 +128,19 @@ def test_superpose_preserves_selected_pairs(monkeypatch):
                     [0, 1, 2, -2, 4, 5], [0, 1, 2, 3, 4, 6], [False, 1, 2, 3, 4, 5]):
         assert fit(invalid).status_code == 422
 
+    # Oversized body must fail with 413 before JSON parsing
+    huge = b'{"target_index":[' + b'0,' * 150000 + b'0],"target_length":6}'
+    assert client.post(path, content=huge, headers={'content-type': 'application/json'}).status_code == 413
+
+    # Coincident / collinear coordinates must fail with 422 instead of returning an underdetermined fit
+    collinear = np.array([[0., 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0], [5, 0, 0]])
+    monkeypatch.setattr(
+        server, 'load_chain',
+        lambda acc, exact=False: dict(uniprot=acc, ca=collinear.copy(), seq='ACDEFG',
+                                      plddt=np.ones(6), title='', plddt_source='pdb', coord_source='pdb'),
+    )
+    assert fit(mapping).status_code == 422
+
 
 def test_reverse_csr_wire_format(tmp_path):
     """Exercise the specified byte layout independently of the optional builder."""
