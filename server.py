@@ -3156,9 +3156,9 @@ def index(request: Request):
     if url := workbench_url():
         html = html.replace("</head>", f'<meta name="atlas-workbench" content="{escape(url)}">\n</head>', 1)
     sig = STATE.content_sig if STATE is not None else ""
-    css, js = (f"/static/{name}?v={asset_hash(name)}" for name in ("style.css", "app.js"))
-    html = html.replace('href="/static/style.css"', f'href="{css}"')
-    html = html.replace('src="/static/app.js"', f'src="{js}"')
+    urls = {name: f"/static/{name}?v={asset_hash(name)}" for name in ("style.css", "inspector.css", "app.js")}
+    for name, url in urls.items():
+        html = html.replace(f'"/static/{name}"', f'"{url}"')
     pre = f'/api/points/preview_v2?v={sig}' if sig else '/api/points/preview_v2'
     html = html.replace("</head>", f'<meta name="atlas-sig" content="{sig}">\n'
                                    f'<link rel="preload" href="{pre}" as="fetch" crossorigin="anonymous">\n'
@@ -3166,7 +3166,9 @@ def index(request: Request):
     body = html.encode("utf-8")
     # Cloudflare turns these links into a 103 Early Hints response.
     headers = {"Cache-Control": "no-cache", "Content-Length": str(len(body)),
-               "Link": f"<{css}>; rel=preload; as=style, <{js}>; rel=preload; as=script"}
+               "Link": (f'<{urls["style.css"]}>; rel=preload; as=style, '
+                        f'<{urls["inspector.css"]}>; rel=preload; as=style, '
+                        f'<{urls["app.js"]}>; rel=preload; as=script')}
     ttl = os.environ.get("ATLAS_HTML_EDGE_TTL", "")
     if ttl.isdecimal() and int(ttl):
         # Opt-in: the origin no longer sees every page view, so /api/usage undercounts them.
