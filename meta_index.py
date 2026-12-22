@@ -19,6 +19,7 @@ import csv
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -478,7 +479,17 @@ class MetaIndex:
             self.degree = np.zeros(self.N, np.uint32)
 
         # ---- SQLite
-        self.db_path = self.atlas_dir / "protein_meta.sqlite"
+        src_db = self.atlas_dir / "protein_meta.sqlite"
+        override_db = os.environ.get("AFDB_META_SQLITE")
+        if override_db:
+            self.db_path = Path(override_db)
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self.db_path.exists() and src_db.exists():
+                tmp_db = self.db_path.with_suffix(".sqlite.tmp")
+                shutil.copy2(src_db, tmp_db)
+                os.replace(tmp_db, self.db_path)
+        else:
+            self.db_path = src_db
         self.con = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=5.0)
         with self._lock:
             self.con.execute("PRAGMA journal_mode=WAL")
