@@ -227,7 +227,7 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
 .track-row b { font-weight:500; }
 .inspect-ui .ref { color:var(--query); }
 .track-row.hit { color:var(--hit); }
-.track-row span { text-align:right; color:var(--fg); }
+.track-row > span { text-align:right; color:var(--fg); }
 .res-track { height:33px; position:relative; display:grid; align-items:center; touch-action:none; border-radius:4px; cursor:crosshair; }
 .res-track svg { display:block; background:var(--track); width:100%; height:12px; border-radius:2px; overflow:hidden; }
 .res-track i { display:block; pointer-events:none; position:absolute; width:2px; margin-left:-1px; background:white; box-shadow:0 0 0 1px #20212a; top:5px; bottom:5px; }
@@ -323,6 +323,14 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
 #family-window { position:absolute; inset:0 auto 0 0; cursor:grab; min-width:3px; border:1.5px solid var(--fg); background:color-mix(in srgb,var(--query) 20%,transparent); }
 #family-overview:active { cursor:grabbing; }
 #overview-pin { position:absolute; top:-3px; bottom:-3px; width:2px; background:var(--accent); pointer-events:none; }
+#overview-span { position:absolute; bottom:0; height:3px; background:var(--query); min-width:2px; pointer-events:none; }
+#overview-span.chosen { background:var(--accent); }
+#family-scroll .ref .in-range { box-shadow:inset 0 -2px var(--accent); }
+#jump-group, #clear-interval, #interval-link a { display:inline-flex; align-items:center; min-height:34px; color:var(--query); white-space:nowrap; }
+#clear-interval { color:var(--accent); font-variant-numeric:tabular-nums; }
+#jump-group:hover, #clear-interval:hover, #interval-link a:hover { text-decoration:underline; text-underline-offset:4px; }
+#family-view:has(#clear-interval:not([hidden])) #site-scores { display:none; }
+.interval-sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 #family-scroll {
   --row:clamp(23px,calc((100dvh - 407px) / var(--members)),36px);
   display:grid; grid-template-columns:var(--rail) var(--track-w); grid-template-rows:32px max-content;
@@ -452,10 +460,13 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
 .fit-check { display:flex; align-items:center; gap:0 12px; flex-wrap:wrap; color:var(--muted); font-size:13px; }
 .fit-check:has(#identity-note:not([hidden])) { margin-bottom:8px; }
 #check-distances { min-height:32px; }
-#hit-list .hit-row .hit-identity { text-align:right; }
+#hit-list .hit-row .hit-identity { text-align:right; white-space:nowrap; }
 #hit-list .hit-row .hit-identity .site-distance { display:inline; color:var(--query); font-size:13px; margin-right:9px; }
 #focus-site[aria-pressed=true] { background:var(--bright); }
-.res-track .trace-window { position:absolute; pointer-events:none; height:19px; outline:1px solid currentColor; background:color-mix(in srgb, currentColor 18%, transparent); }
+.res-track:has(.trace-window) > svg { opacity:.43; }
+.res-track .trace-window { position:absolute; inset-inline:0; pointer-events:none; }
+.res-track .trace-window svg { height:18px; background:transparent; }
+#track-a .trace-window::before { content:""; position:absolute; inset-block:-1px; left:var(--start); width:var(--width); outline:1px solid currentColor; }
 #hit-list .hit-row .hit-identity { color:var(--fg); font-variant-numeric:tabular-nums; }
 #hit-list .hit-row .hit-identity span { display:block; color:var(--muted); font-size:12px; }
 #hit-list .hit-row .hit-identity strong { font-weight:550; color:var(--accent); }
@@ -466,7 +477,7 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
 }
 
 #hit-list .hit-identity > strong { display:inline-block; min-width:39px; margin-right:6px; }
-#hit-list .hit-identity > .match-pct { display:inline-block; width:46px; color:var(--fg); font-size:13px; }
+#hit-list .hit-row .hit-identity > .match-pct { display:inline-block; width:46px; color:var(--fg); font-size:13px; }
 @media (max-width:520px) {
   #hit-picker { padding:15px; }
   #hit-picker .hit-row { gap:6px; }

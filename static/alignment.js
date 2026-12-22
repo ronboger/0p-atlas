@@ -1,7 +1,7 @@
 /* Query-projected neighborhood alignment. One scroller owns the tree and all
  * rows. The tree stays on the left while the browser pans a strip of letters. */
 'use strict';
-function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa, fmt }) {
+function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa, fmt, rangeLink }) {
   const scroller = $('family-scroll'), grid = $('family-seqs'), rail = $('family-rail');
   const ruler = $('query-ruler'), overview = $('family-overview'), site = $('family-site');
   const search = $('residue-search'), note = $('find-note');
@@ -170,7 +170,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     const jump = $('find-feature');
     jump.hidden = !sites.length;
     if (next) {
-      jump.textContent = current < 0 ? 'Conserved in 3D · ' + sites.length + ' →'
+      jump.textContent = current < 0 ? 'Similar 3D sites · ' + sites.length + ' →'
         : 'Next 3D site · ' + (current + 1) + ' of ' + sites.length + ' →';
       jump.title = 'Next site with variable amino acids · ' + aa(rows[0].seq, next.col - 1);
       jump.onclick = () => focusFeature(next);
@@ -179,8 +179,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     scores.hidden = current < 0;
     if (current >= 0) {
       const s = sites[current];
-      scores.textContent = 'Mean 3D similarity ' + s.cc.toFixed(2) + ' · AA entropy ' + s.aa_entropy.toFixed(2) + ' bits';
-      scores.title = 'Mean 0p residue-vector similarity and amino acid entropy. Occupancy ' +
+      scores.textContent = 'Mean 0p similarity ' + s.cc.toFixed(2);
+      scores.title = 'Amino acid entropy ' + s.aa_entropy.toFixed(2) + ' bits. Occupancy ' +
         (view.deep ? 'among hits spanning this position is ' : 'including the query is ') +
         (100 * s.occ).toFixed(1) + '%.';
     }
@@ -200,10 +200,55 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     select(0, entry.col - 1, true);
     $('family-view').scrollTop = 0;
   }
+  // Explicit intervals use inclusive query indices, even on a gapped hit row.
+  // The server's one-based group span is a separate navigational hint.
+  const clear = $('clear-interval'), go = $('jump-group'), link = $('interval-link');
+  function markInterval() {
+    const { pin, interval, span, length } = view;
+    go.hidden = !span || pin == null || (pin + 1 >= span[0] && pin + 1 <= span[1]);
+    if (!go.hidden) go.textContent = 'Show region';
+    const bar = $('overview-span');
+    const range = interval || (span && span.map(i => i - 1));
+    bar.hidden = !range;
+    if (range) {
+      bar.style.left = 100 * range[0] / length + '%';
+      bar.style.width = 100 * (range[1] - range[0] + 1) / length + '%';
+      bar.classList.toggle('chosen', !!interval);
+    }
+    if (interval !== view.announced) {
+      if (interval || view.announced) $('interval-status').textContent = interval ?
+        'Selected query residues ' + (interval[0]+1) + ' through ' + (interval[1]+1) +
+          ', ' + (interval[1]-interval[0]+1) + ' residues.' : 'Selection cleared. Pin kept.';
+      view.announced = interval;
+    }
+    clear.hidden = !interval;
+    if (interval) {
+      const [a,b] = interval, name = (a + 1) + '–' + (b + 1);
+      clear.textContent = name + ' · ' + fmt(b - a + 1) + ' aa ×';
+      clear.title = 'Clear selection ' + name + ' and keep the pin';
+      clear.setAttribute('aria-label',clear.title);
+    }
+    if (view.linkRange !== range?.join('-')) {
+      view.linkRange = range?.join('-');
+      link.innerHTML = range ? rangeLink(view.rows[0].uniprot, range) : '';
+      link.hidden = !link.firstChild;
+    }
+  }
+  go.onclick = () => reveal(Math.floor((view.span[0] + view.span[1]) / 2) - 1, true);
+  function clearInterval() {
+    if (!view?.interval) return false;
+    search.value = '';
+    note.hidden = true;
+    select(view.row, view.pin, false, null, true);
+    grid.focus({preventScroll:true});
+    return true;
+  }
+  clear.onclick = clearInterval;
   function mark() {
     const { cursor, pin, row, rows } = view;
     markRuler();
     markFeatures();
+    markInterval();
     const stripPin = $('strip-pin');
     if (stripPin) {
       stripPin.hidden = pin == null;
@@ -218,7 +263,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     $('family-names').children[row]?.classList.toggle('active-row', row > 0);
     site.hidden = $('overview-pin').hidden = pin == null;
     if (pin == null) {
-      $('family-summary').textContent = 'Click a residue to pin it. Choose a protein to compare in 3D.';
+      $('family-summary').textContent = 'Click to pin a residue. Shift-click to select a range.';
       $('family-cell').textContent = '';
     } else {
       site.textContent = aa(rows[0].seq, pin);
@@ -288,6 +333,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
         cell.setAttribute('aria-label', row.uniprot + ' ' + describe(row, i) +
           (r ? ', query ' + aa(rows[0].seq, i) : ''));
         cell.textContent = row.seq[i];
+        if (r === 0 && view.interval && i >= view.interval[0] && i <= view.interval[1]) cell.classList.add('in-range');
         if (r === 0 && view.motif && i >= view.motif[0] && i < view.motif[1]) cell.classList.add('motif');
         if (row.seq[i] === '-') cell.className = 'gap';
         else if (r && row.seq[i] === rows[0].seq[i]) cell.className = 'same';
@@ -308,7 +354,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     else if (x + view.cw > left + width) scroller.scrollLeft = x + view.cw - width;
     paint();
   }
-  function select(row, col, jump = false) {
+  function select(row, col, jump = false, interval = null, keepViewport = false) {
     if (!jump && view.motif) {
       view.motif = null;
       grid.querySelectorAll('.motif').forEach(cell => cell.classList.remove('motif'));
@@ -317,7 +363,18 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     view.row = view.state.row = clamp(row, view.rows.length);
     view.pin = view.cursor = clamp(col, view.length);
     view.state.last = view.pin;
-    view.pinSite(view.pin);
+    if (view.interval !== interval) {
+      view.interval = interval;
+      if (!interval && /^\d+\s*[-–]\s*\d+$/.test(search.value.trim())) search.value = '';
+      // Refresh the underline without recreating the grid beneath a pointer.
+      for (const cell of grid.firstChild?.children || []) {
+        const i = cell.getAttribute('aria-colindex') - 1;
+        cell.classList.toggle('in-range', !!interval && i >= interval[0] && i <= interval[1]);
+      }
+    }
+    view.pinSite(view.pin, interval);
+    // The anchor may be off screen after panning to choose the far end.
+    if (keepViewport) { mark(); return; }
     if (!view.row && jump) scroller.scrollTop = 0;
     reveal(view.pin, jump);
     const cell = $(cellId(view.row, view.pin));
@@ -342,7 +399,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     else if (e.key === 'End') col = view.length - 1;
     else if (e.key !== 'Enter' && e.key !== ' ') return;
     e.preventDefault();
-    select(row, col);
+    const range = view.interval;
+    select(row, col, false, range && col >= range[0] && col <= range[1] ? range : null);
   };
   grid.onpointerdown = e => {
     if (!view || e.button !== 0 || e.pointerType !== 'mouse') return;
@@ -379,7 +437,15 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     const cell = e.target.closest('[role=gridcell]');
     if (!view || !cell) return;
     grid.focus({preventScroll:true});
-    select(cell.parentElement.getAttribute('aria-rowindex') - 1, cell.getAttribute('aria-colindex') - 1);
+    const col = cell.getAttribute('aria-colindex') - 1;
+    if (e.shiftKey && view.pin != null) {
+      setIntervalSelection(Math.min(view.pin, col), Math.max(view.pin, col), false);
+    } else {
+      note.hidden = true;
+      const range=view.interval;
+      select(cell.parentElement.getAttribute('aria-rowindex') - 1, col, false,
+        range && col >= range[0] && col <= range[1] ? range : null);
+    }
   };
   scroller.addEventListener('scroll', repaint, {passive:true});
   new ResizeObserver(() => { if (view) paint(true); }).observe(scroller);
@@ -420,7 +486,24 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     e.preventDefault();
   };
   overview.onclick = e => { if (view && e.detail === 0) reveal(view.cursor, true); };
-  site.onclick = () => { select(view.row, view.pin, true); grid.focus({preventScroll:true}); };
+  site.onclick = () => { select(view.row, view.pin, true, view.interval); grid.focus({preventScroll:true}); };
+
+  function setIntervalSelection(a, b, jump) {
+    if (a < 0 || b >= view.length || a > b || b - a < 2) {
+      note.textContent = 'Enter an ascending range of at least 3 residues between 1 and ' + fmt(view.length) + '.';
+      note.hidden = false;
+      return;
+    }
+    note.hidden = true;
+    view.motif = null;
+    grid.querySelectorAll('.motif').forEach(cell => cell.classList.remove('motif'));
+    view.lastTerm = $('motif-count').textContent = '';
+    const keep = view.pin != null && view.pin >= a && view.pin <= b;
+    const pin = keep ? view.pin : Math.floor((a + b) / 2);
+    search.value = (a + 1) + '–' + (b + 1);
+    select(keep ? view.row : 0, pin, jump, [a,b], !jump);
+    if (jump) search.select();
+  }
 
   search.oninput = () => {
     note.hidden = true;
@@ -431,6 +514,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     e.preventDefault();
     if (!view) return;
     const term = search.value.toUpperCase().replace(/\s+/g, '');
+    const range = /^(\d+)[-–](\d+)$/.exec(term);
+    if (range) return setIntervalSelection(+range[1] - 1, +range[2] - 1, true);
     const sequence = view.rows[0].seq;
     const numeric = /^([A-Z]?)(\d+)$/.exec(term);
     let pos = -1, message = '';
@@ -466,7 +551,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     search.select();
   };
 
-  function open({ data, query, chain, hit, state, pin, pinSite, compare, inspect }) {
+  function open({ data, query, chain, hit, state, pin, interval, pinSite, compare, inspect }) {
     const rows = layout(data, query);
     if (chain && rows[0].seq !== chain.seq) throw Error('The query differs from the structure');
     const length = query.L;
@@ -479,7 +564,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
       tick.style.left = 100 * (entry.col - .5) / length + '%';
       return tick;
     }));
-    view = { rows, length, state, pin, pinSite, compare, inspect, sites, hit, cw, cursor:pin ?? 0,
+    view = { rows, length, state, pin, pinSite, compare, inspect, sites, hit, cw, interval, cursor:pin ?? 0, linkRange:null,
       deep:data.source === 'deep_3d', span:data.span,
       row:pin === state.last ? clamp(state.row ?? 0, rows.length) : 0 };
     grid.setAttribute('aria-rowcount', rows.length);
@@ -487,7 +572,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     scroller.style.setProperty('--members', rows.length);
     scroller.style.setProperty('--track-w', length * cw + 'px');
     scroller.style.setProperty('--cw', cw + 'px');
-    search.value = '';
+    search.value = interval ? interval.map(i => i + 1).join('–') : '';
     $('motif-count').textContent = '';
     note.hidden = true;
     names();
@@ -511,11 +596,12 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
   }
   function close() {
     view = null;
+    $('interval-status').textContent = '';
     $('family-tree').onclick = null;
     $('find-feature').hidden = true;
     $('find-feature').onclick = $('compare-site').onclick = null;
     drag = null;
     grid.replaceChildren();
   }
-  return { open, close };
+  return { open, close, clearInterval };
 }

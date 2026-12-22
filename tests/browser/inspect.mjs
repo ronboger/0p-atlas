@@ -4,8 +4,10 @@ import { chromium } from 'playwright';
 
 const base = process.argv[2];
 assert(base, 'Supply the Atlas URL');
-const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader',
-  '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+// Software rasterization of the full point cloud can stall the main thread on macOS.
+const args = process.platform === 'darwin' ? ['--use-gl=angle','--use-angle=metal'] :
+  ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'];
+const browser = await chromium.launch({args});
 const page = await browser.newPage({ viewport: { width: 1360, height: 800 }, reducedMotion: 'reduce' });
 page.setDefaultTimeout(60000);
 const errors = [];
@@ -122,6 +124,29 @@ try {
   await el('#family-seqs').press('ArrowRight');
   assert.match(page.url(), /\/405$/);
   await el('#family-seqs').press('ArrowLeft');
+  // An interval uses reference coordinates, including on a gapped neighbor.
+  const configured = !!await el('meta[name="atlas-workbench"]').count();
+  const checkRangeLink = async (selector, range) => {
+    const link = el(selector + ' a');
+    assert.equal(await link.count(), Number(configured));
+    if (configured) {
+      const url = new URL(await link.evaluate(a => a.href));
+      assert.deepEqual(Object.fromEntries(url.searchParams), {q:'Q99ZW2',panel:'regions',range});
+    }
+  };
+  await el('#res-1-395').click({modifiers:['Shift']});
+  await contains('#clear-interval', '396–404');
+  assert.equal(await el('.ref .in-range').count(), 9);
+  await checkRangeLink('#interval-link', '396-404');
+  await page.keyboard.press('Escape');
+  assert.equal(await el('#clear-interval').isVisible(), false);
+  assert.equal(await el('#family-site').textContent(), 'T404');
+  await el('#residue-search').fill('404-405');
+  await el('#residue-search').press('Enter');
+  await shown('#find-note');
+  assert.equal(await el('#clear-interval').isVisible(), false);
+  await el('#residue-search').fill('T404');
+  await el('#residue-search').press('Enter');
   await click('[data-analysis="profile"]');
   await shown('#family-extra .phylo-hero');
   await page.keyboard.press('Escape');
@@ -140,6 +165,9 @@ try {
   const hits = neighborhood.aligned_seqs.filter(h => !h.is_query);
   const paired = hits.filter(h => h.target_index?.[403] >= 0);
   if (hits.every(h => h.target_index) && paired.length) {
+    await el('#residue-search').fill('397–411');
+    await el('#residue-search').press('Enter');
+    await checkRangeLink('#interval-link', '397-411');
     await click('#compare-site');
     assert.equal(await el('#hit-list button').count(), paired.length);
     const id = await el('#hit-list button b').first().textContent();
@@ -150,9 +178,21 @@ try {
     await shown('#pair-evidence');
     await contains('#b-val', hit.seq[403] + (hit.target_index[403] + 1));
     await contains('#browse-hits', 'of ' + paired.length);
+    await contains('#focus-site', '397–411');
+    await checkRangeLink('#query-region', '397-411');
+    assert.match(page.url(), /\/404:397-411\/msa$/);
     const pinned = await el('#pair-site').innerText();
     await click('#focus-site');
     assert.equal(await el('.trace-window').count(), 2);
+    const mapped=hit.target_index.flatMap((k,i)=>i>=396 && i<=410 && k>=0 ? [[i,k]] : []);
+    for (const [side,track] of ['#track-a','#track-b'].entries()) {
+      assert.ok(await el(track).evaluate(node =>
+        getComputedStyle(node).color === getComputedStyle(node.querySelector('.trace-window')).color));
+      const path=await el(track+' .trace-window path').getAttribute('d');
+      const shown=Array.from(path.matchAll(/M(\d+) 0H(\d+)/g)).flatMap(([,start,end])=>
+        Array.from({length:end-start},(_,i)=>Number(start)+i));
+      assert.deepEqual(shown,mapped.map(pair=>pair[side]));
+    }
     assert.equal(await el('#pair-site').innerText(), pinned);
     await click('#focus-site');
     assert.equal(await el('.trace-window').count(), 0);
@@ -163,6 +203,9 @@ try {
     await click('#close-hits');
     await click('#pair-back');
     await shown('#family-seqs');
+    assert.ok(page.url().endsWith('/family/' + id + '/404:397-411/msa'));
+    await contains('#clear-interval', '397–411');
+    await click('#clear-interval');
     assert.ok(page.url().endsWith('/family/' + id + '/404/msa'));
   } else {
     assert.equal(await el('#compare-site').isVisible(), false);
@@ -199,6 +242,11 @@ try {
   }
   await click('#change-scope');
   await contains('#family-site', 'T404');
+  await click('#search');
+  await el('#search-results .ex-item').filter({hasText:'Compare W39'}).click();
+  await contains('#family-site', 'W39');
+  await contains('#clear-interval', '24–54');
+  assert.match(page.url(), /#A0A2U1S336\/family\/-\/39:24-54$/);
   assert.deepEqual(errors, []);
   console.log('Atlas inspection checks passed');
 } finally {

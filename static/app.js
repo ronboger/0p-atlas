@@ -1665,15 +1665,23 @@ self.onmessage = async (e) => {
   for (const el of document.querySelectorAll('[data-example]')) el.onclick = () => pickSearch(el.dataset.example);
 
   // ---------------------------------------------------------------- search
-  const suggestions=[['Q99ZW2','SpCas9'],['A0A420E610','DUF2057 domain-containing protein'],['K1MKE3','Hydroxymethylglutaryl-CoA synthase'],['A0A1Z5T3N8','Compare structural neighbors']];
+  const suggestions=[['Q99ZW2','SpCas9'],['A0A420E610','DUF2057 domain-containing protein'],['K1MKE3','Hydroxymethylglutaryl-CoA synthase']];
   function searchExamples() {
     const box=$('search-results');
     box.innerHTML='<div class="suggest-label">Examples</div>';
-    for (const [id,name] of suggestions) {
+    function example(id,name,route) {
       const b=document.createElement('button');
       b.className='item ex-item'; b.type='button';
       b.innerHTML='<b class="mono">'+id+'</b> '+name;
-      b.onmousedown=e=>e.preventDefault(); b.onclick=()=>pickSearch(id); box.append(b);
+      b.onmousedown=e=>e.preventDefault(); b.onclick=()=>pickSearch(id,route); box.append(b);
+    }
+    for (const [id,name] of suggestions) example(id,name);
+    if (S.stats?.phylo_available && !S.phyloOpen) {
+      box.insertAdjacentHTML('beforeend','<div class="suggest-label">Explore an alignment</div>');
+      example('A0A2U1S336','Compare W39 across structures',{panel:'family',position:'39:24-54'});
+      example('A0A1Z5T3N8','Which regions are shared?',{panel:'family',position:'234',method:'domains'});
+    } else {
+      example('A0A1Z5T3N8','Compare structural neighbors');
     }
     box.classList.remove('hidden');
   }
@@ -1736,13 +1744,13 @@ self.onmessage = async (e) => {
       el.onclick = () => pickSearch(el.dataset.u);
     });
   }
-  function pickSearch(u) {
+  function pickSearch(u,exampleRoute) {
     hideSearch(); sIn.blur();
     if (u) {
       sIn.value = '';
       if (S.toView === 3) openProteinPhylo(u);
       else {
-        const route = S.inspectionPage === 'family' ? { panel: 'family' } : null;
+        const route = exampleRoute || (S.inspectionPage === 'family' ? { panel: 'family' } : null);
         selectProtein(u, true, false, route);
       }
     }
