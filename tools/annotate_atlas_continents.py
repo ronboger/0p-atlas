@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Empirically annotate the 16 spectral continents of the AFDB-2M b37 atlas.
+"""Empirically annotate the 16 spectral galaxies of the AFDB-2M atlas.
 
 Two steps:
   python3 annotate_atlas_continents.py profile   # compute stats + samples -> continent_profile_cache.json (tools dir)
@@ -26,10 +26,10 @@ from pathlib import Path
 import numpy as np
 
 N = 2_026_453
-ROOT = Path(os.environ.get("AFDB_B37_ROOT", "/data/ron/afdb_cluster_2m_0p_b37"))
-DB = Path(os.environ.get("AFDB_CA_DB", str(ROOT / "db/afdb_cluster_2m_0p_b37")))
-ATLAS = Path(os.environ.get("AFDB_ATLAS_DIR", str(ROOT / "atlas_data_b37_conf")))
-EXP3D = Path(os.environ.get("AFDB_EXP3D_DIR", str(ROOT / "analyses/atlas_export_b37_conf_3d")))
+ROOT = Path(os.environ.get("AFDB_ROOT", "/data/ron/afdb_cluster_2m_0p_careflect"))
+DB = Path(os.environ.get("AFDB_CA_DB", str(ROOT / "db/afdb_cluster_2m_0p_careflect")))
+ATLAS = Path(os.environ.get("AFDB_ATLAS_DIR", str(ROOT / "atlas_data")))
+EXP3D = Path(os.environ.get("AFDB_EXP3D_DIR", str(ATLAS)))
 PDB_DIR = Path(os.environ.get("AFDB_PDB_DIR", "/data/ron/nsa_aligner/data/afdb_dalivec/pdb"))
 OUT_JSON = EXP3D / "continent_annotations.json"
 CACHE = Path(os.environ.get("AFDB_PROFILE_CACHE", str(Path(__file__).resolve().parent / "continent_profile_cache.json")))
@@ -600,7 +600,7 @@ def write():
             landmarks=lms,
         ))
     doc = dict(
-        version="b37_conf_3d_v1", n_continents=16,
+        version="afdb_2m_conf_3d_v1", n_continents=16,
         method=("All stats except SS/TM/naming are exact over every member. pct_helix/strand/coil: Calpha-geometry "
                 "secondary structure (helix: d(i,i+3) 4.5-5.8 A and d(i,i+4) 5.5-6.8 A; strand: d(i,i+2) 6.0-7.2 A and "
                 "d(i,i+3) 9.0-10.8 A plus a non-local Calpha partner within 5.5 A; helix runs >=5, strand runs >=3) on "
@@ -610,7 +610,7 @@ def write():
                 "centroid, 40 top-degree hubs, 300 random); family_evidence gives the per-group hit counts; "
                 "pct_uncharacterized uses the 300 random members. Degree = neighbours with S_norm >= 8 (capped near 500). "
                 "top1_tm = TM_ms of the best 3D-scored neighbour."),
-        generated_by="/data/ron/zerop_b37_tools/annotate_atlas_continents.py",
+        generated_by="tools/annotate_atlas_continents.py",
         continents=conts)
     OUT_JSON.write_text(json.dumps(doc, indent=1, ensure_ascii=False))
     # ---- verification (re-read from disk)

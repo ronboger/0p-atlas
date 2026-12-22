@@ -26,8 +26,6 @@
 <nav id="views" class="glass seg" aria-label="Atlas view">
   <button data-view="0" class="active" aria-pressed="true">Fold Map</button>
   <button data-view="3" aria-pressed="false" aria-controls="phylo-workspace">Phylogeny &amp; MSAs</button>
-  <button data-view="1" aria-pressed="false">Network Roles</button>
-  <button data-view="2" aria-pressed="false">Continent Network</button>
 </nav>
 
 <div id="legend" class="glass"></div>
@@ -40,10 +38,9 @@
     <details id="map-guide">
       <summary>How to read this map</summary>
       <ul>
-        <li><b>Fold Map</b> groups proteins with similar shapes. Click a dot to see its closest matches.</li>
+        <li><b>Fold Map.</b> Each luminous point is one AlphaFold DB protein structure. Click any star to inspect its 3D structural neighbors and phylogeny.</li>
+        <li><b>Galaxies</b> group proteins with shared 3D structural neighborhoods, like constellations in fold space. Select any galaxy to see its fold types, Pfam domains, and landmark proteins.</li>
         <li><b>Phylogeny &amp; MSAs</b> shows how proteins in a family are related. Compare which parts of their shapes and amino-acid sequences stay similar across the family.</li>
-        <li><b>Network Roles</b> shows how many close matches each protein has and how widely those matches are spread across continents.</li>
-        <li><b>Continent Network</b> shows which groups share similar structures. Click a line to see examples.</li>
         <li><b>Neighborhood graph</b> in the protein inspector shows how a protein’s closest matches relate to one another.</li>
         <li>Use Kingdom to color or filter by domain of life.</li>
         <li>TM-score compares overall fold shape. lDDT compares how well distant parts of the structures line up. Both run from 0 to 1.</li>
@@ -51,13 +48,15 @@
     </details>
   </section>
   <section>
-    <h3>Continents <span class="muted">click to spotlight</span></h3>
+    <h3 class="galaxies-heading">Galaxies <span class="muted">click to spotlight</span>
+      <button id="toggle-labels" class="mini-toggle active" type="button" aria-pressed="true" title="Show or hide galaxy labels on the map">Labels</button>
+    </h3>
     <div id="clusters"></div>
   </section>
   <section>
     <h3>Color</h3>
     <div class="seg small" id="color-modes">
-      <button data-mode="0" class="active" aria-pressed="true">Continent</button>
+      <button data-mode="0" class="active" aria-pressed="true">Galaxy</button>
       <button data-mode="5" aria-pressed="false" title="Color by macro fold architecture (All-α, Transmembrane, α/β, Disordered)">Fold type</button>
       <button data-mode="4" aria-pressed="false" title="Color by domain of life">Kingdom</button>
       <button data-mode="1" aria-pressed="false">Length</button>
@@ -111,7 +110,7 @@
   </section>
 </aside>
 
-<!-- protein or continent inspector -->
+<!-- protein or galaxy inspector -->
 <aside id="detail" class="glass hidden" aria-labelledby="detail-title">
   <button class="close icon-btn" id="detail-close" aria-label="Close inspector">×</button>
   <div id="detail-body"></div>
@@ -158,7 +157,7 @@
   <div class="viewer-head">
     <h2 id="ego-title">Neighborhood graph</h2>
     <div class="seg small" id="ego-color" role="group" aria-label="Color graph nodes by">
-      <button data-mode="0" class="active" aria-pressed="true">Continent</button>
+      <button data-mode="0" class="active" aria-pressed="true">Galaxy</button>
       <button data-mode="1" aria-pressed="false">Sub-cluster</button>
     </div>
     <button class="close icon-btn" id="ego-close" aria-label="Close neighborhood graph">×</button>

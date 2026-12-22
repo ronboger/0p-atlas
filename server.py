@@ -86,8 +86,8 @@ CONF_LOG = ROOT / "build_conf_u8.log"
 PDB_DIR = Path(os.environ.get("AFDB_PDB_DIR", "/data/ron/nsa_aligner/data/afdb_dalivec/pdb"))
 # Binary 0PDBv4 residue arrays (same 2,026,453 proteins, same order): planar [3, L] float32 CA per protein at
 # res_off*3 floats, 1 B/residue conf_u8 (ramp: clip((pLDDT-50)/30, 0, 1)*255) and 1 B/residue .aa (ARNDCQEGHILKMFPSTWYV).
-CA_DB = Path(os.environ.get("AFDB_CA_DB", "/data/ron/afdb_cluster_2m_0p_b37/db/afdb_cluster_2m_0p_b37"))
-SHARDS_3D = Path(os.environ.get("AFDB_SHARDS_3D", "/data/ron/afdb_cluster_2m_0p_b37/allvall_diag_conf_rescore3d_sfam_a005_k2000_bidir/shards"))
+CA_DB = Path(os.environ.get("AFDB_CA_DB", str(ROOT / "db" / "afdb_cluster_2m_0p_careflect")))
+SHARDS_3D = Path(os.environ.get("AFDB_SHARDS_3D", str(ATLAS / "shards_3d")))
 PHYLO_DIR = Path(os.environ.get("AFDB_PHYLO_DIR", "/data/ron/afdb_phylo_atlas/prod_bidir3d"))
 SHARD3D_IDX = ATLAS / "shard3d_index.npz"
 NETWORK_ROLES = ATLAS / "network_roles_p_u8.bin"
@@ -1859,7 +1859,7 @@ def protein(query: str, background_tasks: BackgroundTasks):
     return out
 
 
-DiscoveryKind = Literal["luca", "nesting", "invisible_sites", "ultra_stasis", "fusions", "novel", "largest"]
+DiscoveryKind = Literal["luca", "crispr", "nesting", "invisible_sites", "ultra_stasis", "fusions", "novel", "largest"]
 
 
 def phylo_store() -> PhyloStore:
@@ -1871,7 +1871,12 @@ def phylo_store() -> PhyloStore:
 @app.get("/api/phylo/discoveries")
 def phylo_discoveries(kind: DiscoveryKind = "luca", limit: int = 40, offset: int = Query(0, ge=0)):
     store = phylo_store()
-    return store.list_discoveries(kind=kind, limit=min(max(limit, 1), 100), offset=offset, s=state())
+    try:
+        return store.list_discoveries(kind=kind, limit=min(max(limit, 1), 100), offset=offset, s=state())
+    except KeyError as e:
+        if kind == "crispr" and e.args == (kind,):
+            raise HTTPException(503, "CRISPR discovery data is unavailable") from e
+        raise
 
 
 @app.get("/api/phylo/search")
@@ -1900,13 +1905,28 @@ def phylo_protein(query: str):
     s = state()
     dom_id = BASE.resolve(query)
     summary = store.protein_phylo_summary(dom_id, s)
-    nearest = summary.get("nearest_family")
-    target_fid = summary["family_id"] or (nearest["family_id"] if nearest else None)
+    target_fid = summary["family_id"]
+    has_neighborhoods = hasattr(store, "build_neighborhood_phylo")
+    if not has_neighborhoods and target_fid is None:
+        target_fid = (summary.get("nearest_family") or {}).get("family_id")
+    family = store.get_family(target_fid, s, highlight_dom_id=dom_id) if target_fid is not None else None
+    use_neighborhood = has_neighborhoods and (family is None or family["n_members"] < 8)
     return {
         "protein": s.brief(dom_id, s.cached_meta([dom_id]).get(dom_id, {})),
         "phylo": summary,
-        "family": store.get_family(target_fid, s, highlight_dom_id=dom_id) if target_fid else None,
+        "family": family,
+        "neighborhood": store.build_neighborhood_phylo(dom_id, s, max_members=24) if use_neighborhood else None,
+        "default_mode": "neighborhood" if use_neighborhood else "family",
     }
+
+
+@app.get("/api/phylo/neighborhood/{query}")
+def phylo_neighborhood(query: str, limit: int = 24):
+    store = phylo_store()
+    if not hasattr(store, "build_neighborhood_phylo"):
+        raise HTTPException(503, "3D neighborhood alignments are unavailable")
+    dom_id = BASE.resolve(query)
+    return store.build_neighborhood_phylo(dom_id, state(), max_members=min(max(limit, 4), 32))
 
 
 @app.get("/api/protein/{query}/neighbors")
@@ -2029,7 +2049,7 @@ def bookmarks():
                 f"{BASE.L[i]:,} aa · {s.plddt[i]:.1f} confidence")
     names = {continent["id"]: continent["short_name"] for continent in s.continents}
     for c, i in enumerate(s.medoids()):
-        add("Continent representatives", i, names.get(c, f"Continent {c + 1}"),
+        add("Galaxy landmarks", i, names.get(c, f"Galaxy {c + 1}"),
             f"{s.clusters[c]['n']:,} proteins")
     s._bookmarks = {"bookmarks": out, "cas13_checked": list(CAS13_CANDIDATES),
                     "cas13_found": [b["uniprot"] for b in out if b["uniprot"] in CAS13_CANDIDATES

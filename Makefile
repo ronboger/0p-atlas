@@ -1,8 +1,10 @@
 PYTHON ?= python3
+CC ?= gcc
 CXX ?= g++
+CFLAGS ?= -O3 -shared -fPIC
 CXXFLAGS ?= -O3 -std=c++17 -pthread
 
-.PHONY: run test scan_pdb_titles clean
+.PHONY: run test scan_pdb_titles fast_star_msa clean
 
 run:
 	./scripts/run_atlas.sh
@@ -12,9 +14,15 @@ test:
 
 scan_pdb_titles: bin/scan_pdb_titles
 
+fast_star_msa: bin/libfast_star_msa.so
+
 bin/scan_pdb_titles: tools/build_pdb_titles.cpp
 	mkdir -p bin
 	$(CXX) $(CXXFLAGS) -o $@ $<
+
+bin/libfast_star_msa.so: tools/fast_star_msa.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $< -lm
 
 clean:
 	rm -rf bin cache/wire __pycache__ tests/__pycache__ tools/__pycache__

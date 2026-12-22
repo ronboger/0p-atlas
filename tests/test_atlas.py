@@ -197,6 +197,8 @@ def t_continents(c):
     assert j == json.loads(S.CONTINENTS.read_text(encoding="utf-8"))
     assert j["n_continents"] == len(j["continents"]) == 16
     assert {a["id"] for a in j["continents"]} == set(range(16))
+    galaxy = next(a for a in j["continents"] if a["id"] == 7)
+    assert galaxy["short_name"] == "Large α-Helical & Membrane Folds"
 
 
 @check("Continent hot reload preserves point buffers")
@@ -375,7 +377,8 @@ def t_phylo(c):
         assert logo["profile_len"] > 0 and logo["columns"]
         assert all({"pos", "bits", "cc", "aas"} <= col.keys() for col in logo["columns"])
 
-    paths = ("discoveries?kind=luca", "search?q=kinase", "protein/Q99ZW2", "family/1")
+    paths = ("discoveries?kind=luca", "search?q=kinase", "protein/Q99ZW2", "family/1",
+             "discoveries?kind=crispr", "neighborhood/Q99ZW2", "family/nb:Q99ZW2", "family/46316")
     if S.PHYLO is None:
         assert all(c.get(f"/api/phylo/{path}").status_code == 503 for path in paths)
         return {"note": "Production data checks skipped because PHYLO is unavailable. All routes return 503."}
@@ -397,17 +400,71 @@ def t_phylo(c):
     assert protein["protein"]["uniprot"] == "Q99ZW2"
     summary = protein["phylo"]
     assert summary == c.get("/api/protein/Q99ZW2").json()["phylo"]
-    target = summary["family_id"] or summary["nearest_family"]["family_id"]
-    assert protein["family"]["family_id"] == target
-    assert protein["family"]["highlight_dom_id"] == protein["protein"]["dom_id"]
-    check_family(protein["family"])
+    assert summary["n_homologs"] >= 15
+    assert summary["n_attached"] >= 2
+    target = summary["family_id"]
+    has_neighborhoods = hasattr(S.PHYLO, "build_neighborhood_phylo")
+    if not has_neighborhoods:
+        target = target or (summary.get("nearest_family") or {}).get("family_id")
+    if target is None:
+        assert protein["family"] is None
+    else:
+        assert protein["family"]["family_id"] == target
+        assert protein["family"]["highlight_dom_id"] == protein["protein"]["dom_id"]
+        check_family(protein["family"])
+
+    if "crispr" in S.PHYLO.stats()["discovery_counts"]:
+        crispr = get("discoveries?kind=crispr")
+        assert crispr["kind"] == "crispr" and 0 < len(crispr["items"]) <= 40
+        assert crispr["total"] >= len(crispr["items"])
+        assert all({"family_id", "display_name"} <= item.keys() for item in crispr["items"])
+    else:
+        assert c.get("/api/phylo/discoveries?kind=crispr").status_code == 503
+
+    attached = get("family/46316")
+    if has_neighborhoods or "n_attached" in attached:
+        assert attached["n_attached"] >= len(attached["attached_members"]) > 0
+        for member in attached["attached_members"]:
+            assert {"dom_id", "uniprot", "title", "organism", "superkingdom", "superkingdom_name", "is_human",
+                    "L", "plddt", "cluster", "p_start", "p_end", "tm_core", "lrlddt_core", "placement_class"} <= member.keys()
+            assert 1 <= member["p_start"] <= member["p_end"] <= member["L"]
+
+    if has_neighborhoods:
+        assert protein["default_mode"] == "neighborhood"
+        for neighborhood in (protein["neighborhood"], get("neighborhood/Q99ZW2"), get("family/nb:Q99ZW2")):
+            check_family(neighborhood)
+            assert neighborhood["source"] == "neighborhood_3d" and 15 <= neighborhood["n_members"] <= 24
+            assert neighborhood["n_members"] == summary["n_homologs"]
+            sites = neighborhood["msa_tracks"]["invisible_sites"]
+            assert len(sites) <= 12
+            cols = [site["col"] for site in sites]
+            assert cols == sorted(set(cols))
+            assert all(site["occ"] >= 0.70 and site["cc"] >= 0.85 and site["aa_entropy"] >= 2.8 for site in sites)
+            rows = neighborhood["aligned_seqs"]
+            assert len(rows) == neighborhood["n_members"]
+            assert [r["uniprot"] for r in rows if r["is_query"]] == ["Q99ZW2"]
+            assert {len(r["seq"]) for r in rows} == {neighborhood["msa_tracks"]["msa_width"]}
+        assert c.get("/api/phylo/neighborhood/NOTAPROTEIN9").status_code == 404
+        with patch.object(S.PHYLO, "build_neighborhood_phylo", return_value=protein["neighborhood"]) as build:
+            for param, expected in (("-1", 4), ("100", 32)):
+                get(f"neighborhood/Q99ZW2?limit={param}")
+                build.assert_called_once_with(protein["protein"]["dom_id"], S.STATE, max_members=expected)
+                build.reset_mock()
+            with patch.object(S.PHYLO, "protein_phylo_summary", return_value={**summary, "family_id": "46316"}), \
+                 patch.object(S.PHYLO, "get_family", return_value={**attached, "n_members": 8}):
+                large = get("protein/Q99ZW2")
+                assert large["default_mode"] == "family" and large["neighborhood"] is None
+                build.assert_not_called()
+    else:
+        assert protein["default_mode"] == "family" and protein["neighborhood"] is None
+        assert c.get("/api/phylo/neighborhood/Q99ZW2").status_code == 503
     family = get(f"family/{feed['items'][0]['family_id']}")
     check_family(family)
     member = family["members"][0]
     for query in (member["uniprot"], member["dom_id"]):
         result = get(f"family/{family['family_id']}?highlight={query}")
         assert result["family_id"] == family["family_id"] and result["highlight_dom_id"] == member["dom_id"]
-    return {"note": f"{feed['total']} LUCA families, {len(search)} kinase results, SpyCas9 family #{target}"}
+    return {"note": f"{feed['total']} LUCA families, {len(search)} kinase results, SpyCas9 mode {protein['default_mode']}"}
 
 
 @check("neighbor browsing stays inside the top 100")
@@ -575,7 +632,7 @@ def t_bookmarks(c):
     for b in j["bookmarks"]:
         groups.setdefault(b["group"], []).append(b)
         assert 0 <= b["dom_id"] < N_EXPECTED and S.BASE.name(b["dom_id"]) == b["uniprot"]
-    reps = groups["Continent representatives"]
+    reps = groups["Galaxy landmarks"]
     assert len(reps) == 16 and [b["cluster"] for b in reps] == list(range(16))
     assert [b["label"] for b in reps] == [a["short_name"] for a in sorted(S.STATE.continents, key=lambda a: a["id"])]
     assert len(groups["Most common fold hubs"]) == 6
@@ -630,9 +687,9 @@ def t_superpose(c):
 def t_static(c):
     r = c.get("/")
     assert r.status_code == 200 and b'id="gl"' in r.content and b"/static/app.js" in r.content
-    assert all(name in r.content for name in (b"Fold Map", b"Network Roles", b"Continent Network",
+    assert all(name in r.content for name in (b"Fold Map", b"Galaxies",
                                                b"Phylogeny &amp; MSAs", b'id="phylo-workspace"', b'id="ego-modal"'))
-    assert b"Spectral u2" not in r.content and b'data-view="2"' in r.content
+    assert all(old not in r.content for old in (b"Spectral u2", b"Network Roles", b"Galaxy Network", b'data-view="1"', b'data-view="2"'))
     for f, needle in (("app.js", b"webgl2"), ("style.css", b"backdrop-filter")):
         r = c.get(f"/static/{f}")
         assert r.status_code == 200 and needle in r.content, f
@@ -926,7 +983,8 @@ def t_auth(c):
             S.configure_private_auth(protected)
         with test_client(protected) as client:
             for path in ("/", "/api/stats", "/static/app.js?v=abc", "/api/phylo/discoveries",
-                         "/api/phylo/search?q=kinase", "/api/phylo/family/1", "/api/phylo/protein/Q99ZW2"):
+                         "/api/phylo/search?q=kinase", "/api/phylo/family/1", "/api/phylo/protein/Q99ZW2",
+                         "/api/phylo/neighborhood/Q99ZW2"):
                 denied = client.get(path)
                 assert denied.status_code == 401 and denied.headers["www-authenticate"] == challenge
                 assert denied.headers["cache-control"] == "no-store"

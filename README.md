@@ -4,11 +4,10 @@ Interactive web application and data-preparation tools for exploring all **2,026
 
 ## What is in the site
 
-- **Fold Map**: WebGL2 density-compensated HDR splatting of all 2,026,453 proteins across 16 spectral continents, with dark and light ("scientific atlas") themes, progressive Morton-sorted wire streaming (`AFDBPTS2/morton0-v1`), smooth GPU view morphs, continent spotlighting, semantic zoom hub labels, and Bezier neighbor arcs.
-- **Phylogeny & MSAs**: Structural family browser with joint/structural/distance Newick trees, column-wise structural conservation ($C_c$), occupancy, amino-acid entropy, and pLDDT tracks, profile sequence logos, multi-domain fusion architectures, and discovery feeds (LUCA candidates, cross-domain nesting, sequence-invisible conserved sites, ultra-stasis, fusion hubs, and novel unannotated families).
-- **Network Roles & Continent Network**: Guimera–Amaral TM-weighted participation coefficient vs. neighbor degree view, interactive 16-continent structural bridge graph, and per-protein 2-hop ego neighborhood graphs.
+- **Fold Map**: WebGL2 density-compensated HDR splatting of all 2,026,453 proteins across 16 spectral galaxies, with dark and light ("scientific atlas") themes, progressive Morton-sorted wire streaming (`AFDBPTS2/morton0-v1`), galaxy spotlighting, world-locked galaxy labels with toggle, color modes (`Galaxy`, `Fold type`, `Kingdom`, `Length`, `Confidence`, `Neighbors`), Bezier neighbor arcs, and per-protein 2-hop neighborhood graphs.
+- **Phylogeny & MSAs**: Structural family browser (78,847 core families + 549k placed proteins) plus instant on-the-fly 3D Homolog MSAs & Neighbor-Joining trees (`libfast_star_msa.so`) for any protein, column-wise structural conservation ($C_c$), occupancy, amino-acid entropy, and pLDDT tracks, profile sequence logos, multi-domain fusion architectures, and discovery feeds (LUCA candidates, CRISPR & Cas, cross-domain nesting, sequence-invisible conserved sites, ultra-stasis, fusion hubs, and novel unannotated families).
 - **3D Structure & Superposition Viewer**: Instanced WebGL2 Cα tube renderer with per-pixel depth occlusion and on-the-fly structural superposition (TM-align-style DP + Kabsch) directly from local binary Cα stores or PDB files.
-- **Search & Metadata**: Full-text search over protein titles, genes, organisms, Pfam/PGAP annotations, and UniProt accessions backed by SQLite FTS5, NCBI taxonomy arrays, and lazy UniProt REST lookup.
+- **Search & Metadata**: Full-text search over protein titles, genes, organisms, Pfam/PGAP annotations, curated CRISPR/Cas aliases, and UniProt accessions backed by SQLite FTS5, NCBI taxonomy arrays, and lazy UniProt REST lookup.
 
 See [DESIGN_ADVICE.md](DESIGN_ADVICE.md) for the rendering, color, typography, and interaction architecture.
 

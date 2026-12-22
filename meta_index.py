@@ -15,6 +15,7 @@ CLI
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -32,14 +34,21 @@ SUPERKINGDOM_NAMES = {0: "Unknown", 1: "Bacteria", 2: "Archaea", 3: "Eukaryota",
 
 TAXONOMY_NPZ = Path(os.environ.get("AFDB_TAXONOMY_NPZ", "/data/ron/afdb_phylo_atlas/meta/afdb_2m_taxonomy.npz"))
 TAXDUMP_DIR = Path(os.environ.get("AFDB_TAXDUMP_DIR", "/data/ron/zerop_phylo_bench/taxdump"))
-PROFILE_CACHE = Path(os.environ.get("AFDB_PROFILE_CACHE", "/data/ron/zerop_b37_tools/continent_profile_cache.json"))
 DEFAULT_ATLAS_DIR = Path(
     os.environ.get(
         "AFDB_ATLAS_DIR",
         str(Path(os.environ.get("AFDB_ROOT", "/data/ron/afdb_cluster_2m_0p_careflect")) / "atlas_data"),
     )
 )
+PROFILE_CACHE = Path(os.environ.get("AFDB_PROFILE_CACHE", str(DEFAULT_ATLAS_DIR / "continent_profile_cache.json")))
 DEFAULT_PDB_DIR = Path(os.environ.get("AFDB_PDB_DIR", "/data/ron/nsa_aligner/data/afdb_dalivec/pdb"))
+CRISPR_SEEDS = Path(os.environ.get("AFDB_CRISPR_SEEDS", "/data/ron/afdb_phylo_atlas/analysis/crispr_dark/seeds_in_atlas.json"))
+CAS13_PAIRS = Path(os.environ.get("AFDB_CAS13_PAIRS", str(DEFAULT_ATLAS_DIR / "cas13_pairs.tsv")))
+CAS13_REFERENCES = ("A0A2M8UBK0", "A0A4R1YWY2")
+CAS13_BENCHMARK_REFERENCES = ("A0A3S5XYX8", "A0A433PY02", "A0A089QDI9")
+_CAS13_ALIASES = {"c2c2", "hepn"}
+_CAS_ALIASES = {"cas9": "Cas9", "spcas9": "Cas9", "cas12": "Cas12/Cas14", "cpf1": "Cas12/Cas14"}
+_CAS13_NOTE = "Cas13/HEPN structural homolog"
 
 PDB_HEADER_BYTES = 2048
 # PDBs live on an HDD raidz pool (~400 ms/file under load): 32 in-flight reads finish ~28/32 neighbours
@@ -392,6 +401,34 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
 """
 
 
+@lru_cache(maxsize=1)
+def crispr_catalog() -> tuple[dict, dict]:
+    """Read Atlas CRISPR annotations and a ranked set of Cas13/HEPN benchmark accessions."""
+    try:
+        seeds = {row["acc"]: row for row in json.loads(CRISPR_SEEDS.read_text())["seeds"]}
+    except (OSError, ValueError, KeyError):
+        seeds = {}
+    for acc in CAS13_REFERENCES:
+        seeds.setdefault(acc, {"acc": acc, "cas_tag": "Cas13",
+                               "protein_name": "CRISPR-associated endoribonuclease Cas13a", "gene_names": ""})
+
+    queries, targets = {}, {}
+    try:
+        with CAS13_PAIRS.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle, delimiter="\t"):
+                query, target = row["query"], row["target"]
+                if query not in queries:
+                    queries[query] = nice_title(row["query_desc"])
+                if target not in targets and row["cos_ge_064"] == "True" and int(row["motif_coaligned"]) > 0:
+                    targets[target] = nice_title(row["target_desc"])
+    except (OSError, ValueError, KeyError):
+        pass
+    benchmark = {acc: queries.get(acc) or targets.get(acc) for acc in CAS13_BENCHMARK_REFERENCES}
+    benchmark.update((acc, title) for acc, title in queries.items() if acc not in benchmark)
+    benchmark.update((acc, title) for acc, title in targets.items() if acc not in benchmark)
+    return seeds, benchmark
+
+
 def _out(v) -> str:
     return "" if v is None or v == "none" else str(v)
 
@@ -409,6 +446,9 @@ class MetaIndex:
         self._tax_order: np.ndarray | None = None
         self._tax_sorted: np.ndarray | None = None
         self.load_info: dict = {}
+        seeds, benchmark = crispr_catalog()
+        self._crispr_seeds = {i: row for acc, row in seeds.items() if (i := self._lookup(acc)) is not None}
+        self._cas13_benchmark = {i: title for acc, title in benchmark.items() if (i := self._lookup(acc)) is not None}
 
         # ---- RAM taxonomy
         self.N = int(getattr(base, "N", 0) or 0)
@@ -806,7 +846,6 @@ class MetaIndex:
             return []
         hits: list[tuple[int, str]] = []
         seen: set[int] = set()
-        extra: dict[int, tuple] = {}
 
         def add(i: int, src: str) -> None:
             if 0 <= i < self.N and i not in seen and len(hits) < limit:
@@ -822,6 +861,16 @@ class MetaIndex:
         exact = self._lookup(acc_q) if re.fullmatch(r"[A-Z0-9_.\-]+", acc_q) else None
         if exact is not None:
             add(exact, "accession")
+        ql = q.casefold()
+        is_cas13 = re.fullmatch(r"cas13[a-z]*", ql) is not None or ql in _CAS13_ALIASES
+        cas_tag = "Cas13" if is_cas13 else _CAS_ALIASES.get(ql)
+        is_crispr = is_cas13 or cas_tag is not None or ql == "crispr"
+        if cas_tag and not is_cas13:
+            references = ("Q99ZW2", "J7RUA5") if cas_tag == "Cas9" else ("U2UMQ6", "A0Q7Q2")
+            for acc in references:
+                i = self._lookup(acc)
+                if i is not None:
+                    add(i, "crispr_curated")
         # 1b) exact species / common name ('Homo sapiens', 'human', 'E. coli' strain names): that organism's
         #     proteins first, titled ones before untitled, each by AFDB cluster size then structural degree.
         exact_tax, pref_tax = self._organism_taxids(q)
@@ -832,26 +881,43 @@ class MetaIndex:
                 add(i, "organism")
         # 2) FTS5 title/gene/organism
         fts = _fts_query(q)
+        cand = []
         if fts:
             try:
                 with self._lock:
                     cand = self.con.execute(
-                        "SELECT p.dom_id, p.gene, p.source, bm25(proteins_fts, 10.0, 5.0, 8.0, 1.0) AS r "
+                        "SELECT p.dom_id, p.gene, p.source, bm25(proteins_fts, 10.0, 5.0, 8.0, 1.0) AS r, p.title "
                         "FROM proteins_fts JOIN proteins p ON p.dom_id = proteins_fts.rowid "
                         "WHERE proteins_fts MATCH ? ORDER BY r LIMIT ?", (fts, max(100, limit * 5))).fetchall()
             except sqlite3.Error:
                 cand = []
-            ql = q.lower()
             cand.sort(key=lambda r: (0 if (r[1] or "").lower() == ql else 1,
                                      -SOURCE_RANK.get(r[2] or "", 1) if (r[2] in ("curated", "uniprot")) else 0,
                                      r[3]))
-            for r in cand:
-                add(int(r[0]), "fts")
+        if is_cas13:
+            if ql not in _CAS13_ALIASES:
+                title_term = r"cas13[a-z]?" if ql == "cas13" else ql
+                term = re.compile(rf"\b{title_term}\b", re.I)
+                for i, _, _, _, title in cand:
+                    if i not in self._cas13_benchmark and term.search(title or ""):
+                        add(i, "fts")
+            for acc in CAS13_REFERENCES:
+                i = self._lookup(acc)
+                if i is not None:
+                    add(i, "crispr_curated")
+            for i in self._cas13_benchmark:
+                add(i, "cas13_curated")
+        for i, _, _, _, _ in cand:
+            add(i, "fts")
+        if is_crispr and not is_cas13:
+            for i, row in self._crispr_seeds.items():
+                if cas_tag is None or row["cas_tag"] == cas_tag:
+                    add(i, "crispr_curated")
         # 3) remote UniProt (only when local results are thin and q looks like a biological term)
         pref_ids = self.base.prefix(qu, limit) if (self.base is not None and re.fullmatch(r"[A-Z0-9]+", qu)) else []
         pure_acc_prefix = bool(re.fullmatch(r"[A-Z0-9]+", qu)) and any(c.isdigit() for c in qu) and len(pref_ids) >= 6
         bio_term = bool(re.search(r"[^\W\d_]{2,}|[^\W_]{3,}", q))   # junk like 'a-b:c/d*()' never goes remote
-        if (allow_remote and len(hits) < limit and len(q) >= 2 and bio_term and not q.isdigit() and exact is None
+        if (allow_remote and not is_crispr and len(hits) < limit and len(q) >= 2 and bio_term and not q.isdigit() and exact is None
                 and not pure_acc_prefix):
             remote, fresh = self._remote_search(q)
             rows = []
@@ -882,9 +948,19 @@ class MetaIndex:
         for i, src in hits:
             r = rows.get(i)
             tb = self.taxonomy_brief(i)
+            title = _out(r[2]) if r else ""
+            gene = _out(r[3]) if r else ""
+            if is_crispr:
+                seed = self._crispr_seeds.get(i, {})
+                title = title or seed.get("protein_name") or self._cas13_benchmark.get(i)
+                if not gene:
+                    gene = next(iter(seed.get("gene_names", "").split()), None)
+                if src == "cas13_curated" and (not title or title.casefold().startswith(
+                        ("uncharacterized protein", "uncharacterised protein", "hypothetical protein",
+                         "unknown protein"))):
+                    gene = _CAS13_NOTE
             out.append({"dom_id": i, "uniprot": (r[1] if r and r[1] else self._acc(i)),
-                        "title": (_out(r[2]) or None) if r else None,
-                        "gene": (_out(r[3]) or None) if r else None,
+                        "title": title or None, "gene": gene or None,
                         "organism": ((_out(r[4]) if r else "") or tb["organism"]) or None,
                         "superkingdom": tb["superkingdom"], "superkingdom_name": tb["superkingdom_name"],
                         "match_source": src})

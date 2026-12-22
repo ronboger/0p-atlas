@@ -20,7 +20,7 @@
     neighbors: 'Number of closely related structures across the 2M universe',
     members: 'Number of AlphaFold DB proteins represented by this structure',
     mutual: 'Mutual top-32 match',
-    bridge: 'Measures how evenly a protein’s close matches are spread across continents. Zero means all its matches are in one continent or it has no matches.',
+    bridge: 'Measures how evenly a protein’s close matches are spread across galaxies. Zero means all its matches are in one galaxy or it has no matches.',
   };
   const DOMAINS = [
     ['Unknown', '#64748b'], ['Bacteria', '#4db6ac'], ['Archaea', '#f6ad55'],
@@ -36,7 +36,7 @@
     exposure: 1, size: 1.8, glow: 0.35, spot: -1, light: false,
     n: 0, nTotal: 0, coordLim: 1.25, plddtAvail: false, version: 0, stage: 'init',
     stats: null, continents: new Map(), sel: null, selT0: 0, hover: null, hubLabels: [], dirty: true, hdr: true,
-    phyloOpen: false,
+    phyloOpen: false, showLabels: true,
     fps: 0, lenMax: 2700, sig: '', isFull: false,
     ovDirty: true,      // 2-D overlay only (hover, labels, tooltip): never forces the 2M-point WebGL pass
     glFrames: 0, ovFrames: 0,
@@ -86,15 +86,24 @@ layout(location=6) in float a_kingdom; layout(location=7) in float a_human;
 layout(location=8) in float a_bridge;
 uniform int u_from, u_to, u_mode, u_spot, u_kingdom;
 uniform float u_t, u_lim, u_size, u_energy, u_lmin, u_lmax, u_degmin, u_plddtmin, u_lenmax;
-uniform vec2 u_center, u_scale, u_plot_center, u_plot_scale;
+uniform vec2 u_center, u_scale, u_fold_offset, u_plot_center, u_plot_scale;
 uniform sampler2D u_ramp;
 out vec3 v_col; out float v_e;
+uint mixh(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+uint positionKey() {
+  ivec2 q = ivec2(round(a_v0 * 32767.0)) + ivec2(32768);
+  return uint(q.x) * 65536u + uint(q.y);
+}
 vec2 project(int v) {
-  if (v == 0) return (a_v0 * u_lim - u_center) * u_scale;
-  vec2 p = vec2(clamp(log(1.0 + a_deg) / log(501.0), 0.0, 1.0), a_bridge);
+  if (v == 0) return (a_v0 * u_lim - u_center) * u_scale + u_fold_offset;
+  uint h1 = mixh(positionKey() ^ uint(a_len)), h2 = mixh(h1 ^ 0x9e3779b9u);
+  float rx = float(h1 & 0xffffu) / 65535.0, ry = float(h2 & 0xffffu) / 65535.0;
+  float jx = (rx - 0.5) * 0.85, jy = (ry - 0.5) * 0.012;
+  float degJ = a_deg == 0.0 ? rx * 0.45 : max(0.0, a_deg + jx);
+  float brJ = a_bridge == 0.0 ? ry * 0.014 : clamp(a_bridge + jy, 0.0, 1.0);
+  vec2 p = vec2(clamp(log(1.0 + degJ) / log(501.0), 0.0, 1.0), brJ);
   return (2.0 * p - 1.0) * u_plot_scale + u_plot_center;
 }
-uint mixh(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
 void main() {
   int kingdom = int(a_kingdom);
   bool taxonomyMatch = u_kingdom < 0 || (u_kingdom == 9 ? a_human > 0.5 : kingdom == u_kingdom);
@@ -103,8 +112,7 @@ void main() {
   if (!keep) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; v_col = vec3(0.0); v_e = 0.0; return; }
   float t = 1.0;
   if (u_from != u_to) {                          // §4 staggered morph, hash of the quantised sphere position
-    int qx = int(round(a_v0.x * 32767.0)), qy = int(round(a_v0.y * 32767.0));
-    uint h = mixh(uint(qx + 32768) * 65536u + uint(qy + 32768));
+    uint h = mixh(positionKey());
     float d = float(h & 0xffffffu) / 16777215.0 * 0.3;
     float l = clamp((u_t - d) / 0.7, 0.0, 1.0);
     t = l * l * l * (l * (l * 6.0 - 15.0) + 10.0);
@@ -154,7 +162,7 @@ void main() {
   vec3 col;
   if (u_light < 0.5) {
     float y = dot(hue, vec3(0.2126, 0.7152, 0.0722));
-    hue = max(mix(vec3(y), hue, 1.45), 0.0);       // overlapping continents average to grey: restore chroma
+    hue = max(mix(vec3(y), hue, 1.45), 0.0);       // overlapping galaxies average to grey: restore chroma
     col = hue * lum * 1.5;
     col = mix(col, vec3(lum), smoothstep(0.86, 1.0, lum) * 0.14);   // §1.3 white-hot cores only at the very top
   } else {                                         // §3 subtractive ink on paper
@@ -211,7 +219,7 @@ void main() {
   const vaoQuad = gl.createVertexArray();
   const bufs = {};
 
-  // Ramp texture rows: continent, length, neighbors, confidence, domain of life, macro fold type.
+  // Ramp texture rows: galaxy, length, neighbors, confidence, domain of life, macro fold type.
   const FOLD_TYPES = [
     ['All-α globular (repeats & HTH)', '#e07a9a'],
     ['Transmembrane α-helical', '#f0a854'],
@@ -484,9 +492,27 @@ self.onmessage = async (e) => {
   }
 
   // ---------------------------------------------------------------- camera
-  const ppu = () => S.zoom * Math.min(S.W, S.H) / 2.6;
-  const toScreen = (x, y) => { const k = ppu(); return [S.W / 2 + (x - S.cx) * k, S.H / 2 - (y - S.cy) * k]; };
-  const toWorld = (sx, sy) => { const k = ppu(); return [S.cx + (sx - S.W / 2) / k, S.cy - (sy - S.H / 2) / k]; };
+  let leftInset = 0, rightInset = 0;
+  function visibleCenter() {
+    return [S.W < 760 ? S.W / 2 : leftInset + (S.W - leftInset - rightInset) / 2, S.H / 2];
+  }
+  const ppu = () => S.zoom * Math.min(S.W < 760 ? S.W : Math.max(1, S.W - leftInset - rightInset), S.H) / 2.6;
+  function toScreen(x, y) {
+    const [vcx, vcy] = visibleCenter(), k = ppu();
+    return [vcx + (x - S.cx) * k, vcy - (y - S.cy) * k];
+  }
+  function toWorld(sx, sy) {
+    const [vcx, vcy] = visibleCenter(), k = ppu();
+    return [S.cx + (sx - vcx) / k, S.cy - (sy - vcy) / k];
+  }
+  function quantizedFoldPoint(coords) {
+    return coords.map((v) => {
+      const q = Math.fround(Math.fround(v / S.coordLim) * 32767);
+      const floor = Math.floor(q);
+      return clamp(q - floor === 0.5 ? floor + (floor & 1) : Math.round(q), -32767, 32767);
+    });
+  }
+  const foldPointToScreen = (protein) => toScreen(...quantizedFoldPoint(protein.coords[0]).map((q) => q * S.coordLim / 32767));
   let camTween = null;
   function flyTo(x, y, zoom, ms = 900) {
     if (REDUCED) ms = 0;
@@ -494,12 +520,16 @@ self.onmessage = async (e) => {
   }
 
   function syncPlotLayout() {
+    const drawerWidth = document.body.classList.contains('drawer-closed') ? 0 : ($('drawer')?.offsetWidth || 276) + 14;
+    const detailWidth = $('detail')?.classList.contains('hidden') ? 0 : ($('detail')?.offsetWidth || 380) + 14;
+    if (drawerWidth !== leftInset || detailWidth !== rightInset) {
+      leftInset = drawerWidth; rightInset = detailWidth;
+      S.dirty = true;
+      clearHover();
+    }
     S.ovDirty = true;
-    if (S.toView === 2) return;
+    if (S.toView >= 2) return;
     if (S.toView === 0 && S.fromView === 0) return;
-    const drawer = $('drawer'), detail = $('detail');
-    const drawerWidth = document.body.classList.contains('drawer-closed') ? 0 : drawer.offsetWidth + 14;
-    const detailWidth = detail.classList.contains('hidden') ? 0 : detail.offsetWidth + 14;
     const room = S.W - drawerWidth - detailWidth;
     const left = 66 + (room >= 300 ? drawerWidth : 0);
     const right = S.W - 25 - (room >= 300 ? detailWidth : 0);
@@ -514,7 +544,7 @@ self.onmessage = async (e) => {
   function resize() {
     S.W = window.innerWidth; S.H = window.innerHeight;
     for (const c of [glc, ov]) { c.width = Math.round(S.W * DPR); c.height = Math.round(S.H * DPR); }
-    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.setTransform(ov.width / S.W, 0, 0, ov.height / S.H, 0, 0);
     S.dirty = true; syncPlotLayout(); sizeMol(); sizeEgo();
   }
   window.addEventListener('resize', resize);
@@ -528,6 +558,7 @@ self.onmessage = async (e) => {
     const sizePx = Math.max(1.5, S.size * DPR * Math.pow(drawZoom, 0.35));
     const nRatio = S.n ? S.nTotal / S.n : 1;
     let energy = nRatio * Math.pow(drawZoom, 1.15) * Math.pow(2.6 / sizePx, 2);         // §1.5
+    energy *= 1 - 0.45 * plotShare;
     let exposure = 0.35 * S.exposure;
     if (!S.hdr) { energy /= 48; exposure *= 48; }
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -539,7 +570,9 @@ self.onmessage = async (e) => {
       gl.uniform1i(u.u_from, bufs.bridge ? S.fromView : 0);
       gl.uniform1i(u.u_to, bufs.bridge ? S.toView : 0); gl.uniform1f(u.u_t, S.morphT);
       gl.uniform1f(u.u_lim, S.coordLim);
+      const [vcx, vcy] = visibleCenter();
       gl.uniform2f(u.u_center, S.cx, S.cy); gl.uniform2f(u.u_scale, 2 * k / S.W, 2 * k / S.H);
+      gl.uniform2f(u.u_fold_offset, 2 * vcx / S.W - 1, 1 - 2 * vcy / S.H);
       if (S.plot) {
         const { left, right, top, bottom } = S.plot;
         gl.uniform2f(u.u_plot_center, (left + right) / S.W - 1, 1 - (top + bottom) / S.H);
@@ -580,71 +613,69 @@ self.onmessage = async (e) => {
   // ---------------------------------------------------------------- overlay (§5 §6)
   const FONT_SANS = '"Inter", "SF Pro Text", "Segoe UI", system-ui, sans-serif';
   const FONT_MONO = '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace';
-  const contName = (c) => S.continents.get(c)?.short_name || `Continent ${String(c + 1).padStart(2, '0')}`;
+  const contName = (c) => S.continents.get(c)?.short_name || `Galaxy ${String(c + 1).padStart(2, '0')}`;
   const contSummary = (c) => (S.continents.get(c)?.summary || '')
     .replace(/\bno (?:structural )?neighbou?r at S_norm\s*>=\s*8\b/g, 'no closely related structures')
     .replace(/\bmedian degree (\d+)\b/g, 'a median of $1 structural neighbors')
-    .replace(/\bcentroid\b/g, 'center');
+    .replace(/\bcentroid\b/g, 'center')
+    .replace(/\bcontinents\b/g, 'galaxies').replace(/\bcontinent\b/g, 'galaxy');
   const contCss = (c, a = 1) => lin2css(CONT[c], a);
   const contDot = (c) => `<span class="cont-dot" style="background:${contCss(c)}" aria-hidden="true"></span>`;
   function textHalo(t, x, y, fill, halo, lw = 3) {
     ctx.lineWidth = lw; ctx.strokeStyle = halo; ctx.strokeText(t, x, y); ctx.fillStyle = fill; ctx.fillText(t, x, y);
   }
-  const labelOffsets = [];
-  for (let y = -8; y <= 8; y++) {
-    for (let x = -4; x <= 4; x++) labelOffsets.push([x * 48, y * 23]);
-  }
-  labelOffsets.sort(([ax, ay], [bx, by]) => ax * ax + ay * ay - bx * bx - by * by);
-  let labelKey = '', continentLabels = [];
-  function layoutContinentLabels(drawerOpen, detailOpen) {
-    const left = drawerOpen ? $('drawer').offsetWidth + 22 : 10;
-    const right = S.W - (detailOpen ? $('detail').offsetWidth + 22 : 10);
-    const top = 54, bottom = S.H - 70, halfH = 11;
-    const placed = [];
-    const order = S.stats.clusters.filter((c) => c.n > 0)
-      .sort((a, b) => Number(b.id === S.spot) - Number(a.id === S.spot) || b.n - a.n);
-    for (const c of order) {
-      const [sx, sy] = toScreen(...c.centroid[0]);
-      if (sx < 0 || sx > S.W || sy < 0 || sy > S.H) continue;
-      const name = contName(c.id), halfW = (ctx.measureText(name).width + 24) / 2;
-      if (right - left < halfW * 2 || bottom - top < halfH * 2) continue;
-      const startX = clamp(sx, left + halfW, right - halfW);
-      const startY = clamp(sy, top + halfH, bottom - halfH);
-      for (const [dx, dy] of labelOffsets) {
-        const x = startX + dx, y = startY + dy;
-        if (x - halfW < left || x + halfW > right || y - halfH < top || y + halfH > bottom) continue;
-        if (placed.some((p) => Math.abs(p.x - x) < p.halfW + halfW && Math.abs(p.y - y) < halfH * 2)) continue;
-        placed.push({ id: c.id, name, x, y, halfW, sx, sy });
-        break;
+  let galaxyAnchors = [];
+  function layoutGalaxyAnchors(clusters) {
+    ctx.save();
+    ctx.font = `500 11px ${FONT_SANS}`;
+    const anchors = clusters.filter((c) => c.n > 0).map(({ id, centroid: [[wx, wy]] }) => {
+      const name = contName(id), halfW = (ctx.measureText(name).width + 12) / 2;
+      return { id, name, wx, wy, x: wx, y: wy, halfW };
+    });
+    ctx.restore();
+
+    const ry = 0.14, spring = 0.065;
+    for (let step = 0; step < 45; step++) {
+      for (const a of anchors) {
+        a.x += (a.wx - a.x) * spring;
+        a.y += (a.wy - a.y) * spring;
+      }
+      for (let i = 0; i < anchors.length; i++) {
+        const a = anchors[i];
+        for (let j = i + 1; j < anchors.length; j++) {
+          const b = anchors[j];
+          // Allow more room for long names. Convert the label width at the reference viewport into world units.
+          const rx = Math.max(0.28, (a.halfW + b.halfW + 10) * 2.6 / 720 * Math.SQRT2);
+          const dx = (b.x - a.x) / rx, dy = (b.y - a.y) / ry;
+          const distance = Math.hypot(dx, dy);
+          if (distance >= 1) continue;
+          const push = (1 - distance) / 2;
+          const px = distance ? dx / distance * push * rx : 0;
+          const py = distance ? dy / distance * push * ry : push * ry;
+          a.x -= px;
+          a.y -= py;
+          b.x += px;
+          b.y += py;
+        }
       }
     }
-    return placed;
+    return anchors;
   }
   function drawContinentLabels() {
-    if (!S.stats) return;
+    const zoomFade = clamp((2.9 - S.zoom) / 1.3, 0, 1);
+    if (!S.showLabels || (!zoomFade && S.spot < 0)) return;
+    const scale = Math.min(1, Math.min(S.W, S.H) / 720);
     ctx.save();
-    ctx.font = `600 ${S.W < 760 ? 11 : 12}px ${FONT_SANS}`;
+    ctx.font = `500 ${11 * scale}px ${FONT_SANS}`;
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
-    const drawerOpen = !document.body.classList.contains('drawer-closed');
-    const detailOpen = !$('detail').classList.contains('hidden');
-    const key = [S.W, S.H, S.cx, S.cy, S.zoom, S.fromView, S.toView, S.morphT, S.spot, drawerOpen, detailOpen].join('/');
-    if (labelKey !== key) {
-      continentLabels = layoutContinentLabels(drawerOpen, detailOpen);
-      labelKey = key;
-    }
-    const alpha = (id) => (S.zoom > 6 ? 0.3 : 1) * (S.spot >= 0 && S.spot !== id ? 0.3 : 1);
-    for (const { id, x, y, halfW, sx, sy } of continentLabels) {
-      if (x === sx && y === sy) continue;
-      ctx.globalAlpha = alpha(id);
-      ctx.strokeStyle = contCss(id, S.light ? 0.64 : 0.48); ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(clamp(sx, x - halfW + 8, x + halfW - 6), y); ctx.stroke();
-    }
-    for (const { id, name, x, y, halfW } of continentLabels) {
-      ctx.globalAlpha = alpha(id);
-      const dotX = x - halfW + 8;
-      ctx.fillStyle = contCss(id); ctx.beginPath(); ctx.arc(dotX, y, 2.5, 0, 2 * Math.PI); ctx.fill();
-      textHalo(name, dotX + 8, y, S.light ? '#242831' : '#e9edf5',
-        S.light ? 'rgba(243,240,232,.94)' : 'rgba(4,6,10,.9)', 3.5);
+    for (const { id, name, x, y, halfW } of galaxyAnchors) {
+      const [sx, sy] = toScreen(x, y);
+      if (sx < -120 || sx > S.W + 120 || sy < -40 || sy > S.H + 40) continue;
+      ctx.globalAlpha = S.spot === id ? 0.35 + 0.65 * zoomFade : (S.spot >= 0 ? 0.3 : 1) * zoomFade;
+      const dotX = sx - (halfW - 2) * scale;
+      ctx.fillStyle = contCss(id); ctx.beginPath(); ctx.arc(dotX, sy, 2.5 * scale, 0, 2 * Math.PI); ctx.fill();
+      textHalo(name, dotX + 8 * scale, sy, S.light ? 'rgba(28,34,42,.80)' : 'rgba(235,240,248,.78)',
+        S.light ? 'rgba(243,240,232,.65)' : 'rgba(4,6,10,.6)', 2 * scale);
     }
     ctx.restore();
   }
@@ -655,7 +686,7 @@ self.onmessage = async (e) => {
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     const placed = [];
     for (const h of S.hubLabels) {
-      const [sx, sy] = toScreen(...h.coords[0]);
+      const [sx, sy] = foldPointToScreen(h);
       if (sx < 0 || sy < 0 || sx > S.W || sy > S.H) continue;
       const box = [sx - 4, sy - 7, sx + 80, sy + 7];
       if (placed.some((b) => !(box[2] < b[0] || box[0] > b[2] || box[3] < b[1] || box[1] > b[3]))) continue;
@@ -673,7 +704,7 @@ self.onmessage = async (e) => {
   function drawArcs(now) {
     arcHits = [];
     const sel = S.sel; if (!sel) return;
-    const p0 = toScreen(...sel.coords[0]);
+    const p0 = foldPointToScreen(sel);
     const nbs = sel.neighbors || [];
     const sMax = Math.max(1e-6, ...nbs.map((n) => n.s_norm ?? n.spectral_cos ?? 0));
     ctx.save();
@@ -682,7 +713,7 @@ self.onmessage = async (e) => {
     nbs.forEach((nb, k) => {
       const g = REDUCED ? 1 : smoother(clamp((now - S.selT0 - k * 18) / 520, 0, 1));          // §6.4 grow by rank
       if (g <= 0) return;
-      const p1 = toScreen(...nb.coords[0]);
+      const p1 = foldPointToScreen(nb);
       const dx = p1[0] - p0[0], dy = p1[1] - p0[1], L = Math.hypot(dx, dy);
       if (L < 1) return;
       const c = [(p0[0] + p1[0]) / 2 + dy * 0.22, (p0[1] + p1[1]) / 2 - dx * 0.22];          // §6.1 consistent bend
@@ -726,10 +757,25 @@ self.onmessage = async (e) => {
     const { left, right, top, bottom } = S.plot;
     return [left + roleX(degree) * (right - left), bottom - bridge * (bottom - top)];
   }
+  function mixRoleHash(x) {
+    x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
+    x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+    return x ^ (x >>> 16);
+  }
+  function rolePointToScreen(protein) {
+    // Mirror project(1) in VS_POINTS, including undoing the API's rounding of the bridge byte.
+    const [qx, qy] = quantizedFoldPoint(protein.coords[0]);
+    const key = ((qx + 32768) << 16) | (qy + 32768);
+    const h = mixRoleHash(key ^ Math.min(protein.L, 65535));
+    const rx = (h & 0xffff) / 65535, ry = (mixRoleHash(h ^ 0x9e3779b9) & 0xffff) / 65535;
+    const degree = protein.deg_snorm8, bridge = Math.round(protein.bridge_p * 255) / 255;
+    return rolesToScreen(degree === 0 ? rx * 0.45 : degree + (rx - 0.5) * 0.85,
+      bridge === 0 ? ry * 0.014 : clamp(bridge + (ry - 0.5) * 0.012, 0, 1));
+  }
   function drawHover() {
     const h = S.hover;
     if (!h || S.morphT < 1) return;
-    const [sx, sy] = S.toView === 1 ? rolesToScreen(h.deg_snorm8, h.bridge_p) : toScreen(...h.coords[0]);
+    const [sx, sy] = S.toView === 1 ? rolePointToScreen(h) : foldPointToScreen(h);
     const { left, right, top, bottom } = S.toView === 1 ? S.plot : { left: 0, right: S.W, top: 0, bottom: S.H };
     const c = S.light ? 'rgba(30,34,40,' : 'rgba(230,236,245,';
     ctx.strokeStyle = c + '0.12)'; ctx.lineWidth = 1;
@@ -775,9 +821,9 @@ self.onmessage = async (e) => {
     ctx.textAlign = 'center';
     for (const [x0, x1, y0, y1, label, description] of [
       [left, midX, top, midY, 'Rare Cross-Fold Bridges', 'few neighbors, spanning distinct folds'],
-      [midX, right, top, midY, 'Multi-Domain Super-Bridges', 'hubs linking multiple continents'],
+      [midX, right, top, midY, 'Multi-Domain Super-Bridges', 'hubs linking multiple galaxies'],
       [left, midX, midY, bottom, 'Structural Orphans', 'few neighbors, isolated'],
-      [midX, right, midY, bottom, 'Core Fold Hubs', 'large families, single continent'],
+      [midX, right, midY, bottom, 'Core Fold Hubs', 'large families, single galaxy'],
     ]) {
       const x = (x0 + x1) / 2, y = y0 + (y1 - y0) * 0.37, w = x1 - x0 - 12;
       const halo = S.light ? 'rgba(243,240,232,.9)' : 'rgba(4,6,10,.85)';
@@ -793,69 +839,82 @@ self.onmessage = async (e) => {
     ctx.fillStyle = `${ink}0.90)`;
     ctx.fillText('Structural Degree (neighbors)', (left + right) / 2, bottom + 36);
     ctx.translate(left - 44, (top + bottom) / 2); ctx.rotate(-Math.PI / 2);
-    ctx.fillText('Cross-Continent Bridge Score', 0, 0);
+    ctx.fillText('Inter-Galaxy Bridge Score', 0, 0);
     ctx.restore();
   }
-  // Use two label columns so every continent stays readable at any viewport width.
   const network = { data: null, job: null, layout: null, hover: null, selected: null };
-  const networkName = (id) => network.data?.nodes.find((n) => n.id === id)?.short_name || contName(id);
+  const networkName = (id) => S.continents.get(id)?.short_name || network.data?.nodes.find((n) => n.id === id)?.short_name || contName(id);
   function loadContinentNetwork() {
     if (network.data || network.job) return;
     network.job = api('/api/continent_network').then((data) => {
-      network.data = { ...data, edges: data.edges.filter((e) => e.n_tm05 > 0).sort((a, b) => b.n_tm05 - a.n_tm05) };
+      const byStrength = data.edges.filter((e) => e.n_tm05 > 0).sort((a, b) => b.n_tm05 - a.n_tm05);
+      const selected = new Set(byStrength.slice(0, 32));
+      for (const { id } of data.nodes) {
+        for (const edge of byStrength.filter((e) => e.source === id || e.target === id).slice(0, 2)) selected.add(edge);
+      }
+      network.data = { ...data, edges: byStrength.filter((e) => selected.has(e)) };
       S.ovDirty = true;
     }).catch(() => {
-      if (S.toView === 2) setStatusMsg('Continent network unavailable');
+      if (S.toView === 2) setStatusMsg('Galaxy Network unavailable');
     }).finally(() => { network.job = null; S.ovDirty = true; });
   }
   function layoutNetwork() {
-    const drawer = $('drawer'), detail = $('detail');
-    const drawerSpace = document.body.classList.contains('drawer-closed') ? 0 : drawer.offsetWidth + 14;
-    const detailSpace = detail.classList.contains('hidden') ? 0 : detail.offsetWidth + 14;
-    const left = 18 + (S.W - drawerSpace - detailSpace >= 365 ? drawerSpace : 0);
-    const right = S.W - (left > 18 || S.W - detailSpace >= 365 ? detailSpace : 0) - 18;
-    const top = 76, bottom = Math.max(top + 105, S.H - 76);
+    const left = leftInset, right = Math.max(left, S.W - rightInset);
+    const top = 74, bottom = Math.max(top, S.H - 80);
     const key = [left, right, top, bottom].join('/');
     if (network.layout?.key === key) return network.layout;
     const { nodes, edges } = network.data;
-    const sorted = [...nodes].sort((a, b) => a.x - b.x || a.id - b.id);
+    const sorted = [...nodes].sort((a, b) => Math.atan2(b.y, b.x) - Math.atan2(a.y, a.x) || a.id - b.id);
+    const cx = (left + right) / 2, cy = (top + bottom) / 2;
+    const radius = Math.min(0.30 * (right - left), 0.38 * (bottom - top));
     const countMax = Math.max(1, ...nodes.map((n) => n.count));
-    const half = Math.ceil(sorted.length / 2);
-    const row = (bottom - top) / half;
-    const widest = Math.min((right - left) * 0.32, 215);
-    const maxR = Math.min(25, row * 0.39, widest * 0.16);
-    const plotted = [sorted.slice(0, half), sorted.slice(half)].flatMap((side, i) =>
-      side.sort((a, b) => b.y - a.y || a.id - b.id).map((node, j) => ({
-        node, x: i ? right - widest : left + widest, y: top + (j + 0.5) * row,
-        r: Math.max(3, maxR * Math.sqrt(node.count / countMax)), side: i ? 1 : -1,
-      })));
+    const maxR = Math.min(15, radius * 0.14);
+    const size = clamp(radius * 0.085, 9, 12);
+    const font = `500 ${size}px ${FONT_SANS}`;
+    ctx.save();
+    ctx.font = font;
+    const plotted = sorted.map((node, i) => {
+      const angle = 2 * Math.PI * (i + 0.5) / sorted.length;
+      const cos = Math.cos(angle), sin = Math.sin(angle), side = cos >= 0 ? 1 : -1;
+      const x = cx + radius * cos, y = cy + radius * sin;
+      const r = Math.min(maxR, Math.max(2.5, maxR * Math.sqrt(node.count / countMax)));
+      const tx = x + side * Math.max(5, (r + 8) * Math.abs(cos));
+      const ty = clamp(y + (r + 8) * sin, top + size / 2, bottom - size / 2);
+      const available = side > 0 ? right - tx - 8 : tx - left - 8;
+      const name = networkName(node.id);
+      let label = name;
+      if (ctx.measureText(label).width > available) {
+        let end = name.length;
+        while (end > 0 && ctx.measureText(name.slice(0, end).trimEnd() + '…').width > available) end--;
+        label = end > 0 ? name.slice(0, end).trimEnd() + '…' : '';
+      }
+      return { node, x, y, r, side, tx, ty, label, labelWidth: ctx.measureText(label).width };
+    });
+    ctx.restore();
+    for (const side of [-1, 1]) {
+      const labels = plotted.filter((n) => n.side === side && n.label).sort((a, b) => a.ty - b.ty);
+      const gap = Math.min(size + 3, (bottom - top - size) / Math.max(1, labels.length - 1));
+      let y = top + size / 2;
+      for (const n of labels) {
+        n.ty = Math.max(y, n.ty);
+        y = n.ty + gap;
+      }
+      y = bottom - size / 2;
+      for (const n of labels.reverse()) {
+        n.ty = Math.min(y, n.ty);
+        y = n.ty - gap;
+      }
+    }
     const byId = new Map(plotted.map((n) => [n.node.id, n]));
-    const span = right - left - 2 * widest;
     const arcs = edges.map((edge) => {
       const a = byId.get(edge.source), b = byId.get(edge.target);
-      const bend = a.side === b.side ? -a.side * Math.min(span * 0.46, 24 + Math.abs(a.y - b.y) * 0.45)
-        : span * (((edge.source * 13 + edge.target * 7) % 9) / 8 - 0.5) * 0.38;
-      const cy = (a.y + b.y) / 2 + (a.side === b.side ? 0 : ((edge.source + edge.target) % 5 - 2) * row * 0.37);
       const path = new Path2D();
       path.moveTo(a.x, a.y);
-      path.quadraticCurveTo((a.x + b.x) / 2 + bend, cy, b.x, b.y);
-      return { edge, path, strength: Math.log1p(edge.n_tm05) / Math.log1p(edges[0].n_tm05) };
+      path.quadraticCurveTo(0.45 * (a.x + b.x) / 2 + 0.55 * cx, 0.45 * (a.y + b.y) / 2 + 0.55 * cy, b.x, b.y);
+      return { edge, path, a, b, strength: Math.log1p(edge.n_tm05) / Math.log1p(edges[0].n_tm05) };
     });
-    network.layout = { key, plotted, arcs, widest, row };
+    network.layout = { key, plotted, arcs, font, size };
     return network.layout;
-  }
-  function visibleNetworkArcs(arcs) {
-    const node = network.hover?.node;
-    const focused = network.hover?.edge || network.selected;
-    if (node || (S.spot >= 0 && !focused)) {
-      const id = node?.id ?? S.spot;
-      return arcs.filter(({ edge }) => edge.source === id || edge.target === id);
-    }
-    const visible = arcs.slice(0, 40);
-    if (focused && !visible.some(({ edge }) => edge === focused)) {
-      visible.push(arcs.find(({ edge }) => edge === focused));
-    }
-    return visible;
   }
   function drawContinentNetwork() {
     const ink = S.light ? '#1e2228' : '#e9edf5';
@@ -864,23 +923,28 @@ self.onmessage = async (e) => {
     if (!network.data) {
       ctx.fillStyle = muted;
       ctx.textAlign = 'center'; ctx.font = `13px ${FONT_SANS}`;
-      ctx.fillText(network.job ? 'Loading continent network…' : 'Continent network unavailable', S.W / 2, S.H / 2);
+      ctx.fillText(network.job ? 'Loading Galaxy Network…' : 'Galaxy Network unavailable', ...visibleCenter());
       ctx.restore();
       return;
     }
-    const { plotted, arcs, widest, row } = layoutNetwork();
+    const { plotted, arcs, font } = layoutNetwork();
     const focus = network.hover?.edge || (!network.hover?.node && network.selected);
+    const active = network.hover?.node?.id ?? S.spot;
     ctx.lineCap = 'round';
-    for (const { edge, path, strength } of visibleNetworkArcs(arcs).slice().reverse()) {
+    const ordered = [...arcs].reverse().sort((a, b) => Number(a.edge === focus) - Number(b.edge === focus));
+    for (const { edge, path, strength, a, b } of ordered) {
       const hot = edge === focus;
-      const opacity = (focus && !hot ? 0.26 : 1) * (0.12 + 0.49 * strength);
-      ctx.strokeStyle = hot ? (S.light ? '#8a5a00' : '#e9d8a6')
-        : S.light ? `rgba(51,73,88,${opacity})` : `rgba(149,180,207,${opacity})`;
-      ctx.lineWidth = hot ? 3.6 : 0.65 + 2.25 * strength;
+      const incident = active >= 0 && (edge.source === active || edge.target === active);
+      const opacity = (focus || active >= 0) && !hot && !incident ? 0.06 : 0.15 + 0.46 * strength;
+      const blend = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
+      blend.addColorStop(0, contCss(edge.source, opacity));
+      blend.addColorStop(1, contCss(edge.target, opacity));
+      ctx.strokeStyle = hot ? (S.light ? '#8a5a00' : '#e9d8a6') : blend;
+      ctx.lineWidth = hot ? 3.2 : 0.65 + strength * (incident ? 2.6 : 1.65);
       ctx.stroke(path);
     }
-    const active = network.hover?.node?.id ?? S.spot;
-    for (const { node, x, y, r, side } of plotted) {
+    ctx.font = font;
+    for (const { node, x, y, r, side, tx, ty, label } of plotted) {
       const hot = node.id === active || (focus && (focus.source === node.id || focus.target === node.id));
       ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI);
       ctx.fillStyle = contCss(node.id);
@@ -889,25 +953,21 @@ self.onmessage = async (e) => {
       ctx.strokeStyle = hot ? ink : (S.light ? 'rgba(30,34,40,.42)' : 'rgba(243,245,252,.48)');
       ctx.lineWidth = hot ? 2 : 1; ctx.stroke();
       ctx.textAlign = side < 0 ? 'right' : 'left'; ctx.textBaseline = 'middle';
-      const tx = x + side * (r + 8), w = Math.max(18, widest - r - 8);
-      const size = clamp(row * 0.31, 8, 13);
-      ctx.font = `600 ${size}px ${FONT_SANS}`; ctx.fillStyle = ink;
-      ctx.fillText(node.short_name, tx, y - size * 0.5, w);
-      ctx.font = `${Math.max(8, size - 2)}px ${FONT_MONO}`; ctx.fillStyle = muted;
-      ctx.fillText(fixed(node.pct, 1, '%'), tx, y + size * 0.64, w);
+      ctx.fillStyle = hot ? ink : muted;
+      ctx.fillText(label, tx, ty);
     }
     ctx.restore();
   }
   function networkHit(x, y) {
     if (!network.data) return null;
-    const { plotted, arcs, widest, row } = layoutNetwork();
-    const node = plotted.find((n) => Math.hypot(n.x - x, n.y - y) <= Math.max(8, n.r + 3) ||
-      (Math.abs(n.y - y) < Math.min(row / 2, 15) && (x - n.x) * n.side > 0 && Math.abs(x - n.x) <= widest));
+    const { plotted, arcs, size } = layoutNetwork();
+    const node = plotted.find((n) => Math.hypot(n.x - x, n.y - y) <= Math.max(8, n.r + 3)) ||
+      plotted.find((n) => n.label && Math.abs(n.ty - y) <= size / 2 + 1 &&
+        (x - n.tx) * n.side >= -2 && (x - n.tx) * n.side <= n.labelWidth + 2);
     if (node) return node;
-    const visible = visibleNetworkArcs(arcs);
     ctx.save();
-    ctx.lineWidth = 12;
-    const hit = visible.find(({ path }) => ctx.isPointInStroke(path, x * DPR, y * DPR));
+    ctx.lineWidth = 8;
+    const hit = arcs.find(({ path }) => ctx.isPointInStroke(path, x * ov.width / S.W, y * ov.height / S.H));
     ctx.restore();
     return hit || null;
   }
@@ -918,7 +978,7 @@ self.onmessage = async (e) => {
     if (!hit) { hideTip(); return; }
     const { node, edge } = hit;
     tip.innerHTML = node
-      ? `<b>${esc(node.short_name)}</b><br>TM ≥ 0.5 · ${fmt(node.within_tm05)} within · ${fmt(node.cross_tm05)} across continents`
+      ? `<b>${esc(networkName(node.id))}</b><br>${fixed(node.pct, 1, '%')} of proteins · TM ≥ 0.5 · ${fmt(node.within_tm05)} within · ${fmt(node.cross_tm05)} across galaxies`
       : `<b>${esc(networkName(edge.source))} ↔ ${esc(networkName(edge.target))}</b><br>` +
         `${fmt(edge.n_tm05)} same-fold bridges (TM ≥ 0.5) · mean TM ${fixed(edge.mean_tm, 2)}`;
     positionTip(x, y);
@@ -946,7 +1006,8 @@ self.onmessage = async (e) => {
         `<em>${esc(b[side + '_organism'] || '')}</em></button>`;
     };
     const examples = edge.top_bridges.slice(0, 8);
-    $('detail-body').innerHTML = `<div class="continent-guide">
+    $('detail-body').innerHTML = `<div class="galaxy-guide">
+      <div class="muted tiny">Galaxy Bridge</div>
       <h2 id="detail-title">${name(edge.source)} ↔ ${name(edge.target)}</h2>
       <dl class="kv">
         <dt>Same-fold bridges (TM ≥ 0.5)</dt><dd>${fmt(edge.n_tm05)}</dd>
@@ -961,11 +1022,11 @@ self.onmessage = async (e) => {
             <button class="superpose" data-pair="${i}" title="Superpose 3D structures" aria-label="Superpose bridge proteins in 3D">⊕</button>
           </div></li>`).join('')}</ul>` : ''}
     </div>`;
-    $('detail').classList.add('continent-detail');
+    $('detail').classList.add('galaxy-detail');
     $('detail').classList.remove('hidden');
     $('detail').scrollTop = 0;
-    $('detail-close').title = 'Close continent bridge';
-    $('detail-close').setAttribute('aria-label', 'Close continent bridge');
+    $('detail-close').title = 'Close galaxy bridge';
+    $('detail-close').setAttribute('aria-label', 'Close galaxy bridge');
     $('detail-body').querySelectorAll('[data-protein]').forEach((button) => {
       button.onclick = () => selectOnFoldMap(button.dataset.protein);
     });
@@ -993,7 +1054,7 @@ self.onmessage = async (e) => {
       if (!bufs.bridge) return;
       drawPlotAxes();
       if (S.sel?.bridge_p != null) {
-        const [x, y] = rolesToScreen(S.sel.deg_snorm8, S.sel.bridge_p);
+        const [x, y] = rolePointToScreen(S.sel);
         ctx.strokeStyle = S.light ? '#8a5a00' : '#e9d8a6';
         ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, 8, 0, 2 * Math.PI); ctx.stroke();
       }
@@ -1080,8 +1141,8 @@ self.onmessage = async (e) => {
   function setZoom(z, sx, sy) {
     const [wx, wy] = toWorld(sx, sy);
     S.zoom = clamp(z, 0.5, 400);
-    const k = ppu();
-    S.cx = wx - (sx - S.W / 2) / k; S.cy = wy + (sy - S.H / 2) / k;
+    const [vcx, vcy] = visibleCenter(), k = ppu();
+    S.cx = wx - (sx - vcx) / k; S.cy = wy + (sy - vcy) / k;
     S.dirty = true;
   }
   glc.addEventListener('wheel', (e) => {
@@ -1110,13 +1171,17 @@ self.onmessage = async (e) => {
       if (!bufs.bridge) return null;
       const { left, right, top, bottom } = S.plot;
       if (sx < left - pixels || sx > right + pixels || sy < top - pixels || sy > bottom + pixels) return null;
-      const x = clamp((sx - left) / (right - left), 0, 1);
+      let x = clamp((sx - left) / (right - left), 0, 1);
       const y = clamp((bottom - sy) / (bottom - top), 0, 1);
-      const r = pixels / Math.min(right - left, bottom - top);
+      // The API indexes the original degree and bridge bins.
+      const bin = Math.round(Math.expm1(x * Math.log(501)));
+      if (x >= roleX(Math.max(0, bin - 0.425)) && x <= roleX(bin + (bin === 0 ? 0.45 : 0.425))) x = roleX(bin);
+      const r = pixels / Math.min(right - left, bottom - top) + (y <= 0.014 ? 0.014 : 0.006);
       return `/api/pick_roles?x=${x}&y=${y}&r=${r}&${filterQS()}`;
     }
     const [x, y] = toWorld(sx, sy);
-    return `/api/pick?view=0&x=${x}&y=${y}&r=${pixels / ppu()}&${filterQS()}`;
+    const r = Math.max(pixels / ppu(), Math.SQRT2 * S.coordLim / (2 * 32767));
+    return `/api/pick?view=0&x=${x}&y=${y}&r=${r}&${filterQS()}`;
   }
   function hoverAt(sx, sy) {
     if (S.toView === 2) { hoverNetwork(sx, sy); return; }
@@ -1205,7 +1270,14 @@ self.onmessage = async (e) => {
 
   // ---------------------------------------------------------------- selection + detail panel
   let selectionSeq = 0;
-  async function selectProtein(q, fly = true) {
+  function setProteinHash(uniprot, replace = false) {
+    const hash = uniprot ? '#' + encodeURIComponent(uniprot) : '';
+    if (hash === location.hash) return;
+    const url = location.pathname + location.search + hash;
+    if (replace) history.replaceState(history.state, '', url);
+    else history.pushState(history.state, '', url);
+  }
+  async function selectProtein(q, fly = true, fromHash = false) {
     if (S.phyloOpen) return;
     const seq = ++selectionSeq;
     let p;
@@ -1215,16 +1287,25 @@ self.onmessage = async (e) => {
     }
     if (seq !== selectionSeq) return;
     S.sel = p; S.selT0 = performance.now(); network.selected = null;
-    history.replaceState(null, '', '#' + p.uniprot);
+    setProteinHash(p.uniprot, fromHash);
     renderDetail(p);
     if (fly && S.toView === 0) flyTo(...p.coords[0], Math.max(S.zoom, 3.5));
   }
-  function clearSelection() {
+  function clearSelection(fromHash = false) {
     selectionSeq++;
     S.sel = null; S.ovDirty = true; network.selected = null;
     renderContinentGuide();
-    history.replaceState(null, '', location.pathname);
+    if (!fromHash) setProteinHash('');
   }
+  function selectFromHash() {
+    const hash = location.hash.slice(1);
+    setView(0);
+    if (!hash) { clearSelection(true); return; }
+    let protein = hash;
+    try { protein = decodeURIComponent(hash); } catch { /* Use the literal hash. */ }
+    selectProtein(protein, true, true);
+  }
+  window.addEventListener('hashchange', selectFromHash);
   const descLine = ({ title, organism }) => {
     const text = [title, organism].filter(Boolean).join(' · ');
     return { text, html: [title && `<strong>${esc(title)}</strong>`,
@@ -1340,7 +1421,7 @@ self.onmessage = async (e) => {
     const nb = p.neighbors || [];
     const moreLabel = (shown, total, cap) => `Show ${fmt(Math.min(total, cap) - shown)} more (top ${fmt(cap)})`;
     const universe = (S.stats?.n_proteins / 1e6 || 2.026453).toFixed(2) + 'M';
-    const bridgeRole = p.bridge_p === 0 ? 'Fold specialist' : 'Multi-continent';
+    const bridgeRole = p.bridge_p === 0 ? 'Fold specialist' : 'Inter-galaxy';
     const nTm05 = p.n_tm_ge_05 ?? nb.filter((n) => (n.tm_q || 0) >= 0.5).length;
     const quality = p.plddt >= 90 ? 'Very high' : p.plddt >= 70 ? 'Confident' : p.plddt >= 50 ? 'Low' : 'Very low';
     const confidence = p.plddt == null ? '—'
@@ -1352,7 +1433,7 @@ self.onmessage = async (e) => {
       <p class="protein-function hidden" id="protein-function"></p>
       <dl class="kv">
         <dt>Length</dt><dd>${fmt(p.L)} aa</dd>
-        <dt>Continent</dt><dd><button class="continent-pill" title="${esc(contSummary(p.cluster))}">${contDot(p.cluster)} ${esc(contName(p.cluster))}</button></dd>
+        <dt>Galaxy</dt><dd><button class="galaxy-pill" title="${esc(contSummary(p.cluster))}">${contDot(p.cluster)} ${esc(contName(p.cluster))}</button></dd>
         <dt title="${METRIC.plddt}">Confidence (pLDDT)</dt><dd>${confidence}</dd>
         <dt title="${METRIC.neighbors}">Structural neighbors</dt><dd>${fmt(p.deg_snorm8)}</dd>
         <dt title="${METRIC.bridge}">Bridge score</dt><dd title="${METRIC.bridge}">${p.bridge_p == null ? '—' : `${fixed(p.bridge_p, 2)} · ${bridgeRole}`}</dd>
@@ -1378,14 +1459,14 @@ self.onmessage = async (e) => {
       <ol class="neighbor-list" id="nb-list">${nb.map((n) => renderNeighborItem(p, n)).join('')}</ol>
       ${p.has_more ? `<button class="load-more-btn" id="nb-more">${moreLabel(nb.length, p.total_3d_alignments, p.browse_cap)}</button>` : ''}`;
     updateProteinHeader(p);
-    $('detail').classList.remove('hidden', 'continent-detail');
+    $('detail').classList.remove('hidden', 'galaxy-detail');
     $('detail').scrollTop = 0;
     $('detail-close').title = 'Close protein inspector';
     $('detail-close').setAttribute('aria-label', 'Close protein inspector');
-    $('detail-body').querySelector('.continent-pill').onclick = () => spotlightContinent(p.cluster);
+    $('detail-body').querySelector('.galaxy-pill').onclick = () => spotlightContinent(p.cluster);
     $('btn-struct').onclick = () => openStructure(p.uniprot);
     $('btn-ego').onclick = () => openEgo(p);
-    if ($('btn-phylo')) $('btn-phylo').onclick = () => openPhyloProtein(p.uniprot);
+    if ($('btn-phylo')) $('btn-phylo').onclick = () => openProteinPhylo(p.uniprot, S.toView === 0 ? p : null);
     const rows = new Map();
     const bindRow = (row, n) => {
       const description = row.querySelector('.neighbor-description');
@@ -1437,6 +1518,7 @@ self.onmessage = async (e) => {
 
   // ---------------------------------------------------------------- search
   const sIn = $('search'), sRes = $('search-results');
+  const mapSearchPlaceholder = sIn.placeholder;
   let sTimer = 0, sItems = [], sIdx = -1, searchAbort = null;
   function hideSearch() {
     clearTimeout(sTimer); searchAbort?.abort();
@@ -1470,7 +1552,7 @@ self.onmessage = async (e) => {
       const d = descLine(r);
       return `<button type="button" class="item${i === sIdx ? ' sel' : ''}" data-u="${esc(r.uniprot)}">
         <span class="search-top"><b class="mono">${esc(r.uniprot)}</b>
-          <span class="search-continent" title="${esc(contName(r.cluster))}">${contDot(r.cluster)} <span>${esc(contName(r.cluster))}</span></span>
+          <span class="search-galaxy" title="${esc(contName(r.cluster))}">${contDot(r.cluster)} <span>${esc(contName(r.cluster))}</span></span>
           <span class="muted">${fmt(r.L)} aa</span></span>
         <span class="description" title="${esc(d.text)}">${d.html || '<span class="muted">Description unavailable</span>'}</span>
       </button>`;
@@ -1483,7 +1565,7 @@ self.onmessage = async (e) => {
   }
   function pickSearch(u) {
     hideSearch(); sIn.blur();
-    if (u) (S.phyloOpen ? openPhyloProtein(u) : selectProtein(u, true));
+    if (u) (S.toView === 3 ? openProteinPhylo(u) : selectProtein(u, true));
   }
   sIn.addEventListener('keydown', (e) => {
     if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && sItems.length) {
@@ -1495,15 +1577,21 @@ self.onmessage = async (e) => {
   sIn.addEventListener('blur', hideSearch);
 
   // ---------------------------------------------------------------- drawer controls
-  let wantView = 0;
+  let wantView = 0, mapView = 0;
   async function setView(v) {
+    if (v !== 0 && v !== 3) v = 0;
     wantView = v;
     if (v === 3) {
       if (!S.phyloOpen) {
+        mapView = S.toView;
+        S.toView = 3;
+        S.morphT = 1;
         S.phyloOpen = true;
         selectionSeq++;
         clearHover();
-        document.body.classList.add('phylo-view', 'drawer-closed');
+        hideSearch();
+        sIn.placeholder = 'Open a protein in Phylogeny & MSAs';
+        document.body.classList.add('phylo-view');
         $('phylo-workspace').classList.remove('hidden');
         syncButtons('#views', 'view', v);
         initPhyloWorkspace();
@@ -1512,13 +1600,15 @@ self.onmessage = async (e) => {
     }
     if (S.phyloOpen) {
       S.phyloOpen = false;
-      S.fromView = S.toView;
+      S.fromView = S.toView = mapView;
       S.morphT = 1;
       S.dirty = true;
       document.body.classList.remove('phylo-view');
       $('phylo-workspace').classList.add('hidden');
+      hideSearch();
+      sIn.placeholder = mapSearchPlaceholder;
       hideTip();
-      S.ovDirty = true;
+      syncPlotLayout();
     }
     if (v === S.toView) { syncButtons('#views', 'view', v); return; }
     if (v !== 2 && S.morphT < 1) return;
@@ -1671,7 +1761,7 @@ self.onmessage = async (e) => {
       ['Uncharacterized', fixed(s.pct_uncharacterized, 1, '%'), 'Share of sampled proteins named uncharacterized'],
     ];
     $('detail-body').innerHTML = `
-      <div class="continent-guide">
+      <div class="galaxy-guide">
         <h2 id="detail-title">${contDot(cluster.id)} ${esc(contName(cluster.id))}</h2>
         <div class="guide-meta">${c ? `<span class="arch-badge">${esc(c.arch_class)}</span>` : ''}
           <span>${fmt(s.count)} proteins · ${fixed(s.pct, 1, '%')} of universe</span></div>
@@ -1693,11 +1783,11 @@ self.onmessage = async (e) => {
             <span class="landmark-meta mono"><b>${esc(l.uniprot)}</b> · ${fmt(l.L)} aa · <span title="${METRIC.plddt}">pLDDT ${fixed(l.plddt, 1)}</span></span>
           </button>`).join('')}</div>` : ''}
       </div>`;
-    $('detail').classList.add('continent-detail');
+    $('detail').classList.add('galaxy-detail');
     $('detail').classList.remove('hidden');
     $('detail').scrollTop = 0;
-    $('detail-close').title = 'Show all continents';
-    $('detail-close').setAttribute('aria-label', 'Show all continents');
+    $('detail-close').title = 'Show all galaxies';
+    $('detail-close').setAttribute('aria-label', 'Show all galaxies');
     $('detail-body').querySelectorAll('.guide-landmark').forEach((button) => {
       button.onclick = () => selectProtein(button.dataset.u, true);
     });
@@ -1719,9 +1809,10 @@ self.onmessage = async (e) => {
   }
   function renderLegend() {
     const el = $('legend');
+    el.classList.toggle('hidden', S.colorMode === 0);
     const grad = (ramp) => `linear-gradient(90deg, ${[0, 0.25, 0.5, 0.75, 1].map((t) => lin2css(ramp[Math.round(t * 255)])).join(',')})`;
     if (S.colorMode === 0) {
-      el.innerHTML = '<b>Structural continents</b>';
+      el.replaceChildren();
     } else if (S.colorMode === 1) {
       el.innerHTML = `<div><b>Length (aa)</b></div><div class="bar" style="background:${grad(RAMP_LEN)}"></div>
         <div class="ticks mono"><span>30</span><span>${Math.round(Math.sqrt(30 * S.lenMax))}</span><span>${fmt(S.lenMax)}</span></div>`;
@@ -1744,14 +1835,18 @@ self.onmessage = async (e) => {
   }
   function renderBookmarks(j) {
     const groups = {};
-    for (const b of j.bookmarks) (groups[b.group] = groups[b.group] || []).push(b);
+    for (const b of j.bookmarks) {
+      const group = b.group === 'Continent representatives' ? 'Galaxy landmarks' : b.group;
+      const label = group === 'Galaxy landmarks' && /^Continent \d+$/.test(b.label) ? contName(b.cluster) : b.label;
+      (groups[group] ||= []).push({ ...b, label });
+    }
     $('bookmarks').innerHTML = Object.entries(groups).map(([g, items]) => `<div class="grp">${esc(g)}</div>` +
       items.map((b) => `<button class="bm" data-u="${esc(b.uniprot)}" title="${esc(b.label)} · ${esc(b.note)}"><span>${esc(b.label)}</span><span class="note">${esc(b.note)}</span></button>`).join('')).join('');
     $('bookmarks').querySelectorAll('.bm').forEach((el) => { el.onclick = () => selectProtein(el.dataset.u, true); });
   }
   function renderSources() {
     const src = S.stats.sources || {};
-    const label = { coords: 'Map positions', cluster16: 'Continents', deg_snorm8: 'Structural neighbors',
+    const label = { coords: 'Map positions', cluster16: 'Galaxies', deg_snorm8: 'Structural neighbors',
       top32: 'Closest structures', plddt: 'AlphaFold confidence' };
     $('sources').innerHTML = Object.entries(src).map(([k, v]) => `<div><span>${esc(label[k] || k)}</span><span class="${String(v).startsWith('exact') ? 'exact' : ''}" title="${esc(String(v).replace('TM_ms Horn0', 'TM-score').replace('lrLDDT', 'lDDT'))}">${esc(String(v).split(':')[0])}</span></div>`).join('') +
       `<div><span>Graphics</span><span>${S.hdr ? 'High dynamic range' : 'Standard range'}</span></div>` +
@@ -1771,6 +1866,7 @@ self.onmessage = async (e) => {
     $('phylo-theme').setAttribute('aria-label', S.light ? 'Switch to dark theme' : 'Switch to light theme');
     S.dirty = true; S.ovDirty = true; molDirty = true;
     drawEgo();
+    if (S.phyloOpen) phylo.resizeCharts?.();
     if (molOpen && mol.chains.length) recolor();
     try { localStorage.setItem('atlas-theme', S.light ? 'light' : 'dark'); } catch (e) { /* ignore */ }
   }
@@ -1778,15 +1874,23 @@ self.onmessage = async (e) => {
   $('reset-view').onclick = () => { setView(0); flyTo(0, 0, 1); };
   const toggleDrawer = () => {
     if (S.phyloOpen) return;
-    document.body.classList.toggle('drawer-closed'); S.ovDirty = true; syncPlotLayout();
+    document.body.classList.toggle('drawer-closed');
+    syncPlotLayout();
   };
   $('drawer-toggle').onclick = toggleDrawer;
+  $('toggle-labels')?.addEventListener('click', (e) => {
+    S.showLabels = !S.showLabels;
+    e.currentTarget.classList.toggle('active', S.showLabels);
+    e.currentTarget.setAttribute('aria-pressed', S.showLabels);
+    S.ovDirty = true;
+  });
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !$('viewer').classList.contains('hidden')) { closeViewer(); return; }
     if (e.key === 'Escape' && ego.open) { closeEgo(); return; }
     if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
-    if (['1', '2', '3', '4'].includes(e.key)) setView([0, 3, 1, 2][+e.key - 1]);
+    if (e.key === '1') setView(0);
+    else if (e.key === '2') setView(3);
     else if (e.key === 'f' || e.key === 'F') toggleDrawer();
     else if (e.key === 't' || e.key === 'T') toggleTheme();
     else if (e.key === 's' || e.key === 'S') { mol.spin = !mol.spin; }
@@ -1805,6 +1909,7 @@ self.onmessage = async (e) => {
   // ---------------------------------------------------------------- phylogeny workspace
   const PHYLO_FEEDS = [
     ['luca', 'LUCA', 'Candidates for ancestry before bacteria and archaea diverged'],
+    ['crispr', 'CRISPR & Cas', 'Explore structural families and neighborhoods for Cas proteins'],
     ['nesting', 'Transfers', 'Candidate transfers between domains of life'],
     ['invisible_sites', '3D Sites', 'Conserved 3D sites with variable amino acids'],
     ['ultra_stasis', 'Ultra-Stasis', 'Long-term conservation of protein shape'],
@@ -1815,7 +1920,7 @@ self.onmessage = async (e) => {
   const TREE_SOURCES = [['joint_ml', 'Structure + Seq ML'], ['struct_ml', 'Structure ML'], ['struct_dist', '3D Distance']];
   const phylo = {
     kind: 'luca', items: [], query: '', total: 0, next: 0, listRequest: null, familyRequest: null,
-    family: null, context: null, started: false, treeMode: 'phylogram', resizeCharts: null,
+    family: null, context: null, started: false, treeMode: 'phylogram', resizeCharts: null, feedActive: true,
   };
   const phyloNumber = (v, digits = 2) => Number.isFinite(v) ? v.toFixed(digits) : '—';
   const phyloBadges = (values) => [...new Set(values.filter(Boolean))].map((v) =>
@@ -1827,10 +1932,18 @@ self.onmessage = async (e) => {
     const nearest = info.nearest_family;
     const domain = info.architecture?.find((d) => String(d.family_id) === String(info.family_id)) ?? info.architecture?.[0];
     const familyName = info.family_name || domain?.family_name;
-    const description = placed
+    let description = placed
       ? `<strong>${esc(familyName || 'Placed structural domains')}</strong>${info.n_members != null ? ` · ${fmt(info.n_members)} members` : ''}`
       : nearest ? `Structural singleton · closest family: <strong>${esc(nearest.family_name)}</strong> (TM ${phyloNumber(nearest.tm_q)})`
         : esc(info.status_label || 'Structural singleton');
+    if (Number.isInteger(info.n_homologs) && (info.family_id == null || info.n_members < 8)) {
+      description = `${fmt(info.n_homologs)} 3D structural homolog${info.n_homologs === 1 ? '' : 's'}`;
+      if (info.family_id != null && info.n_members != null) {
+        const label = familyName ? familyName.replace(/ (?:core )?family$/i, '') + ' core family' : 'Core family';
+        const attached = info.n_attached != null ? ` + ${fmt(info.n_attached)} attached` : '';
+        description += ` · <strong>${esc(label)}</strong> (${fmt(info.n_members)} core${attached})`;
+      }
+    }
     return `<section class="phylo-bridge">
       <h3>Phylogeny &amp; Family</h3>
       <div>${description}</div>
@@ -1838,7 +1951,7 @@ self.onmessage = async (e) => {
         domain?.p_start != null ? `aa ${fmt(domain.p_start)}–${fmt(domain.p_end)} · TM ${phyloNumber(domain.tm_core)}` : null,
         ...(info.badges || []),
       ])}</div>
-      ${placed || nearest ? `<button id="btn-phylo" class="btn phylo-primary">${placed ? 'View Phylogeny &amp; MSA' : 'Explore nearest family'} →</button>` : ''}
+      <button id="btn-phylo" class="btn phylo-primary">View Phylogeny &amp; MSA →</button>
     </section>`;
   }
   function phyloMessage(message) {
@@ -1874,8 +1987,8 @@ self.onmessage = async (e) => {
     const counts = S.stats?.phylo_stats?.discovery_counts || {};
     $('phylo-feeds').innerHTML = PHYLO_FEEDS.map(([kind, label, title]) =>
       `<button class="phylo-chip" data-kind="${kind}" title="${esc(title)}"
-        aria-pressed="${!phylo.query && kind === phylo.kind}" ${S.stats?.phylo_available ? '' : 'disabled'}>
-        ${label}<span class="mono">${fmt(counts[kind] ?? (kind === 'largest' ? S.stats?.phylo_stats?.n_families : null))}</span>
+        aria-pressed="${phylo.feedActive && !phylo.query && kind === phylo.kind}" ${S.stats?.phylo_available ? '' : 'disabled'}>
+        ${esc(label)}<span class="mono">${fmt(counts[kind] ?? (kind === 'largest' ? S.stats?.phylo_stats?.n_families : null))}</span>
       </button>`).join('');
   }
   function phyloComposition(counts = {}, detailed = false, human = 0) {
@@ -1892,8 +2005,12 @@ self.onmessage = async (e) => {
     </div>`;
   }
   function syncPhyloCards() {
-    $('phylo-families').querySelectorAll('.phylo-family-card').forEach((card) =>
-      card.setAttribute('aria-pressed', card.dataset.family === String(phylo.family?.family_id)));
+    const cards = [...$('phylo-families').querySelectorAll('.phylo-family-card')];
+    const current = cards.find((card) => card.dataset.family === String(phylo.family?.family_id));
+    const active = current ?? (phylo.family?.source === 'neighborhood_3d'
+      ? cards.find((card) => card.dataset.family === String(phylo.context?.summary.family_id))
+      : null);
+    for (const card of cards) card.setAttribute('aria-pressed', card === active);
   }
   async function loadPhyloList(append = false) {
     phylo.listRequest?.abort();
@@ -1929,7 +2046,7 @@ self.onmessage = async (e) => {
       if (request.signal.aborted) return;
       status.textContent = 'Families could not be loaded.';
       more.classList.remove('hidden');
-      if (!phylo.family && !phylo.familyRequest) phyloMessage('Families could not be loaded. Try a discovery feed or search again.');
+      if (!phylo.family && !phylo.familyRequest && !phylo.context) phyloMessage('Families could not be loaded. Try a discovery feed or search again.');
     } finally {
       if (phylo.listRequest === request) {
         phylo.listRequest = null;
@@ -1954,14 +2071,15 @@ self.onmessage = async (e) => {
     if (e.key === 'Escape') { e.target.blur(); return; }
     if (e.key !== 'Enter') return;
     const q = e.target.value.trim();
-    if (q && /^[A-Z0-9]{6,10}$/i.test(q) && /\d/.test(q)) openPhyloProtein(q);
-    else if (!phylo.listRequest && phylo.items.length) loadPhyloFamily(phylo.items[0].family_id);
+    if (q && /^[A-Z0-9]{6,10}$/i.test(q) && /\d/.test(q)) openProteinPhylo(q);
+    else if (!phylo.listRequest && phylo.items.length) selectPhyloCard(phylo.items[0].family_id);
   };
   $('phylo-feeds').onclick = (e) => {
     const chip = e.target.closest('[data-kind]');
     if (!chip) return;
     clearTimeout(phyloSearchTimer);
     phylo.kind = chip.dataset.kind;
+    phylo.feedActive = true;
     phylo.query = $('phylo-search').value = '';
     phylo.next = 0;
     renderPhyloFeeds();
@@ -1969,14 +2087,34 @@ self.onmessage = async (e) => {
   };
   $('phylo-families').onclick = (e) => {
     const card = e.target.closest('[data-family]');
-    if (card) loadPhyloFamily(card.dataset.family);
+    if (card) selectPhyloCard(card.dataset.family);
   };
   $('phylo-more').onclick = () => loadPhyloList(phylo.next > 0 && !phylo.query);
   $('phylo-theme').onclick = toggleTheme;
 
-  function openPhyloProtein(query) {
+  function setPhyloMapChip(protein) {
+    const head = $('phylo-sidebar')?.querySelector('.phylo-sidebar-head');
+    if (!head) return;
+    head.querySelector('.phylo-active-chip')?.remove();
+    if (!protein) return;
+    const chip = document.createElement('div');
+    chip.className = 'phylo-active-chip';
+    const name = protein.title?.match(/\bCas\d+[a-z0-9]*\b/i)?.[0] || protein.gene || protein.title;
+    chip.textContent = `Opened from Fold Map: ${protein.uniprot}${name ? ' · ' + name : ''}`;
+    head.insertBefore(chip, $('phylo-search'));
+  }
+  function openProteinPhylo(query, fromMap = null) {
     setView(3);
+    phylo.feedActive = false;
+    renderPhyloFeeds();
+    setPhyloMapChip(fromMap);
     loadPhyloSelection(`protein/${encodeURIComponent(query)}`, true);
+  }
+  function selectPhyloCard(fid) {
+    phylo.feedActive = true;
+    renderPhyloFeeds();
+    setPhyloMapChip(null);
+    loadPhyloFamily(fid);
   }
   function loadPhyloFamily(fid, context = null, highlight = null) {
     const params = highlight == null ? '' : `?highlight=${encodeURIComponent(highlight)}`;
@@ -1990,8 +2128,16 @@ self.onmessage = async (e) => {
     try {
       const response = await phyloFetch(path, request.signal);
       if (request.signal.aborted) return;
-      phylo.context = protein ? { protein: response.protein, summary: response.phylo } : context;
-      phylo.family = protein ? response.family : response;
+      if (protein) {
+        phylo.context = { protein: response.protein, summary: response.phylo,
+          family: response.family, neighborhood: response.neighborhood };
+        phylo.family = response.default_mode === 'neighborhood' && response.neighborhood
+          ? response.neighborhood : response.family;
+      } else {
+        phylo.context = context;
+        phylo.family = response;
+        if (context) context.family = response;
+      }
       syncPhyloCards();
       renderPhyloFamily();
     } catch (e) {
@@ -2000,6 +2146,52 @@ self.onmessage = async (e) => {
       syncPhyloCards();
       phyloMessage(e.message === '404' ? (protein ? 'Protein not found in the Atlas.' : 'Family not found.')
         : 'Phylogeny data could not be loaded. Try selecting a family again.');
+    } finally {
+      if (phylo.familyRequest === request) phylo.familyRequest = null;
+    }
+  }
+
+  function phyloModeControls(context, active) {
+    if (!context) return '';
+    const { neighborhood, family, summary } = context;
+    const button = (mode, label, f) =>
+      `<button type="button" data-phylo-mode="${mode}" aria-pressed="${mode === active}"
+        class="${mode === active ? 'active' : ''}">${label}${f ? ` (${fmt(f.n_members)})` : ''}</button>`;
+    return `<div class="phylo-mode-bar">
+      <div class="seg small phylo-seg" role="group" aria-label="Protein alignment mode">
+        ${button('neighborhood', '3D Homolog MSA', neighborhood)}
+        ${family ? button('family', summary.family_id != null ? 'Strict Core Family' : 'Closest Structural Family', family) : ''}
+      </div><span class="phylo-mode-status" role="status"></span>
+    </div>`;
+  }
+  async function selectPhyloMode(button, context) {
+    phylo.familyRequest?.abort();
+    const mode = button.dataset.phyloMode;
+    if (context[mode]) {
+      phylo.familyRequest = null;
+      phylo.family = context[mode];
+      syncPhyloCards();
+      if (button.getAttribute('aria-pressed') !== 'true') {
+        renderPhyloFamily();
+        $('phylo-main').querySelector(`[data-phylo-mode="${mode}"]`)?.focus({ preventScroll: true });
+      } else $('phylo-main').querySelector('.phylo-mode-status').textContent = '';
+      return;
+    }
+    const request = new AbortController();
+    phylo.familyRequest = request;
+    const status = $('phylo-main').querySelector('.phylo-mode-status');
+    status.textContent = 'Aligning 3D homologs…';
+    try {
+      const family = await phyloFetch(`neighborhood/${encodeURIComponent(context.protein.uniprot)}`, request.signal);
+      if (request.signal.aborted) return;
+      if (!family) throw new Error('404');
+      context.neighborhood = phylo.family = family;
+      syncPhyloCards();
+      renderPhyloFamily();
+      $('phylo-main').querySelector('[data-phylo-mode="neighborhood"]')?.focus({ preventScroll: true });
+    } catch (e) {
+      if (!request.signal.aborted) status.textContent = e.message === '503'
+        ? '3D neighborhood alignments are unavailable.' : 'Could not load the 3D alignment. Select 3D Homolog MSA to retry.';
     } finally {
       if (phylo.familyRequest === request) phylo.familyRequest = null;
     }
@@ -2034,19 +2226,54 @@ self.onmessage = async (e) => {
   }
   function renderPhyloFamily() {
     const f = phylo.family, ctx = phylo.context, main = $('phylo-main');
+    const neighborhood = f?.source === 'neighborhood_3d';
+    const modes = phyloModeControls(ctx, f && (neighborhood ? 'neighborhood' : 'family'));
+    main.onclick = (e) => {
+      const button = e.target.closest('[data-phylo-mode]');
+      if (button && ctx) selectPhyloMode(button, ctx);
+      const jump = e.target.closest('[data-phylo-jump]');
+      if (jump) {
+        const section = $(jump.dataset.phyloJump);
+        if (section.tagName === 'DETAILS') {
+          section.open = true;
+          const members = $('phylo-members');
+          if (!members.childElementCount) renderPhyloMembers(f, members, f.members);
+        }
+        main.scrollTo({
+          top: main.scrollTop + section.getBoundingClientRect().top - main.getBoundingClientRect().top,
+          behavior: REDUCED ? 'auto' : 'smooth',
+        });
+      }
+    };
     if (!f) {
-      phyloMessage(ctx ? `${ctx.protein.uniprot} · ${ctx.summary.status_label || 'No structural family match is available.'}`
-        : 'Choose a family to explore its tree and alignment.');
+      if (!ctx) {
+        phyloMessage('Choose a family to explore its tree and alignment.');
+        return;
+      }
+      phylo.resizeCharts = null;
+      main.innerHTML = `<header class="phylo-hero">${modes}<h1>${esc(ctx.protein.uniprot)}</h1>
+        <p class="phylo-mode-status">${esc(ctx.summary.status_label || 'No structural family match is available.')}</p></header>`;
       return;
     }
-    const nearest = ctx?.summary.family_id == null ? ctx?.summary.nearest_family : null;
+    const nearest = !neighborhood && ctx?.summary.family_id == null ? ctx?.summary.nearest_family : null;
+    const attached = f.attached_members || [];
     const architecture = ctx && renderPhyloArchitecture(ctx, f.family_id);
     const annotation = (db, hit) => hit ? [db, hit.acc || hit, hit.name].filter(Boolean).join(' · ') : null;
     const annotations = [annotation('Pfam', f.pfam39), annotation('PGAP', f.pgap13)].filter(Boolean);
     if (/novel|dark/i.test(`${f.novelty_tier} ${f.display_name}`)) annotations.push('Novel dark-proteome family');
     main.innerHTML = `<header class="phylo-hero">
-      <div class="phylo-hero-meta"><span class="phylo-badge mono">Family #${esc(f.family_id)}</span><span>${fmt(f.n_members)} members</span></div>
+      <div class="phylo-hero-meta">
+        <span class="phylo-badge mono">${neighborhood ? '3D Structural Neighborhood MSA' : `Family #${esc(f.family_id)}`}</span>
+        <span>${f.n_attached > 0 ? `${fmt(f.n_members)} core · ${fmt(f.n_attached)} attached` : `${fmt(f.n_members)} members`}</span>
+      </div>
       <h1>${esc(f.display_name)}</h1>
+      <nav class="phylo-jump" aria-label="Jump to section">
+        <button type="button" data-phylo-jump="phylo-tree-sec">Tree</button>
+        <button type="button" data-phylo-jump="phylo-msa-sec">MSA &amp; Logo</button>
+        <button type="button" data-phylo-jump="phylo-members-sec">Members</button>
+      </nav>
+      ${modes}
+      ${neighborhood ? '<p class="phylo-source-note">Live 0p 3D structural alignment &amp; Neighbor-Joining phylogeny of the closest structural homologs in AFDB-2M.</p>' : ''}
       <div class="phylo-badges">${phyloBadges([...annotations, ...(f.badges || [])])}</div>
       ${phyloComposition(f.superkingdom_counts, true, f.n_human)}
       ${nearest ? `<div class="phylo-context"><strong>${esc(ctx.protein.uniprot)} · ${esc(ctx.summary.status_label || 'Structural singleton')}.</strong>
@@ -2056,15 +2283,18 @@ self.onmessage = async (e) => {
         <h3>Evolutionary discoveries</h3><div>${f.discovery_notes.map((note) =>
           `<article><h4>${esc(note.title)}</h4><p>${esc(note.detail)}</p></article>`).join('')}</div></section>` : ''}
     </header>
-    <section class="phylo-panel" aria-labelledby="phylo-tree-title">
+    <section id="phylo-tree-sec" class="phylo-panel" aria-labelledby="phylo-tree-title">
       <div class="phylo-panel-head"><h2 id="phylo-tree-title">Phylogenetic tree</h2></div>
       <div id="phylo-tree-panel"></div>
     </section>
-    <section class="phylo-panel" aria-labelledby="phylo-msa-title">
+    <section id="phylo-msa-sec" class="phylo-panel" aria-labelledby="phylo-msa-title">
       <div class="phylo-panel-head"><h2 id="phylo-msa-title">Structural MSA &amp; sequence logo</h2></div>
       <div id="phylo-msa-panel"></div>
     </section>
-    <details class="phylo-panel phylo-members"><summary>Family members <span class="mono">${fmt(f.members.length)}</span></summary><div id="phylo-members"></div></details>`;
+    <details id="phylo-members-sec" class="phylo-panel phylo-members"><summary>${neighborhood ? '3D homologs' : 'Core members'}
+      <span class="mono">(${fmt(f.members.length)})</span></summary><div id="phylo-members"></div></details>
+    ${attached.length ? `<details class="phylo-panel phylo-members"><summary>Attached &amp; multi-domain
+      <span class="mono">(${fmt(f.n_attached ?? attached.length)})</span></summary><div id="phylo-attached"></div></details>` : ''}`;
     main.scrollTop = 0;
     if (architecture) {
       const chooseDomain = (el) => {
@@ -2078,15 +2308,19 @@ self.onmessage = async (e) => {
         };
       });
     }
-    const resizeTree = setupPhyloTree(f, ctx);
-    const resizeMsa = setupPhyloMsa(f);
-    phylo.resizeCharts = () => { resizeTree?.(); resizeMsa?.(); };
-    main.querySelector('.phylo-members').ontoggle = (e) => {
-      if (e.currentTarget.open && !$('phylo-members').childElementCount) renderPhyloMembers(f);
-    };
+    const tree = setupPhyloTree(f, ctx);
+    const resizeMsa = setupPhyloMsa(f, tree?.leafOrder);
+    phylo.resizeCharts = () => { tree?.resize(); resizeMsa?.(); };
+    for (const [id, rows] of [['phylo-members', f.members], ['phylo-attached', attached]]) {
+      const container = $(id);
+      if (!container) continue;
+      container.parentElement.ontoggle = (e) => {
+        if (e.currentTarget.open && !container.childElementCount) renderPhyloMembers(f, container, rows);
+      };
+    }
   }
 
-  function parseNewick(source) {
+  function parseNewick(source, sortChildren = true) {
     let i = 0, root = null, parent = null, expectNode = true;
     const nodes = [], endOfToken = /[(),:;\[\]\s]/;
     function skip() {
@@ -2161,13 +2395,13 @@ self.onmessage = async (e) => {
       const node = nodes[j];
       node.size = node.children.length ? node.children.reduce((sum, child) => sum + child.size, 0) : 1;
       node.height = node.children.reduce((max, child) => Math.max(max, child.height + 1), 0);
-      node.children.sort((a, b) => b.size - a.size);
+      if (sortChildren) node.children.sort((a, b) => b.size - a.size);
     }
     return { root, nodes };
   }
 
   function phyloMemberActions(member, representative, compact = false) {
-    return `<button class="btn" data-action="structure" title="View 3D structure of ${esc(member.uniprot)}">${compact ? '3D' : 'View 3D structure'}</button>
+    return `<button class="btn" data-action="structure" title="View 3D structure of ${esc(member.uniprot)}">${compact ? 'View 3D' : 'View 3D structure'}</button>
       ${representative && representative.uniprot !== member.uniprot
         ? `<button class="btn" data-action="superpose" title="Superpose vs. representative ${esc(representative.uniprot)}">${compact ? 'Superpose' : 'Superpose vs. representative'}</button>` : ''}
       <button class="btn" data-action="map" title="Locate ${esc(member.uniprot)} on Fold Map">${compact ? 'Map' : 'Locate on Fold Map'}</button>
@@ -2187,12 +2421,14 @@ self.onmessage = async (e) => {
   }
   function setupPhyloTree(f, context) {
     const panel = $('phylo-tree-panel');
-    const sources = TREE_SOURCES.filter(([key]) => f.trees?.[key]?.trim());
+    const neighborhood = f.source === 'neighborhood_3d', preferred = f.trees?.default_tree;
+    const sources = neighborhood && f.trees?.[preferred]?.trim()
+      ? [[preferred, 'Neighbor-Joining']] : TREE_SOURCES.filter(([key]) => f.trees?.[key]?.trim());
     if (!sources.length) { panel.innerHTML = '<p class="phylo-empty">No tree is available for this family.</p>'; return; }
     let source = sources.find(([key]) => key === f.trees.default_tree)?.[0] || sources[0][0];
     panel.innerHTML = `<div class="phylo-tree-controls">
-      <div class="seg small phylo-seg" role="group" aria-label="Tree source">${sources.map(([key, name]) =>
-        `<button data-source="${key}">${name}</button>`).join('')}</div>
+      ${sources.length > 1 ? `<div class="seg small phylo-seg" role="group" aria-label="Tree source">${sources.map(([key, name]) =>
+        `<button data-source="${key}">${name}</button>`).join('')}</div>` : ''}
       <div class="seg small phylo-seg" role="group" aria-label="Branch layout">
         <button data-layout="phylogram">Phylogram</button><button data-layout="cladogram">Cladogram</button>
       </div>
@@ -2209,7 +2445,8 @@ self.onmessage = async (e) => {
     }
     const highlighted = f.members.find((m) => f.highlight_dom_id != null && String(m.dom_id) === String(f.highlight_dom_id));
     const core = context?.summary.architecture?.find((d) => String(d.family_id) === String(f.family_id))?.core_uniprot;
-    const highlight = highlighted?.uniprot || core || context?.summary.nearest_family?.via_uniprot;
+    const highlight = neighborhood ? f.aligned_seqs?.find((row) => row.is_query)?.uniprot || highlighted?.uniprot
+      : highlighted?.uniprot || core || context?.summary.nearest_family?.via_uniprot;
     const isHighlighted = (member) => Boolean(highlight && member.uniprot === highlight);
     let leaves = [], selected = null, lastWidth = 0, phylogram = true, treeHasLengths = true;
     function syncControls() {
@@ -2262,7 +2499,20 @@ self.onmessage = async (e) => {
     function drawTree(center = false) {
       let tree;
       try {
-        if (!cache.has(source)) cache.set(source, parseNewick(f.trees[source]));
+        if (!cache.has(source)) {
+          const parsed = parseNewick(f.trees[source], !neighborhood);
+          if (neighborhood && highlight) {
+            // Rotate the clades along the query's lineage so it leads both the tree and alignment.
+            let node = parsed.nodes.find((n) => !n.children.length &&
+              (memberByLabel.get(n.label)?.uniprot || n.label) === highlight);
+            for (; node?.parent; node = node.parent) {
+              const siblings = node.parent.children;
+              siblings.splice(siblings.indexOf(node), 1);
+              siblings.unshift(node);
+            }
+          }
+          cache.set(source, parsed);
+        }
         tree = cache.get(source);
       } catch {
         scroll.innerHTML = '<p class="phylo-empty">This tree could not be read. Try another tree source.</p>';
@@ -2353,7 +2603,7 @@ self.onmessage = async (e) => {
         const unit = (target >= 5 * order ? 5 : target >= 2 * order ? 2 : 1) * order;
         scale.innerHTML = `<svg width="${branchWidth * unit / span + 2}" height="9" aria-hidden="true">
           <path class="phylo-axis" d="M1,1V7H${branchWidth * unit / span + 1}V1" fill="none"/></svg>
-          ${Number(unit.toPrecision(2))} ${source === 'struct_dist' ? 'structural distance' :
+          ${Number(unit.toPrecision(2))} ${neighborhood || source === 'struct_dist' ? 'structural distance' :
             source === 'joint_ml' ? 'substitutions per site (joint model)' : 'structural substitutions per site'} · ${fmt(leaves.length)} tips`;
       } else scale.textContent = `${fmt(leaves.length)} tips · Branching order`;
       if (highlight && !leaves.some((n) => isHighlighted(n.member))) scale.append(' · Selected protein is outside this tree.');
@@ -2377,12 +2627,18 @@ self.onmessage = async (e) => {
       };
     });
     drawTree(true);
-    return () => { if (Math.max(660, scroll.clientWidth) !== lastWidth) drawTree(); };
+    return {
+      leafOrder: leaves.map(({ member }) => member.uniprot),
+      resize: () => { if (Math.max(660, scroll.clientWidth) !== lastWidth) drawTree(); },
+    };
   }
 
-  function renderPhyloMembers(f) {
-    const container = $('phylo-members'), representative = phyloRepresentative(f);
-    const columns = [['title', 'Protein'], ['organism', 'Organism'], ['L', 'Length'], ['plddt', 'pLDDT'], ['loo_anomaly', 'Outlier']];
+  function renderPhyloMembers(f, container, members) {
+    const attached = container.id === 'phylo-attached';
+    const representative = attached ? null : phyloRepresentative(f);
+    const columns = [['title', 'Protein'], ['organism', 'Organism'], ...(attached
+      ? [['p_start', 'Matched domain span'], ['tm_core', 'TM_core']]
+      : [['L', 'Length'], ['plddt', 'pLDDT'], ['loo_anomaly', 'Outlier']])];
     let sort = 'title', direction = 1, ordered = [];
     const collate = new Intl.Collator('en', { numeric: true });
     container.innerHTML = `<div class="phylo-table-scroll"><table><thead><tr>${columns.map(([key, label]) =>
@@ -2390,7 +2646,7 @@ self.onmessage = async (e) => {
       <th scope="col">Actions</th></tr></thead><tbody></tbody></table></div>`;
     function drawRows() {
       const value = (m) => sort === 'title' ? m.title || m.uniprot : m[sort];
-      ordered = [...f.members].sort((a, b) => {
+      ordered = [...members].sort((a, b) => {
         const x = value(a), y = value(b);
         if (x == null || y == null) return Number(x == null) - Number(y == null);
         return direction * (typeof x === 'number' && typeof y === 'number' ? x - y : collate.compare(x, y));
@@ -2403,8 +2659,10 @@ self.onmessage = async (e) => {
       container.querySelector('tbody').innerHTML = ordered.map((m, i) =>
         `<tr data-row="${i}"${f.highlight_dom_id != null && String(m.dom_id) === String(f.highlight_dom_id) ? ' class="phylo-member-highlight"' : ''}>
           <td><b class="mono">${esc(m.uniprot)}</b> ${esc(m.title || '')}</td><td><em>${esc(m.organism || '—')}</em></td>
-          <td class="mono">${fmt(m.L)}</td><td class="mono">${phyloNumber(m.plddt, 1)}</td>
-          <td class="mono">${phyloNumber(m.loo_anomaly)} ${m.is_outlier ? '<span class="phylo-outlier">outlier</span>' : ''}</td>
+          ${attached ? `<td class="mono">${m.p_start != null && m.p_end != null ? `aa ${fmt(m.p_start)}–${fmt(m.p_end)}` : '—'}</td>
+            <td class="mono">${phyloNumber(m.tm_core)}</td>` :
+            `<td class="mono">${fmt(m.L)}</td><td class="mono">${phyloNumber(m.plddt, 1)}</td>
+            <td class="mono">${phyloNumber(m.loo_anomaly)} ${m.is_outlier ? '<span class="phylo-outlier">outlier</span>' : ''}</td>`}
           <td><div class="phylo-actions">${phyloMemberActions(m, representative, true)}</div></td>
         </tr>`).join('');
     }
@@ -2438,7 +2696,7 @@ self.onmessage = async (e) => {
     }
     return a > 0 && pos - position(items[a - 1]) < position(items[a]) - pos ? a - 1 : a;
   }
-  function setupPhyloMsa(f) {
+  function setupPhyloMsa(f, leafOrder = []) {
     const panel = $('phylo-msa-panel'), tracks = f.msa_tracks || {}, logo = f.logo;
     const positions = tracks.positions || [];
     const columns = (logo?.columns || []).filter((c) => Number.isFinite(c.pos)).sort((a, b) => a.pos - b.pos);
@@ -2450,6 +2708,17 @@ self.onmessage = async (e) => {
     // mapping when present and otherwise navigate to the same relative region.
     const approximate = positions.length && columns.length && profileLen !== width && columns.some((c) => c.msa_pos == null);
     const msaPos = (c) => c.msa_pos ?? (approximate ? first + (c.pos - 1) * (last - first) / Math.max(1, profileLen - 1) : c.pos);
+    const order = new Map(leafOrder.map((acc, index) => [acc, index]));
+    const sequences = [...(f.aligned_seqs || [])].sort((a, b) =>
+      Number(Boolean(b.is_query)) - Number(Boolean(a.is_query)) ||
+      (order.get(a.uniprot) ?? leafOrder.length) - (order.get(b.uniprot) ?? leafOrder.length));
+    const querySeq = sequences.find((row) => row.is_query)?.seq;
+    const consensus = sequences.length ? columns.map((c) => {
+      const aas = c.aas || c.top_aas || [];
+      return aas.reduce((best, aa) => aa[1] > (best?.[1] ?? 0) ? aa : best, null)?.[0];
+    }) : [];
+    const sequencePos = sequences.length ? columns.map((c) => Math.round(msaPos(c)) - first) : [];
+    const logoWidth = columns.length * LOGO_COL_WIDTH;
     const markers = (tracks.invisible_sites || []).map((site) => typeof site === 'number'
       ? { pos: site } : { ...site, pos: site.pos ?? site.col, cc: site.cc ?? site.Cc }).filter((site) => Number.isFinite(site.pos));
     const losses = (tracks.core_loss_cols || []).map((site) => typeof site === 'number' ? site : site.pos ?? site.col)
@@ -2469,18 +2738,32 @@ self.onmessage = async (e) => {
       <div id="phylo-profile-readout" class="phylo-readout mono" aria-live="off"></div>` : '<p class="phylo-empty">No alignment tracks are available.</p>'}
       </section>
       <section class="phylo-logo-section">
-        <div class="phylo-subhead"><h3>Core sequence logo</h3>
+        <div class="phylo-subhead"><h3>${f.source === 'neighborhood_3d' ? 'Sequence logo' : 'Core sequence logo'}</h3>
           <span class="mono">${columns.length ? `${fmt(logo.profile_len || columns.length)} positions · 0–4.32 bits` : ''}</span></div>
         ${columns.length ? `<div class="phylo-logo-legend">
           <span class="phylo-heat-key"><i></i>3D conservation</span>
           ${AA_CHEMISTRY.map(([letters, name], i) => `<span class="phylo-aa-${i}" title="${letters}"><i></i>${name}</span>`).join('')}
         </div>
-        <div id="phylo-logo-scroll" tabindex="0" role="region" aria-label="Sequence logo. Scroll horizontally or use arrow keys to inspect residues.">
-          <div id="phylo-logo-track" style="width:${columns.length * LOGO_COL_WIDTH}px"><svg id="phylo-logo-svg" height="128" aria-hidden="true"></svg></div>
+        <div id="phylo-logo-scroll" class="${sequences.length ? 'phylo-has-sequences' : ''}" tabindex="0" role="region"
+          aria-label="Sequence logo${sequences.length ? ' and aligned sequences' : ''}. Scroll horizontally or use arrow keys to inspect residues.">
+          <div class="phylo-logo-content" style="--phylo-logo-width:${logoWidth}px">
+            ${sequences.length ? '<div class="phylo-logo-gutter" aria-hidden="true"></div>' : ''}
+            <div id="phylo-logo-track"><svg id="phylo-logo-svg" height="128" aria-hidden="true"></svg></div>
+            ${sequences.length ? `<h4 class="phylo-aligned-heading">Aligned Sequences</h4>
+              <div class="phylo-aligned-rows">
+                <canvas id="phylo-aligned-canvas" aria-hidden="true"></canvas>
+                ${sequences.map((row) => `<div class="phylo-seq-row${row.is_query ? ' phylo-seq-query' : ''}">
+                  <div class="phylo-seq-label mono" title="${esc([row.uniprot, row.title, row.organism, row.is_query ? 'Query' : null].filter(Boolean).join(' · '))}">
+                    <b>${esc(row.uniprot)}</b><span class="phylo-tm">TM ${phyloNumber(row.tm_q)}</span>
+                  </div></div>`).join('')}
+              </div>` : ''}
+          </div>
         </div>
         <div id="phylo-logo-readout" class="phylo-readout mono" aria-live="off"></div>` : '<p class="phylo-empty">No sequence logo is available for this family.</p>'}
       </section>`;
     const profile = $('phylo-profile-svg'), logoScroll = $('phylo-logo-scroll'), logoSvg = $('phylo-logo-svg');
+    const sequenceCanvas = $('phylo-aligned-canvas'), sequenceCtx = sequenceCanvas?.getContext('2d');
+    const gutter = panel.querySelector('.phylo-logo-gutter');
     const profileReadout = $('phylo-profile-readout'), logoReadout = $('phylo-logo-readout');
     const overviewPrompt = columns.length
       ? `Select an alignment column to move the logo${approximate ? ' to the corresponding approximate region' : ''}.`
@@ -2489,6 +2772,7 @@ self.onmessage = async (e) => {
     const logoPrompt = 'Hover or use arrow keys to inspect amino-acid frequencies.';
     const profileMove = (pos) => nearestColumn(positions, pos, (p) => p);
     let activeProfile = -1, logoIndex = -1, markedLogo = -1, chartWidth = 0, logoStart = -1, logoEnd = -1;
+    let logoFrame = 0, logoTheme = S.light;
     let shownSite = null, crosshair = null, crossDot = null;
     const plot = { left: 32, right: 24, top: 10, bottom: 88 };
     const cx = (pos) => plot.left + (pos - first) / (last - first) * (chartWidth - plot.left - plot.right);
@@ -2556,7 +2840,7 @@ self.onmessage = async (e) => {
         ${losses.map((pos) => `<path d="M${cx(pos)},${plot.bottom}v5" class="phylo-core-loss"/>`).join('')}
         ${markers.map((site, i) => {
           const y = cy(site.cc ?? tracks.cc?.[profileMove(site.pos)] ?? 1, 1, ccMin), x = cx(site.pos);
-          return `<path data-site="${i}" class="phylo-site" d="M${x},${y - 5}l5,5 -5,5 -5,-5z"><title>Sequence-invisible site · column ${fmt(site.pos)}</title></path>`;
+          return `<path data-site="${i}" class="phylo-site" d="M${x},${y - 3.5}l3.5,3.5 -3.5,3.5 -3.5,-3.5z"><title>Sequence-invisible site · column ${fmt(site.pos)}</title></path>`;
         }).join('')}
         <path class="phylo-crosshair" visibility="hidden"/><circle class="phylo-crossdot" r="3" visibility="hidden"/>
         ${axisCols.map((pos) => `<text x="${cx(pos)}" y="109" text-anchor="middle">${fmt(pos)}</text>`).join('')}`;
@@ -2568,7 +2852,7 @@ self.onmessage = async (e) => {
       if (!logoScroll || idx < 0) return;
       markedLogo = idx;
       updateLogoReadout(idx);
-      if (scroll) logoScroll.scrollTo({ left: (idx + 0.5) * LOGO_COL_WIDTH - logoScroll.clientWidth / 2,
+      if (scroll) logoScroll.scrollTo({ left: (idx + 0.5) * LOGO_COL_WIDTH - (logoScroll.clientWidth - (gutter?.offsetWidth || 0)) / 2,
         behavior: REDUCED ? 'auto' : 'smooth' });
       drawLogo(true);
     }
@@ -2612,12 +2896,50 @@ self.onmessage = async (e) => {
       logoReadout.textContent = [label, residues].filter(Boolean).join(' · ');
       return `<b>${esc(label)}</b>${residues ? `<br>${esc(residues)}` : ''}`;
     }
+    function drawSequences(start, end) {
+      if (!sequenceCtx) return;
+      const rows = sequenceCanvas.parentElement;
+      const rowHeight = rows.clientHeight / sequences.length;
+      const css = getComputedStyle(rows);
+      const muted = css.getPropertyValue('--phylo-ink').trim();
+      const colors = AA_CHEMISTRY.map((_, i) => css.getPropertyValue(`--phylo-aa-${i}`).trim());
+      const dpr = window.devicePixelRatio || 1;
+      const w = (end - start) * LOGO_COL_WIDTH, h = rows.clientHeight;
+      sequenceCanvas.width = Math.ceil(w * dpr);
+      sequenceCanvas.height = Math.ceil(h * dpr);
+      Object.assign(sequenceCanvas.style, { left: `${start * LOGO_COL_WIDTH}px`, width: `${w}px`, height: `${h}px` });
+      sequenceCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      sequenceCtx.font = `600 11px ${FONT_MONO}`;
+      sequenceCtx.textAlign = 'center';
+      sequenceCtx.textBaseline = 'middle';
+      if (markedLogo >= start && markedLogo < end) {
+        sequenceCtx.globalAlpha = 0.17;
+        sequenceCtx.fillStyle = css.getPropertyValue('--accent').trim();
+        sequenceCtx.fillRect((markedLogo - start) * LOGO_COL_WIDTH, 0, LOGO_COL_WIDTH, h);
+      }
+      sequences.forEach((row, i) => {
+        for (let j = start; j < end; j++) {
+          const pos = sequencePos[j], aa = row.seq[pos];
+          const gap = !aa || aa === '-' || aa === '.' || aa === '·';
+          const match = row.is_query || aa === querySeq?.[pos] || aa === consensus[j];
+          sequenceCtx.fillStyle = (match && colors[AA_GROUP.get(aa)]) || muted;
+          sequenceCtx.globalAlpha = gap ? 0.45 : 1;
+          sequenceCtx.fillText(gap ? '·' : aa, (j - start + 0.5) * LOGO_COL_WIDTH, (i + 0.5) * rowHeight);
+        }
+      });
+    }
     function drawLogo(force = false) {
       if (!logoScroll) return;
-      const start = Math.max(0, Math.floor(logoScroll.scrollLeft / LOGO_COL_WIDTH) - 2);
-      const end = Math.min(columns.length, Math.ceil((logoScroll.scrollLeft + logoScroll.clientWidth) / LOGO_COL_WIDTH) + 2);
-      if (!force && start === logoStart && end === logoEnd) return;
+      // Keep a small buffer around the visible columns so smooth scrolling reuses the rendered rows.
+      const chunk = sequenceCtx ? 12 : 1;
+      const chunkWidth = chunk * LOGO_COL_WIDTH;
+      const viewportWidth = logoScroll.clientWidth - (gutter?.offsetWidth || 0);
+      if (viewportWidth <= 0) return;
+      const start = Math.max(0, Math.floor(logoScroll.scrollLeft / chunkWidth) * chunk - chunk);
+      const end = Math.min(columns.length, Math.ceil((logoScroll.scrollLeft + viewportWidth) / chunkWidth) * chunk + chunk);
+      if (!force && start === logoStart && end === logoEnd && logoTheme === S.light) return;
       logoStart = start; logoEnd = end;
+      logoTheme = S.light;
       logoSvg.style.left = `${start * LOGO_COL_WIDTH}px`;
       logoSvg.setAttribute('width', (end - start) * LOGO_COL_WIDTH);
       logoSvg.innerHTML = columns.slice(start, end).map((c, i) => {
@@ -2640,14 +2962,22 @@ self.onmessage = async (e) => {
           <path d="M${x + 8},109v${c.pos % 10 === 0 ? 6 : 3}" class="phylo-axis"/>
           ${c.pos % 10 === 0 || start + i === 0 ? `<text class="phylo-logo-tick" x="${x + 8}" y="126">${c.pos}</text>` : ''}`;
       }).join('');
+      drawSequences(start, end);
     }
     if (logoScroll) {
       logoReadout.textContent = logoPrompt;
-      logoScroll.onscroll = () => { drawLogo(); hideTip(); };
+      logoScroll.onscroll = () => {
+        if (logoFrame) return;
+        logoFrame = requestAnimationFrame(() => {
+          logoFrame = 0;
+          if (logoScroll.isConnected) { drawLogo(); hideTip(); }
+        });
+      };
       logoScroll.onpointermove = (e) => {
         const { left } = logoScroll.getBoundingClientRect();
-        const index = Math.floor((e.clientX - left + logoScroll.scrollLeft) / LOGO_COL_WIDTH);
-        if (index < 0 || index >= columns.length) { hideTip(); return; }
+        const x = e.clientX - left - logoScroll.clientLeft - (gutter?.offsetWidth || 0);
+        const index = Math.floor((x + logoScroll.scrollLeft) / LOGO_COL_WIDTH);
+        if (x < 0 || index < 0 || index >= columns.length) { hideTip(); return; }
         if (index !== logoIndex || tip.classList.contains('hidden')) tip.innerHTML = updateLogoReadout(index);
         positionTip(e.clientX, e.clientY);
       };
@@ -3215,7 +3545,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
       return { id, n, centroid: [[x, y]] };
     }) };
     S.continents = new Map((st.continents || []).map((c) => [c.id, c]));
-    labelKey = '';
+    galaxyAnchors = layoutGalaxyAnchors(S.stats.clusters);
     S.nTotal = S.nTotal || st.n_proteins; S.lenMax = st.length.max;
     if (!S.n) S.plddtAvail = st.plddt_status === 'ready';
     const n3d = st.total_3d_alignments;
@@ -3232,12 +3562,15 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     renderClusters(); renderLegend(); renderSources(); syncPlddtControls();
     if (S.phyloOpen) initPhyloWorkspace();
     if (!S.sel && !network.selected && S.spot >= 0) renderContinentGuide();
-    S.ovDirty = true;
+    network.layout = null; S.ovDirty = true;
   }
   const loadFull = (sig, onProg) => loader(withSig('/api/points/full_v2', sig), onProg);
   const refreshBookmarks = () => api('/api/bookmarks').then(renderBookmarks).catch(() => {});
   function restoreRoles() {
-    if (S.toView === 1) ensureRoles().catch(() => setView(0));
+    if ((S.phyloOpen ? mapView : S.toView) === 1) ensureRoles().catch(() => {
+      if (S.phyloOpen) mapView = 0;
+      else if (S.toView === 1) setView(0);
+    });
   }
   async function boot() {
     try { if (localStorage.getItem('atlas-theme') === 'light') toggleTheme(); } catch (e) { /* ignore */ }
@@ -3246,6 +3579,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     const prevP = fetchBuf(withSig('/api/points/preview_v2', SIG0), (f) => { bar.style.width = (8 * f) + '%'; });
     const statsP = api(STATS_URL);
     resize();
+    renderLegend();
     requestAnimationFrame(frame);
     statsP.then((st) => { S.timing.stats = performance.now() - T0; applyStats(st); bindSliders(); }).catch(() => {});
     fullJob = (async () => {
@@ -3253,7 +3587,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
       await uploadPoints(prev); syncPlddtControls();
       S.timing.preview = performance.now() - T0; S.timing.previewDecode = prev.decodeMs;
       refreshBookmarks();
-      if (location.hash.length > 1) selectProtein(location.hash.slice(1), true);
+      if (location.hash.length > 1 && S.toView === 0 && !S.sel) selectFromHash();
       const st = await statsP;
       const full = await loadFull(st.content_sig, (f) => { bar.style.width = (8 + 92 * f) + '%'; });
       const tUp = performance.now();
