@@ -188,6 +188,7 @@ def test_static_head_metadata_json_ld_and_noscript():
     assert source["codeRepository"] == "https://github.com/ronboger/0p-atlas"
     assert source["programmingLanguage"] == ["Python", "JavaScript", "C", "C++"]
     assert dataset["@id"] == "https://atlas.0psearch.com/#dataset"
+    assert len(dataset["description"]) >= 50
     assert dataset["url"] == "https://doi.org/10.5281/zenodo.25535517"
     assert dataset["sameAs"] == dataset["url"]
     assert paper["headline"] == "A zero-parameter biophysical model outperforms learned protein structural alignments"
@@ -196,7 +197,10 @@ def test_static_head_metadata_json_ld_and_noscript():
     assert paper["datePublished"] == "2026-12-07"
     assert paper["publisher"] == {"@type": "Organization", "name": "bioRxiv"}
 
-    noscript = re.search(r"<noscript>(.*?)</noscript>", html, re.S).group(1)
+    assert "<noscript>\n<style>" in html
+    assert "overflow: auto" in html
+    noscript = re.findall(r"<noscript>(.*?)</noscript>", html, re.S)[-1]
+    assert 'class="noscript-fallback"' in noscript
     assert "2,026,453 AlphaFold DB cluster representatives" in noscript
     assert "78,847 strict full-length structural families" in noscript
     for url in (
@@ -243,20 +247,40 @@ def test_index_route_rewrites_url_cache_busts_and_supports_head(client):
     with patch.dict(os.environ, {
         "ATLAS_PUBLIC_URL": "https://atlas.example.org/",
         "ATLAS_CF_ANALYTICS_TOKEN": token,
+        "ATLAS_WORKBENCH_URL": "https://atlas.0psearch.com/workbench",
     }):
         r = client.get("/", headers={"Accept-Encoding": "identity"})
         assert r.status_code == 200
         html = r.text
         assert '<link rel="canonical" href="https://atlas.example.org/">' in html
+        assert '<meta name="atlas-workbench" content="https://atlas.0psearch.com/workbench">' in html
         og_hash = S.asset_hash("og-preview.png")
         assert html.count(f"https://atlas.example.org/static/og-preview.png?v={og_hash}") == 2
-        assert f'data-cf-beacon=\'{{"token": "{token}"}}\'></script>\n</head>' in html
+        beacon = (
+            '<script defer src="https://static.cloudflareinsights.com/beacon.min.js" '
+            f'data-cf-beacon=\'{{"token": "{token}"}}\'></script>'
+        )
+        assert beacon in html.split("</head>", 1)[0]
         head = client.head("/", headers={"Accept-Encoding": "identity"})
         assert head.status_code == 200 and head.content == b""
         assert head.headers["cache-control"] == "no-cache"
+        assert head.headers["content-length"] == r.headers["content-length"]
+
+        rgz = client.get("/", headers={"Accept-Encoding": "gzip"})
+        hgz = client.head("/", headers={"Accept-Encoding": "gzip"})
+        assert rgz.headers["content-encoding"] == "gzip"
+        assert hgz.headers["content-encoding"] == "gzip"
+        assert hgz.headers["content-length"] == rgz.headers["content-length"]
+        assert hgz.content == b""
 
     with patch.dict(os.environ, {"ATLAS_CF_ANALYTICS_TOKEN": '"><script>alert(1)</script>'}):
         assert "cloudflareinsights" not in client.get("/", headers={"Accept-Encoding": "identity"}).text
+
+    with patch.object(S, "optional_asset_hash", return_value=None):
+        no_og = client.get("/", headers={"Accept-Encoding": "identity"})
+        assert no_og.status_code == 200
+        assert "og:image" not in no_og.text
+        assert "twitter:image" not in no_og.text
 
 
 @pytest.mark.parametrize(
@@ -275,7 +299,8 @@ def test_crawler_and_root_asset_routes_get_head_etag(client, path, content_type)
     assert r.status_code == 200
     assert r.headers["content-type"] == content_type
     assert r.headers["cache-control"] == "public, max-age=86400"
-    assert re.fullmatch(r'"[0-9a-f]{8}"', r.headers["etag"])
+    assert re.fullmatch(r'W/"[0-9a-f]{8}"', r.headers["etag"])
+    assert "accept-encoding" in r.headers.get("vary", "").lower()
     assert int(r.headers["content-length"]) == len(r.content) > 0
 
     head = client.head(path, headers={"Accept-Encoding": "identity"})
@@ -284,21 +309,34 @@ def test_crawler_and_root_asset_routes_get_head_etag(client, path, content_type)
     assert head.headers["cache-control"] == "public, max-age=86400"
     assert head.headers["etag"] == r.headers["etag"]
     assert head.headers["content-length"] == r.headers["content-length"]
+    assert "accept-encoding" in head.headers.get("vary", "").lower()
+
+    rgz = client.get(path, headers={"Accept-Encoding": "gzip"})
+    hgz = client.head(path, headers={"Accept-Encoding": "gzip"})
+    assert rgz.status_code == 200 and hgz.status_code == 200 and hgz.content == b""
+    assert hgz.headers.get("content-encoding") == rgz.headers.get("content-encoding")
+    assert hgz.headers["content-length"] == rgz.headers["content-length"]
+    assert hgz.headers["etag"] == rgz.headers["etag"] == r.headers["etag"]
 
     r304 = client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": r.headers["etag"]})
     assert r304.status_code == 304 and r304.content == b""
-    weak = client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": f"W/{r.headers['etag']}"})
-    assert weak.status_code == 304
+    assert "accept-encoding" in r304.headers.get("vary", "").lower()
+    strong_inm = r.headers["etag"].removeprefix("W/")
+    strong = client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": strong_inm})
+    assert strong.status_code == 304
+    assert "accept-encoding" in strong.headers.get("vary", "").lower()
 
 
 def test_healthz_get_head_and_excluded_from_usage(client):
     S.USAGE_STATS.reset()
-    r = client.get("/healthz")
+    r = client.get("/healthz", headers={"Accept-Encoding": "identity"})
     assert r.status_code == 200 and r.json() == {"ok": True}
     assert r.headers["cache-control"] == "no-store"
     assert r.headers["x-robots-tag"] == "noindex, nofollow"
-    head = client.head("/healthz")
+    head = client.head("/healthz", headers={"Accept-Encoding": "identity"})
     assert head.status_code == 200 and head.content == b""
+    assert head.headers["content-type"] == r.headers["content-type"]
+    assert head.headers["content-length"] == r.headers["content-length"]
     assert S.USAGE_STATS.snapshot()["api_requests"] == 0
 
 
@@ -314,42 +352,73 @@ def test_security_and_crawler_headers_on_public_and_private_responses(client):
     assert api.headers["referrer-policy"] == "strict-origin-when-cross-origin"
     assert api.headers["x-robots-tag"] == "noindex, nofollow"
 
+    usage_tok = "u" * 32
     protected = FastAPI()
     protected.mount("/", S.app)
-    with patch.dict(os.environ, {"ATLAS_PASSWORD": "secret-password", "ATLAS_STATS_TOKEN": "usage-token"}):
+    with patch.dict(os.environ, {"ATLAS_PASSWORD": "secret-password", "ATLAS_STATS_TOKEN": usage_tok}):
         S.configure_private_auth(protected)
         pc = make_client(protected)
         denied = pc.get("/")
         assert denied.status_code == 401
         assert denied.headers["x-robots-tag"] == "noindex, nofollow"
+        denied_head = pc.head("/")
+        assert denied_head.status_code == 401 and denied_head.content == b""
         authed = pc.get("/", auth=("reader", "secret-password"), headers={"Accept-Encoding": "identity"})
         assert authed.status_code == 200
         assert authed.headers["x-robots-tag"] == "noindex, nofollow"
         assert "authorization" in authed.headers["vary"].lower()
-        usage = pc.get("/api/usage?token=usage-token", auth=("reader", "secret-password"))
-        assert usage.status_code == 200
-        assert usage.headers["cache-control"] == "no-store"
+        usage_hdr = pc.get(
+            "/api/usage",
+            auth=("reader", "secret-password"),
+            headers={"X-Atlas-Stats-Token": usage_tok},
+        )
+        assert usage_hdr.status_code == 200
+        assert usage_hdr.headers["cache-control"] == "no-store"
+        assert usage_hdr.headers["referrer-policy"] == "no-referrer"
+        usage_q = pc.get(f"/api/usage?token={usage_tok}", auth=("reader", "secret-password"))
+        assert usage_q.status_code == 200
 
 
 def test_api_usage_token_gate_and_snapshot_contract(client):
-    with patch.dict(os.environ, {"ATLAS_STATS_TOKEN": ""}):
-        missing = client.get("/api/usage")
-        assert missing.status_code == 404
-        assert missing.headers["cache-control"] == "no-store"
-        assert missing.headers["x-robots-tag"] == "noindex, nofollow"
+    usage_tok = "t" * 32
+    for disabled in ("", "short-token", "a" * 31, "x" * 16 + " " + "y" * 16):
+        with patch.dict(os.environ, {"ATLAS_STATS_TOKEN": disabled}):
+            missing = client.get("/api/usage")
+            assert missing.status_code == 404
+            assert missing.headers["cache-control"] == "no-store"
+            assert missing.headers["x-robots-tag"] == "noindex, nofollow"
+            assert missing.headers["referrer-policy"] == "no-referrer"
 
-    with patch.dict(os.environ, {"ATLAS_STATS_TOKEN": "usage-token"}):
+    with patch.dict(os.environ, {"ATLAS_STATS_TOKEN": usage_tok}):
         assert client.get("/api/usage").status_code == 401
         assert client.get("/api/usage", headers={"Authorization": "Bearer wrong"}).status_code == 401
-        assert client.get("/api/usage?token=wrong").status_code == 401
-        bearer = client.get("/api/usage", headers={"Authorization": "Bearer usage-token"})
+        assert client.get("/api/usage", headers={"X-Atlas-Stats-Token": "wrong"}).status_code == 401
+        # Public deployments reject query-string tokens and do not redirect /api/usage/.
+        assert client.get(f"/api/usage?token={usage_tok}").status_code == 401
+        slash = client.get(f"/api/usage/?token={usage_tok}", follow_redirects=False)
+        assert slash.status_code == 401
+        assert slash.headers["cache-control"] == "no-store"
+        assert slash.headers["referrer-policy"] == "no-referrer"
+        slash_ok = client.get("/api/usage/", headers={"Authorization": f"Bearer {usage_tok}"}, follow_redirects=False)
+        assert slash_ok.status_code == 200
+        assert slash_ok.headers["cache-control"] == "no-store"
+
+        bearer = client.get("/api/usage", headers={"Authorization": f"Bearer {usage_tok}", "Accept-Encoding": "identity"})
         assert bearer.status_code == 200
         assert bearer.headers["cache-control"] == "no-store"
         assert bearer.headers["x-robots-tag"] == "noindex, nofollow"
+        assert bearer.headers["referrer-policy"] == "no-referrer"
         snap = bearer.json()
-        assert client.get("/api/usage?token=usage-token").status_code == 200
-        head = client.head("/api/usage?token=usage-token")
-        assert head.status_code == 200 and head.content == b""
+        by_header = client.get("/api/usage", headers={"X-Atlas-Stats-Token": usage_tok})
+        assert by_header.status_code == 200
+        head_id = client.head("/api/usage", headers={"Authorization": f"Bearer {usage_tok}", "Accept-Encoding": "identity"})
+        assert head_id.status_code == 200 and head_id.content == b""
+        assert head_id.headers["content-length"] == bearer.headers["content-length"]
+        get_gz = client.get("/api/usage", headers={"Authorization": f"Bearer {usage_tok}", "Accept-Encoding": "gzip"})
+        head_gz = client.head("/api/usage", headers={"Authorization": f"Bearer {usage_tok}", "Accept-Encoding": "gzip"})
+        assert head_gz.status_code == 200 and head_gz.content == b""
+        assert head_gz.headers.get("content-encoding") == get_gz.headers.get("content-encoding")
+        assert head_gz.headers["content-length"] == get_gz.headers["content-length"]
 
     assert set(snap) == {
         "started_at", "uptime_s", "page_views", "api_requests", "errors_4xx", "errors_5xx",
@@ -363,14 +432,16 @@ def test_api_usage_token_gate_and_snapshot_contract(client):
         assert set(row["latency"]) == {"n", "p50_ms", "p95_ms", "max_ms"}
 
     with patch.dict(os.environ, {
-        "ATLAS_STATS_TOKEN": "usage-token",
+        "ATLAS_STATS_TOKEN": usage_tok,
         "ATLAS_CF_ANALYTICS_TOKEN": "d" * 32,
     }):
-        assert client.get("/api/usage?token=usage-token").json()["cf_analytics_enabled"] is True
+        r_cf = client.get("/api/usage", headers={"Authorization": f"Bearer {usage_tok}"})
+        assert r_cf.json()["cf_analytics_enabled"] is True
 
     S.USAGE_STATS.reset()
-    with patch.dict(os.environ, {"ATLAS_STATS_TOKEN": "usage-token"}):
-        assert client.get("/api/usage?token=usage-token").status_code == 200
+    with patch.dict(os.environ, {"ATLAS_STATS_TOKEN": usage_tok}):
+        assert client.get("/api/usage", headers={"Authorization": f"Bearer {usage_tok}"}).status_code == 200
+        assert client.get("/api/usage/", headers={"Authorization": f"Bearer {usage_tok}"}).status_code == 200
     assert S.USAGE_STATS.snapshot()["api_requests"] == 0
 
 
@@ -398,13 +469,25 @@ def test_referrer_host_length_cardinality_and_overflow():
     usage.record_page_view("https://three.example/")
     long_host = ("a" * 100) + ".example"
     usage.record_page_view(f"https://{long_host}/x")
+    # IP literals and private/local hostnames must never be stored verbatim.
+    for private_ref in (
+        "http://192.0.2.1/page",
+        "https://[2001:db8::1]/page",
+        "http://localhost:8095/",
+        "http://intranet/portal",
+        "https://lab-box.local/atlas",
+        "https://app.internal/home",
+    ):
+        usage.record_page_view(private_ref)
     refs = usage.snapshot()["referrer_hosts"]
     assert refs["one.example"] == 1
     assert refs["two.example"] == 1
     assert refs["direct"] == 1
-    assert refs["other"] == 2
+    assert refs["other"] == 8
     assert "three.example" not in refs
     assert long_host not in refs
+    for leaked in ("192.0.2.1", "2001:db8::1", "localhost", "intranet", "lab-box.local", "app.internal"):
+        assert leaked not in refs
     assert all(len(k) <= 80 for k in refs)
 
     usage = S.UsageStats(max_referrers=64)

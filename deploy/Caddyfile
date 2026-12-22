@@ -14,7 +14,9 @@
     }
 
     # Alternative edge authentication: leave ATLAS_PASSWORD empty, generate a
-    # hash with `docker compose exec caddy caddy hash-password`, and enable:
+    # hash with `docker compose exec caddy caddy hash-password`, and enable both
+    # basic_auth and X-Robots-Tag so private pages are not indexed:
+    # header X-Robots-Tag "noindex, nofollow"
     # basic_auth {
     #     your_username <hashed_password>
     # }

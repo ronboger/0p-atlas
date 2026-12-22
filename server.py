@@ -126,6 +126,18 @@ CONTINENT_TAXONOMY = ("pct_bacteria", "pct_archaea", "pct_eukaryota", "n_human",
 DEFAULT_PUBLIC_URL = "https://atlas.0psearch.com"
 _PUBLIC_ORIGIN_RE = re.compile(r"^https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$")
 _CF_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{16,64}$")
+_STATS_TOKEN_RE = re.compile(r"^[\x21-\x7e]{32,256}$")
+_PUBLIC_DNS_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_PRIVATE_HOST_SUFFIXES = (
+    ".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa", ".corp", ".intranet", ".localdomain",
+)
+_OG_IMAGE_META_RE = re.compile(
+    r'^[ \t]*<meta\s+(?:property="og:image(?::[^"]*)?"|name="twitter:image(?::[^"]*)?")[^>]*>\r?\n?',
+    re.MULTILINE,
+)
+_UNSET = object()
 ROOT_ASSETS = {
     "favicon.ico": "image/x-icon",
     "apple-touch-icon.png": "image/png",
@@ -171,11 +183,16 @@ def valid_cf_analytics_token(raw: str | None) -> str:
     return tok if _CF_TOKEN_RE.fullmatch(tok) else ""
 
 
+def valid_stats_token(raw: str | None) -> str:
+    tok = (raw or "").strip()
+    return tok if _STATS_TOKEN_RE.fullmatch(tok) else ""
+
+
 def render_index_html(
     html: str,
     cf_analytics_token: str = "",
     public_url: str = DEFAULT_PUBLIC_URL,
-    og_version: str | None = None,
+    og_version: str | None | object = _UNSET,
 ) -> str:
     """Apply the canonical origin, cache-busted Open Graph image, and optional Cloudflare beacon."""
     base_url = normalize_public_url(public_url)
@@ -183,8 +200,11 @@ def render_index_html(
         html = html.replace(DEFAULT_PUBLIC_URL, base_url)
     og_url = f"{base_url}/static/og-preview.png"
     if og_url in html:
-        version = asset_hash("og-preview.png") if og_version is None else og_version
-        html = html.replace(og_url, f"{og_url}?v={version}")
+        version = optional_asset_hash("og-preview.png") if og_version is _UNSET else og_version
+        if version:
+            html = html.replace(og_url, f"{og_url}?v={version}")
+        else:
+            html = _OG_IMAGE_META_RE.sub("", html)
     tok = valid_cf_analytics_token(cf_analytics_token)
     if tok:
         tag = (
@@ -266,10 +286,11 @@ def _etag_matches(request: Request, etag: str) -> bool:
     inm = request.headers.get("if-none-match", "")
     if not inm:
         return False
-    target = f'"{etag}"'
+    strong = f'"{etag}"'
+    weak = f'W/{strong}'
     for part in inm.split(","):
         tok = part.strip()
-        if tok == "*" or tok == target or tok == f"W/{target}":
+        if tok == "*" or tok == strong or tok == weak:
             return True
     return False
 
@@ -282,13 +303,14 @@ def bytes_response(
     etag: str | None = None,
 ) -> Response:
     out_headers = dict(headers)
+    if "vary" not in {k.lower() for k in out_headers}:
+        out_headers["Vary"] = "Accept-Encoding"
     if etag is not None:
-        out_headers["ETag"] = f'"{etag}"'
+        out_headers["ETag"] = f'W/"{etag}"'
         if _etag_matches(request, etag):
             return Response(status_code=304, headers=out_headers)
     out_headers["Content-Length"] = str(len(body))
-    content = b"" if request.method == "HEAD" else body
-    return Response(content, media_type=media_type, headers=out_headers)
+    return Response(body, media_type=media_type, headers=out_headers)
 
 
 class SeoHeadersMiddleware:
@@ -397,10 +419,28 @@ class UsageStats:
         if not referer:
             return "direct"
         try:
-            host = (urlsplit(referer).hostname or "").lower().strip()
+            parts = urlsplit(referer)
         except (TypeError, ValueError):
-            host = ""
-        return host[:80] if host else "direct"
+            return "direct"
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return "direct"
+        host = parts.hostname.strip().lower().rstrip(".")
+        if not host:
+            return "direct"
+        ip_candidate = host.split("%", 1)[0]
+        try:
+            ipaddress.ip_address(ip_candidate)
+            return "other"
+        except ValueError:
+            pass
+        if (
+            "." not in host
+            or len(host) > 80
+            or host.endswith(_PRIVATE_HOST_SUFFIXES)
+            or not _PUBLIC_DNS_HOST_RE.fullmatch(host)
+        ):
+            return "other"
+        return host
 
     def record_page_view(self, referer: str | None) -> None:
         host = self._referrer_host(referer)
@@ -408,7 +448,7 @@ class UsageStats:
             self._page_views += 1
             self._bump_hour("page_views")
             n_hosts = sum(1 for k in self._referrers if k not in ("direct", "other"))
-            if host == "direct" or host in self._referrers or n_hosts < self._max_refs:
+            if host in ("direct", "other") or host in self._referrers or n_hosts < self._max_refs:
                 self._referrers[host] = self._referrers.get(host, 0) + 1
             else:
                 self._referrers["other"] = self._referrers.get("other", 0) + 1
@@ -1867,12 +1907,18 @@ async def _lifespan(app):
 
 class AtlasGZipMiddleware(GZipMiddleware):
     async def __call__(self, scope, receive, send):
+        is_head = scope.get("type") == "http" and scope.get("method") == "HEAD"
+
         async def send_response(message):
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 if headers.get("content-encoding") == "identity":
                     # Mark negotiated identity bodies as handled while they pass through gzip middleware.
                     del headers["content-encoding"]
+            elif is_head and message["type"] == "http.response.body":
+                if message.get("more_body", False):
+                    return
+                message = {"type": "http.response.body", "body": b"", "more_body": False}
             await send(message)
 
         await super().__call__(scope, receive, send_response)
@@ -1899,10 +1945,17 @@ class PrivateAtlasAuth:
             except ValueError:
                 pass
         if not valid:
-            response = Response("Unauthorized", status_code=401, headers={
-                "WWW-Authenticate": 'Basic realm="AFDB-2M Protein Universe Atlas"', "Cache-Control": "no-store",
-                "X-Robots-Tag": "noindex, nofollow",
-            })
+            body = b"Unauthorized"
+            response = Response(
+                b"" if scope.get("method") == "HEAD" else body,
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": 'Basic realm="AFDB-2M Protein Universe Atlas"',
+                    "Cache-Control": "no-store",
+                    "X-Robots-Tag": "noindex, nofollow",
+                    "Content-Length": str(len(body)),
+                },
+            )
             await response(scope, receive, send)
             return
 
@@ -2808,36 +2861,44 @@ def reload_ep(force: bool = False):
 
 
 def _usage_response_headers() -> dict[str, str]:
-    return {"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"}
+    return {
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+        "Referrer-Policy": "no-referrer",
+    }
 
 
 @app.api_route("/api/usage", methods=["GET", "HEAD"])
+@app.api_route("/api/usage/", methods=["GET", "HEAD"])
 def usage(request: Request):
     """Token-gated aggregate operational counters; intentionally separate from the cached dataset /api/stats."""
-    stats_token = os.environ.get("ATLAS_STATS_TOKEN", "").strip()
+    stats_token = valid_stats_token(os.environ.get("ATLAS_STATS_TOKEN"))
     headers = _usage_response_headers()
     if not stats_token:
         raise HTTPException(404, "Not Found", headers=headers)
     auth = request.headers.get("authorization", "")
+    header_tok = request.headers.get("x-atlas-stats-token", "").strip()
     if auth.lower().startswith("bearer "):
         candidate = auth[7:].strip()
-    else:
-        # Basic Auth already consumes Authorization in private deployments, so a query token remains usable there.
+    elif header_tok:
+        candidate = header_tok
+    elif auth.lower().startswith("basic "):
+        # Compatibility fallback for private Basic-Auth deployments; public deployments must use a header.
         candidate = request.query_params.get("token", "").strip()
+    else:
+        candidate = ""
     if not candidate or not hmac.compare_digest(candidate.encode("utf-8"), stats_token.encode("utf-8")):
         raise HTTPException(401, "Invalid stats token", headers=headers)
     snap = USAGE_STATS.snapshot()
     snap["cf_analytics_enabled"] = bool(valid_cf_analytics_token(os.environ.get("ATLAS_CF_ANALYTICS_TOKEN")))
     body = json.dumps(snap, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     out_headers = {**headers, "Content-Length": str(len(body))}
-    return Response(b"" if request.method == "HEAD" else body, media_type="application/json", headers=out_headers)
+    return Response(body, media_type="application/json", headers=out_headers)
 
 
 @app.api_route("/healthz", methods=["GET", "HEAD"])
 def healthz(request: Request):
     headers = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"}
-    if request.method == "HEAD":
-        return Response(status_code=200, headers=headers)
     return JSONResponse({"ok": True}, headers=headers)
 
 
@@ -2893,6 +2954,14 @@ def asset_hash(name: str) -> str:
     return hit[1]
 
 
+def optional_asset_hash(name: str) -> str | None:
+    try:
+        return asset_hash(name)
+    except FileNotFoundError:
+        _asset_hash.pop(name, None)
+        return None
+
+
 def workbench_url():
     """Deployment opt-in. Never put credentials or query parameters into the page."""
     url = os.environ.get("ATLAS_WORKBENCH_URL", "").strip()
@@ -2913,6 +2982,12 @@ def index(request: Request):
     """index.html with content-hashed asset URLs (immutable) and the point-buffer signature inlined, so the
     browser starts the preview download in parallel with /api/stats and repeat visits are 0-byte cache hits."""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
+    html = render_index_html(
+        html,
+        cf_analytics_token=os.environ.get("ATLAS_CF_ANALYTICS_TOKEN", ""),
+        public_url=os.environ.get("ATLAS_PUBLIC_URL", DEFAULT_PUBLIC_URL),
+        og_version=optional_asset_hash("og-preview.png"),
+    )
     if url := workbench_url():
         html = html.replace("</head>", f'<meta name="atlas-workbench" content="{escape(url)}">\n</head>', 1)
     sig = STATE.content_sig if STATE is not None else ""
@@ -2922,15 +2997,9 @@ def index(request: Request):
     html = html.replace("</head>", f'<meta name="atlas-sig" content="{sig}">\n'
                                    f'<link rel="preload" href="{pre}" as="fetch" crossorigin="use-credentials">\n'
                                    f'<link rel="preload" href="/api/stats?compact=1" as="fetch" crossorigin="use-credentials">\n</head>', 1)
-    html = render_index_html(
-        html,
-        cf_analytics_token=os.environ.get("ATLAS_CF_ANALYTICS_TOKEN", ""),
-        public_url=os.environ.get("ATLAS_PUBLIC_URL", DEFAULT_PUBLIC_URL),
-        og_version=asset_hash("og-preview.png"),
-    )
     body = html.encode("utf-8")
     headers = {"Cache-Control": "no-cache", "Content-Length": str(len(body))}
-    return Response(b"" if request.method == "HEAD" else body, media_type="text/html", headers=headers)
+    return Response(body, media_type="text/html", headers=headers)
 
 
 class AtlasStatic(StaticFiles):

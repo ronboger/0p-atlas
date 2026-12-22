@@ -43,7 +43,7 @@ Configure paths with environment variables (defaults match the local build layou
 | `ATLAS_USER`, `ATLAS_PASSWORD` | Optional HTTP Basic Auth credentials (enables auth middleware when `ATLAS_PASSWORD` is set) |
 | `ATLAS_PUBLIC_URL` | Optional canonical public origin used in `robots.txt`, `sitemap.xml`, `llms.txt`, and page metadata (default: `https://atlas.0psearch.com`; HTTPS or loopback HTTP only). |
 | `ATLAS_CF_ANALYTICS_TOKEN` | Optional Cloudflare Web Analytics token. Only strict 16–64 character alphanumeric tokens are injected into the page beacon. |
-| `ATLAS_STATS_TOKEN` | Optional bearer/query token enabling the aggregate, cookie-free `GET /api/usage` operations snapshot. Unset means the route returns 404. |
+| `ATLAS_STATS_TOKEN` | Optional token (32–256 printable ASCII characters) enabling the aggregate, cookie-free `GET /api/usage` snapshot via `Authorization: Bearer` or `X-Atlas-Stats-Token`. Unset or too short returns 404. |
 | `ATLAS_WORKBENCH_URL` | Optional base URL of a separate protein search workbench. Use HTTPS or loopback HTTP, without credentials, a query or a fragment. |
 
 Optional data layers (phylogeny store, 3D shards, network roles, continent network, pLDDT stats, PDB directory) are auto-detected at startup and degrade cleanly if omitted.

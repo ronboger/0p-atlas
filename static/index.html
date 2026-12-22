@@ -90,6 +90,7 @@
       "@type": "Dataset",
       "@id": "https://atlas.0psearch.com/#dataset",
       "name": "0p-Atlas v1: All-vs-All Structural Alignment and Phylogeny of 2.03 Million AlphaFold DB Structures",
+      "description": "All-vs-all structural alignment, 16 structural galaxies, 78,847 full-length protein families, MSAs, and phylogenies across 2,026,453 AlphaFold DB cluster representatives (AFDB-2M) computed with zero-parameter (0p) structural alignment.",
       "url": "https://doi.org/10.5281/zenodo.25535517",
       "sameAs": "https://doi.org/10.5281/zenodo.25535517",
       "creator": [
@@ -113,11 +114,20 @@
   ]
 }
 </script>
+<noscript>
+<style>
+html, body { overflow: auto; height: auto; }
+#gl, #overlay, #hud, #views, #legend, #status, #progress, #drawer, #phylo-workspace, #inspector, #about, #tooltip { display: none !important; }
+.noscript-fallback { max-width: 720px; margin: 48px auto; padding: 0 24px; line-height: 1.6; }
+.noscript-fallback h1 { font-size: 24px; margin: 0 0 12px; }
+.noscript-fallback a { color: #e9d8a6; }
+</style>
+</noscript>
 </head>
 
 <body>
 <noscript>
-  <section aria-label="About 0p-Atlas">
+  <section class="noscript-fallback" aria-label="About 0p-Atlas">
     <h1>0p-Atlas · Mapping the Universe of Folds</h1>
     <p>0p-Atlas is an interactive atlas of 2,026,453 AlphaFold DB cluster representatives (AFDB-2M), aligned all-vs-all with zero-parameter (0p) structural alignment. The method uses no learned weights and no discrete structural alphabet.</p>
     <p>The atlas includes an interactive Fold Map across 16 structural galaxies, 78,847 strict full-length structural families, live 3D Homolog and double-affine split-domain MSAs, balanced minimum-evolution phylogenies, and a WebGL2 3D Cα superposition viewer. JavaScript is required for the interactive map and structure viewer.</p>
