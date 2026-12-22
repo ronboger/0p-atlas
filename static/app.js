@@ -1412,12 +1412,14 @@ self.onmessage = async (e) => {
   }
   function selectFromHash() {
     const hash = location.hash.slice(1);
-    setView(0, true);
-    if (!hash) { clearSelection(true); return; }
+    if (!hash) { setView(0, true); clearSelection(true); return; }
     const [id, panel, target, position, method] = hash.split('/');
     let protein = id;
     try { protein = decodeURIComponent(id); } catch { /* Use the literal hash. */ }
     const route = panel === 'pair' || panel === 'family' ? { panel, target, position, method } : null;
+    // Keep the current panel mounted between inspection links. Redrawing the
+    // two-million-point map for a single intermediate frame stalls navigation.
+    if (!route || !S.inspectionPage) setView(0, true);
     if (S.sel?.uniprot === protein) { selectionSeq++; inspection.restore(route); return; }
     selectProtein(protein, true, true, route);
   }
@@ -2370,7 +2372,7 @@ self.onmessage = async (e) => {
 
   // Reuse the existing domain, family and discovery panels in place. Keep the
   // current neighborhood and scroll position mounted above them throughout.
-  function showFamilyAnalysis(kind, protein, neighborhood) {
+  function showFamilyAnalysis(kind, protein, neighborhood, domains, querySite, compareDomain) {
     const panel = $('phylo-workspace');
     phylo.familyRequest?.abort();
     phylo.familyRequest = null;
@@ -2394,7 +2396,11 @@ self.onmessage = async (e) => {
     }
     const context = { protein, summary: protein.phylo || {}, neighborhood };
     const id = encodeURIComponent(protein.uniprot);
-    if (kind === 'deep') {
+    if (kind === 'deep' && domains?.query_uniprot === protein.uniprot) {
+      phylo.family = domains;
+      phylo.context = {...context, querySite, compareDomain};
+      renderPhyloFamily();
+    } else if (kind === 'deep') {
       loadPhyloSelection('deep/' + id, false, context);
     } else if (context.summary.family_id != null) {
       loadPhyloFamily(context.summary.family_id, context, protein.dom_id);
@@ -2619,9 +2625,9 @@ self.onmessage = async (e) => {
       if (selected.length === 2 && !selected.includes(button)) selected.forEach(row => row.setAttribute('aria-pressed', 'false'));
       button.setAttribute('aria-pressed', String(!selected.includes(button)));
     }
-    for (const row of rows) row.querySelector('.deep-map-track svg')?.remove();
+    for (const row of rows) row.querySelector('.deep-map-track svg:not(.exact-coverage)')?.remove();
     if (toggle.getAttribute('aria-pressed') === 'false') {
-      hint.textContent = 'Select a row to see its alignment in 3D. Thin lines join split blocks.';
+      hint.textContent = hint.dataset.original || 'Select a row to see its alignment in 3D. Thin lines join split blocks.';
       return;
     }
     const chosen = rows.filter(row => row.getAttribute('aria-pressed') === 'true');
@@ -2670,7 +2676,8 @@ self.onmessage = async (e) => {
       }
       if (row && f?.query_uniprot) {
         const acc = row.dataset.deepSuperpose;
-        openSuperpose(f.query_uniprot, acc, f.aligned_seqs.find(r => r.uniprot === acc));
+        if (ctx?.compareDomain) ctx.compareDomain(acc);
+        else openSuperpose(f.query_uniprot, acc, f.aligned_seqs.find(r => r.uniprot === acc));
         return;
       }
       const jump = e.target.closest('[data-phylo-jump]');
@@ -2748,6 +2755,30 @@ self.onmessage = async (e) => {
       <span class="mono">(${fmt(f.members.length)})</span></summary><div id="phylo-members"></div></details>`}
     ${attached.length ? `<details class="phylo-panel phylo-members"><summary>Attached &amp; multi-domain
       <span class="mono">(${fmt(f.n_attached ?? attached.length)})</span></summary><div id="phylo-attached"></div></details>` : ''}`;
+    if (deep && ctx?.compareDomain && $('phylo-domains-sec')) {
+      // The embedded entry point is Region overlap. Keep this task first.
+      const section = $('phylo-domains-sec');
+      main.prepend(section);
+      const hint = $('deep-hint');
+      hint.dataset.original = 'Select a hit for 3D. Bright segments mark aligned residues.';
+      hint.textContent = hint.dataset.original;
+      const query = f.aligned_seqs.find(row => row.is_query);
+      const pos = ctx.querySite;
+      for (const button of section.querySelectorAll('[data-deep-superpose]')) {
+        const hit = f.aligned_seqs.find(row => row.uniprot === button.dataset.deepSuperpose);
+        const track = button.querySelector('.deep-map-track');
+        track.innerHTML = residueBars(hit.target_index);
+        track.firstElementChild.classList.add('exact-coverage');
+        if (pos == null) continue;
+        const marker = document.createElement('i');
+        marker.className = 'deep-pin';
+        marker.style.left = (100 * (pos + .5) / query.seq.length) + '%';
+        const target = hit.target_index[pos];
+        marker.title = query.seq[pos] + (pos + 1) + ' · ' + (target < 0 ? 'gap' : hit.seq[pos] + (target + 1));
+        button.title = marker.title + ' · ' + button.title;
+        track.append(marker);
+      }
+    }
     main.scrollTop = 0;
     if (architecture) {
       const chooseDomain = (el) => {
