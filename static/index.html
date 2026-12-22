@@ -136,6 +136,19 @@
 <!-- protein or galaxy inspector -->
 <aside id="detail" class="glass hidden" aria-labelledby="detail-title">
   <button class="close icon-btn" id="detail-close" aria-label="Close inspector">×</button>
+  <section class="inspect-ui" id="protein-card" aria-labelledby="protein-name">
+    <button id="open-record" title="Protein details and links" aria-label="Protein details and links">
+      <h2 id="protein-name"></h2><span class="identity mono"></span><span class="species"></span>
+    </button>
+    <div class="model-mount" id="small-model"></div>
+    <div class="protein-actions">
+      <button class="gold" id="inspect-pairs">Inspect alignments <span>→</span></button>
+      <button id="inspect-family">View Phylogeny &amp; MSA <span>→</span></button>
+    </div>
+    <div class="hits-title"><strong>Closest structures</strong><button class="link" id="all-hits"></button></div>
+    <div id="two-hits"></div>
+  </section>
+  <button id="record-back" class="btn" hidden>← Back to structure</button>
   <div id="detail-body"></div>
 </aside>
 
@@ -272,8 +285,22 @@
   <button id="toggle-arcs" aria-pressed="false" hidden>Show connections</button>
   <button id="map-reset" hidden>Reset zoom</button>
 </div>
+<div class="inspect-ui" id="model-stage" hidden>
+  <canvas tabindex="0" aria-label="Protein ribbon. Drag to rotate, scroll to zoom, hover for residue numbers. Arrow keys rotate. Home resets."></canvas>
+  <svg aria-hidden="true" id="site-marks"><line/><circle r="8"/><circle r="6"/></svg>
+  <div id="model-message" role="status"></div>
+  <span id="model-site" class="mono" hidden></span>
+  <button id="reset-model" title="Reset structure view" aria-label="Reset structure view">↺</button>
+</div>
+<dialog id="hit-picker" class="inspect-ui" aria-labelledby="hit-heading">
+  <div class="hits-title"><h2 id="hit-heading"></h2><button id="close-hits" aria-label="Close match list">×</button></div>
+  <input id="filter-hits" type="search" aria-label="Filter structures" autocomplete="off" placeholder="Find a protein or organism…">
+  <div id="hit-list"></div>
+</dialog>
 
 <div id="tooltip" class="glass mono hidden"></div>
+<script src="/static/ribbon.js"></script>
+<script src="/static/inspector.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>
