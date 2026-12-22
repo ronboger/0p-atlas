@@ -37,9 +37,10 @@ from typing import Literal
 
 import numpy as np
 from anyio import CapacityLimiter, to_thread
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import StrictInt
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -1418,6 +1419,13 @@ def superpose(acc1: str, acc2: str, exact: bool = False) -> dict:
     if best is None:
         raise HTTPException(500, "superposition failed")
     tm, R, t, pairs = best
+    return _superposition_result(p1, p2, pairs, tm, R, t, t0,
+                                 "numpy TM-style: gapless threading seeds -> iterative DP(S=1/(1+(d/d0)^2), gap -0.6) + Kabsch")
+
+
+def _superposition_result(p1, p2, pairs, tm, R, t, t0, method):
+    X, Y = p1["ca"], p2["ca"]
+    L1, L2 = len(X), len(Y)
     Xs = X @ R.T + t
     d = np.linalg.norm(Xs[pairs[:, 0]] - Y[pairs[:, 1]], axis=1)
     close = d < 5.0
@@ -1426,10 +1434,10 @@ def superpose(acc1: str, acc2: str, exact: bool = False) -> dict:
     return {
         "a": {"uniprot": p1["uniprot"], "title": p1["title"], "L": L1, "plddt": np.round(p1["plddt"], 1).tolist(),
               "ca": np.round(Xs - cen, 3).ravel().tolist(), "plddt_source": p1["plddt_source"],
-              "coord_source": p1["coord_source"]},
+              "coord_source": p1["coord_source"], "seq": p1["seq"]},
         "b": {"uniprot": p2["uniprot"], "title": p2["title"], "L": L2, "plddt": np.round(p2["plddt"], 1).tolist(),
               "ca": np.round(Y - cen, 3).ravel().tolist(), "plddt_source": p2["plddt_source"],
-              "coord_source": p2["coord_source"]},
+              "coord_source": p2["coord_source"], "seq": p2["seq"]},
         "pairs": pairs.tolist(),
         "pair_dist": np.round(d, 2).tolist(),
         "n_aligned": int(len(pairs)), "n_close_5A": int(close.sum()),
@@ -1439,7 +1447,7 @@ def superpose(acc1: str, acc2: str, exact: bool = False) -> dict:
         "tm_score_norm_b": float(np.sum(1 / (1 + (d / d0_of(L2)) ** 2)) / L2),
         "tm_score_norm_min": float(tm),
         "seq_identity": float(ident / max(1, len(pairs))),
-        "method": "numpy TM-style: gapless threading seeds -> iterative DP(S=1/(1+(d/d0)^2), gap -0.6) + Kabsch",
+        "method": method,
         "elapsed_ms": round((time.time() - t0) * 1000, 1),
     }
 
@@ -2228,6 +2236,25 @@ def ca_trace(uniprot: str, exact: bool = False):
 @app.get("/api/superpose/{u1}/{u2}")
 def superpose_ep(u1: str, u2: str, exact: bool = False):
     return superpose(u1, u2, exact)
+
+
+@app.post("/api/superpose/{u1}/{u2}")
+def superpose_fixed(u1: str, u2: str, target_index: list[StrictInt] = Body(min_length=3, max_length=10000),
+                    target_length: StrictInt = Body()):
+    """Fit an existing alignment without running DP again. Only indices cross the wire."""
+    t0 = time.time()
+    p1, p2 = load_chain(u1), load_chain(u2)
+    X, Y = p1["ca"], p2["ca"]
+    if len(target_index) != len(X) or target_length != len(Y):
+        raise HTTPException(422, "Alignment and structure lengths differ")
+    if any(j < -1 or j >= len(Y) for j in target_index):
+        raise HTTPException(422, "Invalid target residue")
+    pairs = np.array([(i, j) for i, j in enumerate(target_index) if j >= 0], dtype=np.int64)
+    if len(pairs) < 3 or np.any(np.diff(pairs[:, 1]) <= 0):
+        raise HTTPException(422, "Expected at least three ordered residue pairs")
+    length = min(len(X), len(Y))
+    tm, R, t = tm_superpose(X[pairs[:, 0]], Y[pairs[:, 1]], d0_of(length), length)
+    return _superposition_result(p1, p2, pairs, tm, R, t, t0, "TM-style fit on fixed residue pairs")
 
 
 def conf_progress() -> str | None:

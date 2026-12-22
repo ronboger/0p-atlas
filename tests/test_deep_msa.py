@@ -85,10 +85,48 @@ def test_live_deep_contract(accession):
     assert data['track_units'] == {'aa_entropy': 'bits', 'mean_conf': 'clipped_plddt'}
     for row in data['aligned_seqs']:
         assert set(row) >= {'blocks', 'role', 'direction', 'tm_q', 'tm_t', 'lrlddt_q', 'lrlddt_t', 'k', 'kh', 'edge_q_span', 'seq'}
+        if not row['is_query']:
+            indices = np.array(row['target_index'])
+            np.testing.assert_array_equal(indices >= 0, [aa != '-' for aa in row['seq']])
+            assert np.all((indices >= -1) & (indices < row['L']))
+            assert np.all(np.diff(indices[indices >= 0]) > 0)
+            assert np.count_nonzero(indices >= 0) == sum(block['n_aligned'] for block in row['blocks'])
         for block in row['blocks']:
             assert 1 <= block['q_start'] <= block['q_end']
             assert 1 <= block['t_start'] <= block['t_end']
             assert block['n_aligned'] > 0
+
+
+def test_superpose_preserves_selected_pairs(monkeypatch):
+    """Internal gaps on both sides must survive fitting and the HTTP round trip."""
+    from fastapi.testclient import TestClient
+    import server
+
+    xyz = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [2, 1, 0], [2, 1, 1], [2, 2, 1]])
+
+    def chain(acc, exact=False):
+        return dict(uniprot=acc, ca=xyz.copy(), seq='ACDEFG', plddt=np.ones(6), title='',
+                    plddt_source='pdb', coord_source='pdb')
+
+    monkeypatch.setattr(server, 'load_chain', chain)
+    client = TestClient(server.app)
+    path = '/api/superpose/A/B'
+    original = client.get(path).json()
+    assert original['n_aligned'] == 6
+    assert original['a']['seq'] == original['b']['seq'] == 'ACDEFG'
+
+    def fit(mapping, length=6):
+        return client.post(path, json={'target_index': mapping, 'target_length': length})
+
+    mapping = [0, -1, 1, 3, -1, 5]
+    result = fit(mapping).json()
+    assert result['pairs'] == [[0, 0], [2, 1], [3, 3], [5, 5]]
+    assert result['seq_identity'] == .75
+    assert len(result['pair_dist']) == result['n_aligned'] == 4
+    assert fit(mapping, 7).status_code == 422
+    for invalid in (mapping[:-1], [-1] * 6, [0, 1, 1, 3, 4, 5], [1, 0, 2, 3, 4, 5],
+                    [0, 1, 2, -2, 4, 5], [0, 1, 2, 3, 4, 6], [False, 1, 2, 3, 4, 5]):
+        assert fit(invalid).status_code == 422
 
 
 def test_reverse_csr_wire_format(tmp_path):
