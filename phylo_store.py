@@ -17,7 +17,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 
 import numpy as np
 
@@ -791,9 +791,11 @@ class PhyloStore:
         self._blas_threads = _local_blas_threads()
         self._align_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="atlas-msa",
                                               initializer=self._blas_threads, initargs=(1,))
+        self._alignment_slots = BoundedSemaphore(6)
         self._residue_pool = ThreadPoolExecutor(max_workers=24, thread_name_prefix="atlas-residues")
         self._neighborhood_lock = Lock()
         self._neighborhood_cache = OrderedDict()
+        self._neighborhood_inflight = {}
         self._neighborhood_state = None
         self._deep_lock = Lock()
         self._deep_cache = OrderedDict()
@@ -1248,6 +1250,7 @@ class PhyloStore:
             raise KeyError(dom_id)
         limit = min(24, max(2, int(max_members)))
         key = dom_id, limit
+        inflight_key = id(s), dom_id, limit
         with self._neighborhood_lock:
             if self._neighborhood_state is None or self._neighborhood_state() is not s:
                 self._neighborhood_cache.clear()
@@ -1255,12 +1258,39 @@ class PhyloStore:
             cached = self._neighborhood_cache.get(key)
             if cached is not None:
                 self._neighborhood_cache.move_to_end(key)
-            elif self._residues is None:
-                prefix = os.environ.get("AFDB_CA_DB", _RESIDUE_DB)
-                self._residues = _ResidueStore(prefix, s.base.N)
+            else:
+                future = self._neighborhood_inflight.get(inflight_key)
+                owner = future is None
+                if owner:
+                    future = self._neighborhood_inflight[inflight_key] = Future()
         if cached is not None:
             return deepcopy(cached)
+        if not owner:
+            return deepcopy(future.result())
 
+        try:
+            with self._neighborhood_lock:
+                if self._residues is None:
+                    prefix = os.environ.get("AFDB_CA_DB", _RESIDUE_DB)
+                    self._residues = _ResidueStore(prefix, s.base.N)
+            with self._alignment_slots:
+                result = self._compute_neighborhood_phylo(dom_id, s, limit)
+            with self._neighborhood_lock:
+                if self._neighborhood_state() is s:
+                    self._neighborhood_cache[key] = result
+                    self._neighborhood_cache.move_to_end(key)
+                    if len(self._neighborhood_cache) > 64:
+                        self._neighborhood_cache.popitem(last=False)
+            future.set_result(result)
+        except BaseException as e:
+            future.set_exception(e)
+            raise
+        finally:
+            with self._neighborhood_lock:
+                del self._neighborhood_inflight[inflight_key]
+        return deepcopy(result)
+
+    def _compute_neighborhood_phylo(self, dom_id: int, s, limit: int) -> dict:
         ids, query_tms = self._neighborhood_members(dom_id, s, limit)
         rows = [query_tms, *(self._tm_row(i, s) for i in ids[1:])]
         tm_q = [1.0, *(query_tms[i] for i in ids[1:])]
@@ -1289,7 +1319,7 @@ class PhyloStore:
         for member in members:
             counts[member["superkingdom_name"]] += 1
         acc, title = members[0]["uniprot"], members[0]["title"]
-        result = {
+        return {
             "family_id": f"nb:{acc}", "source": "neighborhood_3d", "query_uniprot": acc,
             "display_name": f"3D Homologs of {acc}" + (f" · {title}" if _informative_title(title) else ""),
             "n_members": len(members), "novelty_tier": None, "pfam39": None, "pgap13": None,
@@ -1300,13 +1330,6 @@ class PhyloStore:
             "members": members, "msa_tracks": tracks, "logo": logo, "aligned_seqs": aligned,
             "discovery_notes": [], "n_attached": 0, "attached_members": [],
         }
-        with self._neighborhood_lock:
-            if self._neighborhood_state() is s:
-                self._neighborhood_cache[key] = result
-                self._neighborhood_cache.move_to_end(key)
-                if len(self._neighborhood_cache) > 64:
-                    self._neighborhood_cache.popitem(last=False)
-        return deepcopy(result)
 
     def _deep_placements(self, dom_id, s):
         slots = self._slots
@@ -1507,7 +1530,7 @@ class PhyloStore:
         dom_id, limit = int(dom_id), min(32, max(4, int(max_hits)))
         if not 0 <= dom_id < s.base.N:
             raise KeyError(dom_id)
-        incoming_sig = None if incoming is None else getattr(incoming, "signature", id(incoming))
+        incoming_sig = None if incoming is None else getattr(incoming, "sig", getattr(incoming, "signature", id(incoming)))
         key = id(s), dom_id, limit, incoming_sig, id(shards), id(ca_store)
         with self._deep_lock:
             cached = self._deep_cache.get(key)
@@ -1532,7 +1555,8 @@ class PhyloStore:
                         self._residues = _ResidueStore(prefix, s.base.N)
                     except (OSError, ValueError, struct.error) as e:
                         raise DeepResiduesUnavailable("Residue features are unavailable") from e
-            result = self._compute_deep_phylo(dom_id, s, shards, incoming, ca_store, limit)
+            with self._alignment_slots:
+                result = self._compute_deep_phylo(dom_id, s, shards, incoming, ca_store, limit)
             try:
                 state_ref = weakref.ref(s)
             except TypeError:

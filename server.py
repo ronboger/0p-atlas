@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -28,13 +29,14 @@ import threading
 import time
 import zlib
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import copy
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
+from anyio import CapacityLimiter, to_thread
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -452,6 +454,66 @@ def parse_accept_encoding(h: str | None) -> set[str]:
     return ok
 
 
+class _CachedJsonResponse:
+    """LRU of paired identity and gzip bodies with one producer per key."""
+
+    def __init__(self, max_bytes: int = 64 << 20) -> None:
+        self.max_bytes = max_bytes
+        self._bytes = 0
+        self._entries: OrderedDict[tuple, tuple[bytes, bytes]] = OrderedDict()
+        self._pending: dict[tuple, Future] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> tuple[bytes, bytes] | None:
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key]
+        return None
+
+    def get_or_build(self, key: tuple, build) -> tuple[bytes, bytes]:
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key]
+            pending = self._pending.get(key)
+            owner = pending is None
+            if owner:
+                pending = self._pending[key] = Future()
+        if not owner:
+            return pending.result()
+
+        try:
+            raw = json.dumps(build(), separators=(",", ":"), allow_nan=False).encode("utf-8")
+            bodies = raw, gzip.compress(raw, compresslevel=5)
+            size = sum(map(len, bodies))
+            if size <= self.max_bytes:
+                with self._lock:
+                    while self._bytes + size > self.max_bytes:
+                        _, old = self._entries.popitem(last=False)
+                        self._bytes -= sum(map(len, old))
+                    self._entries[key] = bodies
+                    self._bytes += size
+            pending.set_result(bodies)
+            return bodies
+        except BaseException as e:
+            pending.set_exception(e)
+            raise
+        finally:
+            with self._lock:
+                del self._pending[key]
+
+
+_json_cache = _CachedJsonResponse()
+
+
+def _json_cached_response(request: Request, raw_bytes: bytes, gz_bytes: bytes) -> Response:
+    accepts_gzip = "gzip" in parse_accept_encoding(request.headers.get("accept-encoding"))
+    return Response(content=gz_bytes if accepts_gzip else raw_bytes, media_type="application/json",
+                    headers={"Content-Encoding": "gzip" if accepts_gzip else "identity",
+                             "Vary": "Accept-Encoding", "Cache-Control": "no-cache"})
+
+
 class Blob:
     """Immutable response body + gzip/br variants, cached on disk by raw-bytes hash (restart = file read)."""
     EXT = {"gzip": "gz", "br": "br"}
@@ -489,7 +551,9 @@ class Blob:
             if b is None:
                 src = "computed"
                 if enc == "gzip":
-                    co = zlib.compressobj(GZIP_LEVEL, zlib.DEFLATED, 31)   # wbits=31 -> gzip container
+                    # Skip dictionary matching on the legacy preview's first request.
+                    strategy = zlib.Z_HUFFMAN_ONLY if self.name == "preview" else zlib.Z_DEFAULT_STRATEGY
+                    co = zlib.compressobj(GZIP_LEVEL, zlib.DEFLATED, 31, strategy=strategy)
                     b = co.compress(self.raw) + co.flush()
                 else:
                     b = brotli.compress(self.raw, quality=BR_QUALITY, lgwin=24)
@@ -848,8 +912,6 @@ class State:
         self.blobs["preview_v2"] = Blob("preview_v2", self._pack_v2_points("preview_v2", self.preview_v2_indices(),
                                                                            PREVIEW_V2_SHIFT))
         self.blobs["full_v2"] = Blob("full_v2", self._pack_v2_points("full_v2", self.morton))
-        for v in (1, 2):
-            self.blobs[f"view_v2_{v}"] = Blob(f"view_v2_{v}", self._pack_v2_view(v))
         self.wire_build_s = time.time() - t0
 
     def taxonomy_signature(self) -> str:
@@ -860,7 +922,7 @@ class State:
         return digest.hexdigest()[:16]
 
     def blob(self, name: str) -> Blob:
-        """Build legacy and optional point attributes on first use."""
+        """Build legacy buffers, alternate views and optional attributes on first use."""
         b = self.blobs.get(name)
         if b is None:
             with self._blob_lock:
@@ -868,6 +930,8 @@ class State:
                 if b is None:
                     if name == "roles_v2":
                         raw = self.roles_p[self.morton].tobytes()
+                    elif name in ("view_v2_1", "view_v2_2"):
+                        raw = self._pack_v2_view(int(name[-1]))
                     elif name in ("kingdom_v2", "human_v2"):
                         if self.meta is None:
                             raw = bytes(self.base.N)
@@ -1387,9 +1451,23 @@ from contextlib import asynccontextmanager
 
 
 @asynccontextmanager
-async def _lifespan(_app):
+async def _lifespan(app):
+    app.state.phylo_request_limiter = CapacityLimiter(6)
     _startup()
     yield
+
+
+class AtlasGZipMiddleware(GZipMiddleware):
+    async def __call__(self, scope, receive, send):
+        async def send_response(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                if headers.get("content-encoding") == "identity":
+                    # Mark negotiated identity bodies as handled while they pass through gzip middleware.
+                    del headers["content-encoding"]
+            await send(message)
+
+        await super().__call__(scope, receive, send_response)
 
 
 class PrivateAtlasAuth:
@@ -1423,7 +1501,10 @@ class PrivateAtlasAuth:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 cache = headers.get("cache-control")
-                headers["Cache-Control"] = cache.replace("public, ", "private, ") if cache and cache.startswith("public, ") else "private, no-cache"
+                headers["Cache-Control"] = (
+                    cache.replace("public, ", "private, ") if cache and cache.startswith("public, ")
+                    else "private, no-store"
+                )
                 headers.add_vary_header("Authorization")
             await send(message)
 
@@ -1436,8 +1517,8 @@ def configure_private_auth(app: FastAPI) -> None:
 
 
 app = FastAPI(title="AFDB-2M Protein Universe Atlas", version="1.0", lifespan=_lifespan)
-# JSON + static text. Point buffers set Content-Encoding themselves (pre-compressed), which this skips.
-app.add_middleware(GZipMiddleware, minimum_size=512, compresslevel=GZIP_LEVEL)
+# JSON and static text use middleware compression unless the endpoint has already negotiated encoding.
+app.add_middleware(AtlasGZipMiddleware, minimum_size=512, compresslevel=GZIP_LEVEL)
 configure_private_auth(app)
 BASE: Base | None = None
 META_IDX: MetaIndex | None = None
@@ -1495,19 +1576,14 @@ def maybe_reload(force: bool = False) -> bool:
         new = State(BASE, v, META_IDX)
         new.build_wire()
         t0 = time.time()
-        # gzip of the v2 buffers is what browsers fetch over http:// -> have it before the swap (disk-cached:
-        # a restart just reads ~10 MB); legacy v1 gzip + all brotli variants finish in the background.
-        list(_zpool.map(lambda b: b.ensure("gzip"), list(new.blobs.values())))
+        # Have the live v2 gzip buffers ready before the swap; Brotli finishes in the background.
+        list(_zpool.map(lambda b: b.ensure("gzip"), new.blobs.values()))
         new.wire_gzip_s = time.time() - t0
         STATE = new
 
-        def _background(st: State) -> None:
-            for k in ("preview", "full"):
-                st.blob(k).ensure("gzip")
-            if brotli is not None:
-                for k in ("preview_v2", "full_v2", "view_v2_1", "view_v2_2", "preview", "full"):
-                    _zpool.submit(st.blob(k).ensure, "br")
-        threading.Thread(target=_background, args=(new,), daemon=True).start()
+        if brotli is not None:
+            for k in ("preview_v2", "full_v2"):
+                _zpool.submit(new.blobs[k].ensure, "br")
         log(f"wire v{v}: content_sig {new.content_sig}; raw build {new.wire_build_s:.2f}s, v2 gzip ready in "
             f"{new.wire_gzip_s:.2f}s")
         return True
@@ -1693,10 +1769,13 @@ def blob_response(request: Request, blob: Blob, s: State, v: str | None, sig: st
     """Pre-compressed binary body. `?v=<content_sig>` (current) -> immutable for a year; otherwise no-cache +
     ETag revalidation. br if accepted, else gzip, else identity; 304 on a matching If-None-Match."""
     ae = parse_accept_encoding(request.headers.get("accept-encoding"))
-    enc = "br" if ("br" in ae and brotli is not None and "br" in blob.enc) else ("gzip" if "gzip" in ae else None)
-    if enc == "gzip" and "gzip" not in blob.enc and len(blob.raw) > (4 << 20):
-        enc = None              # big legacy buffer still compressing in the background: never block a request
-    body = blob.raw if enc is None else blob.ensure(enc)
+    lazy_points = blob.name in ("preview", "full", "view_v2_1", "view_v2_2")
+    if "br" in ae and brotli is not None and (
+        "br" in blob.enc or (lazy_points and ("gzip" not in ae or blob.path("br").is_file()))
+    ):
+        enc = "br"
+    else:
+        enc = "gzip" if "gzip" in ae else None
     sig = s.content_sig if sig is None else sig
     headers = {"Cache-Control": IMMUTABLE if v == sig else "no-cache",
                "Vary": "Accept-Encoding", "ETag": blob.etag(enc), "X-Atlas-Version": str(s.version),
@@ -1707,8 +1786,8 @@ def blob_response(request: Request, blob: Blob, s: State, v: str | None, sig: st
         tags = {t.strip().removeprefix("W/") for t in inm.split(",")}
         if "*" in tags or any(t.startswith(f'"{blob.hash}.') for t in tags):
             return Response(status_code=304, headers=headers)
-    if enc is not None:
-        headers["Content-Encoding"] = enc
+    body = blob.raw if enc is None else blob.ensure(enc)
+    headers["Content-Encoding"] = enc or "identity"
     return Response(content=body, media_type="application/octet-stream", headers=headers)
 
 
@@ -1919,16 +1998,19 @@ def phylo_search(q: str = Query(..., min_length=1), limit: int = 25):
 
 
 @app.get("/api/phylo/family/{family_id}")
-def phylo_family(family_id: str, highlight: str | None = None, limit: int = 24):
+async def phylo_family(request: Request, family_id: str, highlight: str | None = None, limit: int = 24):
     store = phylo_store()
     s = state()
     dom_id = BASE.resolve(highlight) if highlight is not None else None
+    family_key = family_id.strip()
+    limiter = request.app.state.phylo_request_limiter if family_key.startswith(("deep:", "nb:")) else None
     try:
-        if family_id.strip().startswith("deep:"):
-            family = store.get_family(family_id, s, highlight_dom_id=dom_id,
-                                      shards=SHARD3D, incoming=INCOMING_DOMAIN, ca_store=CA, max_hits=limit)
+        if family_key.startswith("deep:"):
+            build = partial(store.get_family, family_id, s, highlight_dom_id=dom_id,
+                            shards=SHARD3D, incoming=INCOMING_DOMAIN, ca_store=CA, max_hits=limit)
         else:
-            family = store.get_family(family_id, s, highlight_dom_id=dom_id)
+            build = partial(store.get_family, family_id, s, highlight_dom_id=dom_id)
+        family = await to_thread.run_sync(build, limiter=limiter)
     except KeyError:
         family = None
     except DeepResiduesUnavailable as e:
@@ -1939,7 +2021,11 @@ def phylo_family(family_id: str, highlight: str | None = None, limit: int = 24):
 
 
 @app.get("/api/phylo/protein/{query}")
-def phylo_protein(query: str):
+async def phylo_protein(request: Request, query: str):
+    return await to_thread.run_sync(_phylo_protein, query, limiter=request.app.state.phylo_request_limiter)
+
+
+def _phylo_protein(query: str):
     store = phylo_store()
     s = state()
     dom_id = BASE.resolve(query)
@@ -1959,22 +2045,37 @@ def phylo_protein(query: str):
     }
 
 
+async def _cached_phylo_response(request: Request, key: tuple, build) -> Response:
+    bodies = _json_cache.get(key)
+    if bodies is None:
+        bodies = await to_thread.run_sync(_json_cache.get_or_build, key, build,
+                                          limiter=request.app.state.phylo_request_limiter)
+    return _json_cached_response(request, *bodies)
+
+
 @app.get("/api/phylo/neighborhood/{query}")
-def phylo_neighborhood(query: str, limit: int = 24):
+async def phylo_neighborhood(request: Request, query: str, limit: int = 24):
     store = phylo_store()
     if not hasattr(store, "build_neighborhood_phylo"):
         raise HTTPException(503, "3D neighborhood alignments are unavailable")
-    dom_id = BASE.resolve(query)
-    return store.build_neighborhood_phylo(dom_id, state(), max_members=min(max(limit, 4), 32))
+    s = state()
+    dom_id = s.base.resolve(query)
+    limit = min(max(limit, 4), 32)
+    return await _cached_phylo_response(request, ("neighborhood", s.version, dom_id, limit),
+                                        partial(store.build_neighborhood_phylo, dom_id, s, max_members=limit))
 
 
 @app.get("/api/phylo/deep/{query}")
-def phylo_deep(query: str, limit: int = 24):
+async def phylo_deep(request: Request, query: str, limit: int = 24):
     store = phylo_store()
     s = state()
-    dom_id = BASE.resolve(query)
+    dom_id = s.base.resolve(query)
+    limit = min(max(limit, 4), 32)
+    incoming = INCOMING_DOMAIN
+    incoming_sig = getattr(incoming, "sig", getattr(incoming, "signature", None))
     try:
-        return store.build_deep_phylo(dom_id, s, SHARD3D, INCOMING_DOMAIN, CA, min(max(limit, 4), 32))
+        return await _cached_phylo_response(request, ("deep", s.version, dom_id, limit, incoming_sig),
+                                            partial(store.build_deep_phylo, dom_id, s, SHARD3D, incoming, CA, limit))
     except DeepResiduesUnavailable as e:
         raise HTTPException(503, str(e)) from e
 
@@ -2064,7 +2165,7 @@ def search(q: str = Query(..., min_length=1), limit: int = 20):
     elif term.isdigit() and len(term) <= 16 and 0 <= int(term) < BASE.N:
         results = s.briefs([int(term)])
     elif s.meta is not None:
-        hits = s.meta.search(term, limit=limit)
+        hits = s.meta.search(term, limit=limit, allow_remote=False)
         results = [{**s.brief(int(hit["dom_id"]), hit),
                     **{k: hit[k] for k in ("title", "gene", "organism", "superkingdom",
                                           "superkingdom_name", "match_source") if hit.get(k) is not None}}
@@ -2144,8 +2245,23 @@ def phylo_counts(store: PhyloStore) -> dict:
 
 
 @app.get("/api/stats")
-def stats(compact: bool = False):
+def stats(request: Request, compact: bool = False):
     s = state()
+    if not compact:
+        return _stats_data(s, compact=False)
+    key = ("stats", s.version, s.sigs.get("continents"), s.plddt is not None,
+           PHYLO is not None, SHARD3D is not None, INCOMING_DOMAIN is not None)
+    if s.plddt is None:
+        # The browser polls progress while the pLDDT file is building.
+        try:
+            progress_version = CONF_LOG.stat().st_mtime_ns
+        except OSError:
+            progress_version = None
+        key += (progress_version,)
+    return _json_cached_response(request, *_json_cache.get_or_build(key, lambda: _stats_data(s, compact=True)))
+
+
+def _stats_data(s: State, compact: bool) -> dict:
     clusters = s.clusters
     phylo_stats = None if PHYLO is None else phylo_counts(PHYLO)
     if compact:
@@ -2154,40 +2270,38 @@ def stats(compact: bool = False):
         if phylo_stats is not None:
             phylo_stats = {k: phylo_stats[k] for k in ("n_families", "n_placed_total", "discovery_counts")}
     result = {
-        "n_proteins": BASE.N, "version": s.version, "uptime_s": round(time.time() - _started, 1),
+        "n_proteins": BASE.N, "version": s.version,
         "total_pairs_screened": int(BASE.N) * int(BASE.N),
         "total_local_alignments": int(BASE.N) * 100_000,
         "total_3d_alignments": None if SHARD3D is None else SHARD3D.total_edges,
         "roles_available": s.roles_p is not None, "roles_sig": s.roles_sig,
         "continent_network_available": s.continent_net is not None,
         "phylo_available": PHYLO is not None, "phylo_stats": phylo_stats,
-        "base_load_s": round(BASE.load_s, 3), "state_build_s": round(s.build_s, 3),
-        "meta_header": BASE.header, "total_residues": BASE.header["total_res"],
         "plddt_status": "ready" if s.plddt is not None else "building",
         "plddt_progress": None if s.plddt is not None else conf_progress(),
-        "plddt_mean": s.summary["plddt_mean"],
-        "sources": s.sources, "views": [{k: v for k, v in vv.items() if k != "cols"} for vv in VIEWS],
+        "sources": s.sources,
         "clusters": clusters,
         "continents": s.continents,
         "continent_method": (s.continent_annotations or {}).get("method"),
         "continent_sig": s.sigs.get("continents"),
-        "length": s.summary["length"], "deg": s.summary["deg"],
-        "grid": {"cells": GRID * GRID, "coord_lim": COORD_LIM},
+        "length": s.summary["length"],
         "content_sig": s.content_sig,
         "kingdom_sig": s.kingdom_sig,
         "kingdom_available": s.meta is not None,
-        "wire": {"format": WIRE_FORMAT, "n_preview_v2": int(len(s.preview_v2_indices())),
-                 "sizes": {k: b.sizes() for k, b in list(s.blobs.items())}},
-        "ca_store": None if CA is None else CA.prefix,
     }
-    if compact:
-        for key in ("meta_header", "views", "grid", "wire", "ca_store", "base_load_s", "state_build_s", "uptime_s",
-                    "total_residues", "deg", "plddt_mean"):
-            result.pop(key)
-    else:
+    if not compact:
         topo = BASE.topo
         rec = topo.get("reciprocity_and_asymmetry", {}).get("reciprocity", {})
         result.update({
+            "uptime_s": round(time.time() - _started, 1),
+            "base_load_s": round(BASE.load_s, 3), "state_build_s": round(s.build_s, 3),
+            "meta_header": BASE.header, "total_residues": BASE.header["total_res"],
+            "plddt_mean": s.summary["plddt_mean"], "deg": s.summary["deg"],
+            "views": [{k: v for k, v in vv.items() if k != "cols"} for vv in VIEWS],
+            "grid": {"cells": GRID * GRID, "coord_lim": COORD_LIM},
+            "wire": {"format": WIRE_FORMAT, "n_preview_v2": int(len(s.preview_v2_indices())),
+                     "sizes": {k: b.sizes() for k, b in list(s.blobs.items())}},
+            "ca_store": None if CA is None else CA.prefix,
             "deep_domain_index_available": INCOMING_DOMAIN is not None,
             "percolation_snorm": [
                 {k: p[k] for k in ("threshold_snorm", "giant_frac", "n_components", "n_singletons")}
