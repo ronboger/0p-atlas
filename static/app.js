@@ -324,8 +324,14 @@ void main() {
       for (let i = 0; i < n; i++) xy[i] = a[i] | (b[i] << 8) | (c[i] << 16) | (d[i] << 24);
       return { hdr, n, pos: new Int16Array(xy.buffer), decodeMs: performance.now() - t0 };
     }
-    async function fetchBuf(url, onProg) {
-      const r = await fetch(url);
+    async function fetchBuf(url, onProg, priority) {
+      let r;
+      try {
+        r = priority ? await fetch(url, { priority }) : await fetch(url);
+      } catch (err) {
+        if (!priority || !(err instanceof TypeError)) throw err;
+        r = await fetch(url);
+      }
       if (!r.ok) throw new Error(url + ' → ' + r.status);
       const sig = r.headers.get('x-content-sig');
       const total = +r.headers.get('x-raw-bytes') || 0;    // decoded size (Content-Length is the gzip size)
@@ -355,7 +361,7 @@ self.onmessage = async (e) => {
   const { id, url } = e.data;
   try {
     let last = 0;
-    const { buf } = await C.fetchBuf(url, (f) => { if (f - last > 0.02 || f === 1) { last = f; self.postMessage({ id, prog: f }); } });
+    const { buf } = await C.fetchBuf(url, (f) => { if (f - last > 0.02 || f === 1) { last = f; self.postMessage({ id, prog: f }); } }, 'low');
     const out = C.decodePoints(buf);
     const rt = performance.getEntriesByName(url).pop();          // transferSize 0 == HTTP cache hit
     out.transfer = rt ? { transferSize: rt.transferSize, encodedBodySize: rt.encodedBodySize, decodedBodySize: rt.decodedBodySize } : null;
@@ -373,7 +379,7 @@ self.onmessage = async (e) => {
       w.onerror = () => { for (const j of jobs.values()) j.fallback(); jobs.clear(); w = null; };
     } catch (e) { w = null; }
     async function mainThread(url, onProg) {
-      const { buf } = await fetchBuf(url, onProg);
+      const { buf } = await fetchBuf(url, onProg, 'low');
       return codec.decodePoints(buf);
     }
     return (url, onProg) => {
@@ -543,8 +549,13 @@ self.onmessage = async (e) => {
   const ov = $('overlay'); const ctx = ov.getContext('2d');
   function resize() {
     S.W = window.innerWidth; S.H = window.innerHeight;
-    for (const c of [glc, ov]) { c.width = Math.round(S.W * DPR); c.height = Math.round(S.H * DPR); }
+    const dpr = window.devicePixelRatio || 1;
+    const glDpr = Math.min(dpr, 1.5), overlayDpr = Math.min(dpr, 2);
+    // Both canvases cover the same CSS viewport. Scale only the backing buffers.
+    glc.width = Math.round(S.W * glDpr); glc.height = Math.round(S.H * glDpr);
+    ov.width = Math.round(S.W * overlayDpr); ov.height = Math.round(S.H * overlayDpr);
     ctx.setTransform(ov.width / S.W, 0, 0, ov.height / S.H, 0, 0);
+    tipSize = null;
     S.dirty = true; syncPlotLayout(); sizeMol(); sizeEgo();
   }
   window.addEventListener('resize', resize);
@@ -555,7 +566,7 @@ self.onmessage = async (e) => {
     const k = ppu();
     const plotShare = S.fromView + (S.toView - S.fromView) * smoother(S.morphT);
     const drawZoom = Math.pow(S.zoom, 1 - plotShare);
-    const sizePx = Math.max(1.5, S.size * DPR * Math.pow(drawZoom, 0.35));
+    const sizePx = Math.max(1.5, S.size * (glc.width / S.W) * Math.pow(drawZoom, 0.35));
     const nRatio = S.n ? S.nTotal / S.n : 1;
     let energy = nRatio * Math.pow(drawZoom, 1.15) * Math.pow(2.6 / sizePx, 2);         // §1.5
     energy *= 1 - 0.45 * plotShare;
@@ -977,10 +988,10 @@ self.onmessage = async (e) => {
     glc.style.cursor = hit ? 'pointer' : '';
     if (!hit) { hideTip(); return; }
     const { node, edge } = hit;
-    tip.innerHTML = node
+    setTipContent(node
       ? `<b>${esc(networkName(node.id))}</b><br>${fixed(node.pct, 1, '%')} of proteins · TM ≥ 0.5 · ${fmt(node.within_tm05)} within · ${fmt(node.cross_tm05)} across galaxies`
       : `<b>${esc(networkName(edge.source))} ↔ ${esc(networkName(edge.target))}</b><br>` +
-        `${fmt(edge.n_tm05)} same-fold bridges (TM ≥ 0.5) · mean TM ${fixed(edge.mean_tm, 2)}`;
+        `${fmt(edge.n_tm05)} same-fold bridges (TM ≥ 0.5) · mean TM ${fixed(edge.mean_tm, 2)}`);
     positionTip(x, y);
   }
   function clickNetwork(x, y) {
@@ -1162,7 +1173,6 @@ self.onmessage = async (e) => {
     (S.kingdom >= 0 ? `&kingdom=${S.kingdom}` : '');
   let hoverBusy = false, hoverNext = null, hoverEpoch = 0, roleDescriptionTimer = 0;
   function clearHover() {
-    clearTimeout(roleDescriptionTimer);
     hoverEpoch++; hoverNext = null; S.hover = null; S.ovDirty = true; hideTip();
     network.hover = null; glc.style.cursor = '';
   }
@@ -1207,37 +1217,58 @@ self.onmessage = async (e) => {
     });
   }
   const tip = $('tooltip');
+  tip.style.left = tip.style.top = '0';
+  let lastTipKey = null, lastTipTitle = '', tipSize = null, tipX = 0, tipY = 0;
+  function setTipContent(html) {
+    lastTipKey = null;
+    tipSize = null;
+    tip.innerHTML = html;
+  }
   function showTip(h, sx, sy) {
-    if (S.toView === 1) {
-      if (!h.title) {
-        clearTimeout(roleDescriptionTimer);
+    const roles = S.toView === 1;
+    const key = `${S.toView}:${h.dom_id}`;
+    const title = roles ? h.title || (key === lastTipKey ? lastTipTitle : '') : '';
+    if (key !== lastTipKey || title !== lastTipTitle) {
+      clearTimeout(roleDescriptionTimer);
+      setTipContent(roles
+        ? `<b>${esc(h.uniprot)}</b><br>${esc(title || 'Description unavailable')}<br>` +
+          `${fmt(h.deg_snorm8)} structural neighbors · Bridge score ${fixed(h.bridge_p, 2)}`
+        : `<b>${esc(h.uniprot)}</b> · ${fmt(h.L)} aa<br>${contDot(h.cluster)} ${esc(contName(h.cluster))}<br>${fmt(h.deg_snorm8)} structural neighbors` +
+          (h.plddt != null ? ` · pLDDT ${h.plddt.toFixed(1)}` : ''));
+      lastTipKey = key;
+      lastTipTitle = title;
+      if (roles && !title) {
+        const epoch = hoverEpoch;
         roleDescriptionTimer = setTimeout(async () => {
-          const epoch = hoverEpoch;
           try {
             const { items } = await api(`/api/descriptions?ids=${encodeURIComponent(h.uniprot)}`);
-            const title = items[h.uniprot]?.title;
-            if (title && epoch === hoverEpoch && S.hover?.dom_id === h.dom_id) {
-              S.hover.title = title;
-              showTip(S.hover, sx, sy);
+            const description = items[h.uniprot]?.title;
+            if (description && epoch === hoverEpoch && lastTipKey === key && S.hover?.dom_id === h.dom_id) {
+              S.hover.title = description;
+              showTip(S.hover, tipX, tipY);
             }
           } catch { /* cached metadata may be unavailable */ }
         }, 140);
       }
-      tip.innerHTML = `<b>${esc(h.uniprot)}</b><br>${esc(h.title || 'Description unavailable')}<br>` +
-        `${fmt(h.deg_snorm8)} structural neighbors · Bridge score ${fixed(h.bridge_p, 2)}`;
-    } else {
-      tip.innerHTML = `<b>${esc(h.uniprot)}</b> · ${fmt(h.L)} aa<br>${contDot(h.cluster)} ${esc(contName(h.cluster))}<br>${fmt(h.deg_snorm8)} structural neighbors` +
-        (h.plddt != null ? ` · pLDDT ${h.plddt.toFixed(1)}` : '');
     }
     positionTip(sx, sy);
   }
   function positionTip(sx, sy) {
-    tip.classList.remove('hidden');
-    const r = tip.getBoundingClientRect();
-    tip.style.left = Math.min(S.W - r.width - 8, sx + 16) + 'px';
-    tip.style.top = Math.min(S.H - r.height - 8, sy + 16) + 'px';
+    tipX = sx; tipY = sy;
+    if (!tipSize) {
+      tip.classList.remove('hidden');
+      tipSize = tip.getBoundingClientRect();
+    }
+    const { width, height } = tipSize;
+    const x = Math.min(S.W - width - 8, sx + 16), y = Math.min(S.H - height - 8, sy + 16);
+    tip.style.transform = `translate(${x}px, ${y}px)`;
   }
-  function hideTip() { tip.classList.add('hidden'); }
+  function hideTip() {
+    clearTimeout(roleDescriptionTimer);
+    lastTipKey = null;
+    tipSize = null;
+    tip.classList.add('hidden');
+  }
   async function clickAt(sx, sy) {
     if (S.toView === 2) { clickNetwork(sx, sy); return; }
     if (S.morphT < 1) return;
@@ -2709,10 +2740,10 @@ self.onmessage = async (e) => {
         const node = leaves[i], m = node.member;
         b.onpointerenter = (e) => {
           trace(node);
-          tip.innerHTML = `<b>${esc(m.uniprot)}${m.title ? ` · ${esc(m.title)}` : ''}</b>
+          setTipContent(`<b>${esc(m.uniprot)}${m.title ? ` · ${esc(m.title)}` : ''}</b>
             <br>${esc(m.organism || 'Organism unavailable')} · ${esc(m.superkingdom_name || 'Unknown domain')}
             ${m.L != null ? `<br>${fmt(m.L)} aa · pLDDT ${phyloNumber(m.plddt, 1)}` : ''}
-            ${m.loo_anomaly != null ? ` · Leave-one-out score ${phyloNumber(m.loo_anomaly)}` : ''}`;
+            ${m.loo_anomaly != null ? ` · Leave-one-out score ${phyloNumber(m.loo_anomaly)}` : ''}`);
           positionTip(e.clientX, e.clientY);
         };
         b.onpointerleave = () => { trace(null); hideTip(); };
@@ -3149,7 +3180,7 @@ self.onmessage = async (e) => {
         const x = e.clientX - left - logoScroll.clientLeft - (gutter?.offsetWidth || 0);
         const index = Math.floor((x + logoScroll.scrollLeft) / LOGO_COL_WIDTH);
         if (x < 0 || index < 0 || index >= columns.length) { hideTip(); return; }
-        if (index !== logoIndex || tip.classList.contains('hidden')) tip.innerHTML = updateLogoReadout(index);
+        if (index !== logoIndex || tip.classList.contains('hidden')) setTipContent(updateLogoReadout(index));
         positionTip(e.clientX, e.clientY);
       };
       logoScroll.onpointerleave = hideTip;
@@ -3758,7 +3789,8 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
       const prev = codec.decodePoints((await prevP).buf);
       await uploadPoints(prev); syncPlddtControls();
       S.timing.preview = performance.now() - T0; S.timing.previewDecode = prev.decodeMs;
-      refreshBookmarks();
+      // The map's frame is already queued. Defer bookmarks until that draw yields to paint.
+      requestAnimationFrame(() => setTimeout(refreshBookmarks, 0));
       if (location.hash.length > 1 && S.toView === 0 && !S.sel) selectFromHash();
       const st = await statsP;
       const full = await loadFull(st.content_sig, (f) => { bar.style.width = (8 + 92 * f) + '%'; });
