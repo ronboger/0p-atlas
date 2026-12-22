@@ -90,14 +90,17 @@
       <button data-kingdom="3" aria-pressed="false">Eukaryota</button>
       <button data-kingdom="9" aria-pressed="false">Human</button>
     </div>
-    <label class="row">Length ≥ <span class="mono" id="v-lmin"></span>
-      <input type="range" id="f-lmin" min="0" max="100" value="0"></label>
-    <label class="row">Length ≤ <span class="mono" id="v-lmax"></span>
-      <input type="range" id="f-lmax" min="0" max="100" value="100"></label>
-    <label class="row" id="row-deg">Structural neighbors ≥ <span class="mono" id="v-deg"></span>
-      <input type="range" id="f-deg" min="0" max="500" value="0"></label>
-    <label class="row" id="row-plddt">Confidence ≥ <span class="mono" id="v-plddt"></span>
-      <input type="range" id="f-plddt" min="0" max="95" value="0"></label>
+    <details class="more-filters">
+      <summary>Length, neighbor &amp; confidence filters</summary>
+      <label class="row">Length ≥ <span class="mono" id="v-lmin"></span>
+        <input type="range" id="f-lmin" min="0" max="100" value="0"></label>
+      <label class="row">Length ≤ <span class="mono" id="v-lmax"></span>
+        <input type="range" id="f-lmax" min="0" max="100" value="100"></label>
+      <label class="row" id="row-deg">Structural neighbors ≥ <span class="mono" id="v-deg"></span>
+        <input type="range" id="f-deg" min="0" max="500" value="0"></label>
+      <label class="row" id="row-plddt">Confidence ≥ <span class="mono" id="v-plddt"></span>
+        <input type="range" id="f-plddt" min="0" max="95" value="0"></label>
+    </details>
   </section>
   <section>
     <details>
