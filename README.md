@@ -1,13 +1,13 @@
-# 0p-Atlas — Mapping the Protein Structure Universe
+# 0p-Atlas — Mapping the Universe of Folds
 
-**Live site:** [atlas.0psearch.com](https://atlas.0psearch.com)
+**Live site:** [atlas.0psearch.com](https://atlas.0psearch.com) · **Technical note & citation:** [TECHNICAL_NOTE.md](TECHNICAL_NOTE.md) · **Dataset (Zenodo):** [10.5281/zenodo.25535517](https://doi.org/10.5281/zenodo.25535517)
 
 Interactive web application and data-preparation tools for exploring all **2,026,453** AlphaFold DB cluster representatives (AFDB-2M) aligned all-vs-all with zero-parameter (`0p`) structural search ([ronboger/zerop](https://github.com/ronboger/zerop)).
 
 ## What is in the site
 
 - **Fold Map**: WebGL2 density-compensated HDR splatting of all 2,026,453 proteins across 16 structural galaxies, with dark and light ("scientific atlas") themes, progressive Morton-sorted wire streaming (`AFDBPTS2/morton0-v1`), galaxy spotlighting, frosted galaxy labels, color modes (`Galaxy`, `Fold type`, `Kingdom`, `Length`, `Confidence`, `Neighbors`), Bezier neighbor arcs, and per-protein 2-hop neighborhood graphs.
-- **Phylogeny & MSAs**: Live MSAs and trees for all 2.03M proteins in two modes — **Homologs** (78,847 strict full-length families with Structure+Seq ML trees plus on-the-fly 3D Homolog MSAs) and **Deep Domains** (cross-architecture shared-domain maps, double-affine split-domain MSAs via AVX2-accelerated `libfast_star_msa.so`, and exact balanced minimum-evolution `bmel` trees) — alongside `All Families`, `Dark / Unannotated`, and `Fusion Hubs` browsing.
+- **Phylogeny & MSAs**: Live MSAs and trees for all 2.03M proteins in two modes — **Full-length** (78,847 strict full-length families with Structure+Seq ML trees plus on-the-fly 3D Homolog MSAs) and **Domain-level** (cross-architecture shared-domain maps, double-affine split-domain MSAs via AVX2-accelerated `libfast_star_msa.so`, and exact balanced minimum-evolution `bmel` trees) — alongside `All Families`, `Dark / Unannotated`, and `Fusion Hubs` browsing.
 - **3D Structure & Superposition Viewer**: Instanced WebGL2 Cα tube renderer with per-pixel depth occlusion, aligned-core focus mode, and on-the-fly structural superposition (TM-align-style DP + Kabsch) directly from local binary Cα stores or PDB files.
 - **Search & Metadata**: Full-text search over protein titles, genes, organisms, Pfam/PGAP annotations, and UniProt accessions backed by SQLite FTS5, NCBI taxonomy arrays, and lazy UniProt REST lookup.
 
