@@ -27,3 +27,4 @@ tests/browser/shots/
 .DS_Store
 *.swp
 *.swo
+.cli-swarm/

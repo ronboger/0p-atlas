@@ -6,6 +6,7 @@ import ctypes
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -109,6 +110,68 @@ def test_reverse_csr_wire_format(tmp_path):
     assert len(data) == 20 * read_offsets[-1]
     assert list(record.iter_unpack(data)) == rows
     assert json.loads((tmp_path / 'incoming_domain.json').read_text())['schema'] == 'afdb_incoming_domain_v1'
+
+
+@pytest.mark.parametrize('resident_tm_t', [True, False])
+def test_top32_deep_candidates(tmp_path, monkeypatch, resident_tm_t):
+    import phylo_store
+
+    lengths = np.array([1000, 400, 950, 200, 430, 410], dtype=np.uint16)
+
+    def column(values, dtype):
+        data = np.zeros((len(lengths), len(values)), dtype=dtype)
+        data[1] = values
+        return data
+
+    state = SimpleNamespace(
+        base=SimpleNamespace(L=lengths),
+        top_t=column([2, 3, 4, 5, 0, 2**32 - 1, 1], np.uint32),
+        top_tm_q=column([.40, .13, .27, .45, .43, .45, 1], np.float32),
+    )
+    tm_t = column([.19, .31, .29, .46, .22, .45, 1], '<f4')
+    lr_q = column([.32, .45, .30, np.nan, .38, .45, 1], np.float32)
+    k = column([145, 65, 168, 200, 150, 200, 400], np.uint16)
+    kh = column([86, 42, 115, 150, 70, 150, 400], np.uint16)
+    if resident_tm_t:
+        state.top_tm_t, state.top_lrlddt_q = tm_t, lr_q
+        state.top_k, state.top_kh = k, kh
+    else:
+        state.top_lr_q, state.top_k_aln, state.top_kh_aln = lr_q, k, kh
+        path = tmp_path / 'top32_tm_t.f32'
+        tm_t.tofile(path)
+        monkeypatch.setattr(phylo_store, '_TOP32_TM_T', path)
+
+    store = phylo_store.PhyloStore.__new__(phylo_store.PhyloStore)
+    store._atlas = SimpleNamespace(family_id_for_protein=lambda _: None)
+    store._deep_placements = lambda *_: ()
+    hits, available = store._deep_candidates(1, state, shards=None, incoming=None)
+    by_id = {hit.dom_id: hit for hit in hits}
+    assert available
+    assert {tid: hit.role for tid, hit in by_id.items()} == {
+        2: 'larger_host', 3: 'compact_domain', 4: 'distant_homolog',
+    }
+    assert all(hit.direction == 'out' for hit in hits)
+    assert all(hit.q_span is None and hit.t_span is None for hit in hits)
+    assert by_id[2].metrics['tm_q'] == pytest.approx(.40)
+    assert by_id[2].metrics['lr_q'] == pytest.approx(.32)
+    assert by_id[2].metrics['lr_t'] is None
+
+    exact = {key: np.array(values) for key, values in {
+        'tids': [2, 3], 'tm_q': [.39, .13], 'tm_t': [.18, .31],
+        'lr_q': [.31, .45], 'lr_t': [.29, .20], 'k': [145, 65], 'kh': [86, 42],
+        'q_start': [10, 10], 'q_end': [154, 74], 't_start': [200, 15], 't_end': [344, 79],
+    }.items()}
+    shards = SimpleNamespace(domain_edges=lambda _: exact)
+    hits, available = store._deep_candidates(1, state, shards, incoming=None)
+    by_id = {hit.dom_id: hit for hit in hits}
+    assert available and set(by_id) == {2, 4}
+    assert by_id[2].q_span == (10, 154)
+    assert by_id[2].t_span == (200, 344)
+    assert by_id[2].metrics['lr_t'] == pytest.approx(.29)
+    assert by_id[4].q_span is None
+
+    state.top_tm_q = None
+    assert store._deep_candidates(1, state, shards=None, incoming=None) == ([], False)
 
 
 def test_distance_tree_bmel_and_nj_fallback(monkeypatch):

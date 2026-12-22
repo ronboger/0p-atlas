@@ -1973,16 +1973,25 @@ self.onmessage = async (e) => {
 
   // ---------------------------------------------------------------- phylogeny workspace
   const PHYLO_FEEDS = [
-    ['largest', 'All Families', '78,847 strict full-length clusters (well-folded, ≥ 2 reps, TM ≥ 0.55). Search any of the 2.03M proteins above for an instant live MSA & tree.'],
-    ['novel', 'Dark / Unannotated', 'No Pfam 39 or PGAP 13 sequence-profile hit: 8,585 fully uncharacterized families listed first, then 10,365 partially unannotated (bridge) families.'],
-    ['fusions', 'Fusion Hubs', 'Top 50 domain families reused with the most distinct partner domain families inside multi-domain fusion proteins.'],
+    ['largest', 'All Families', 'Full-length structural families (≥2 well-folded proteins, TM ≥ 0.55) covering 549k proteins. Search any of all 2.03M proteins above for a live MSA & tree.'],
+    ['dark', 'Dark / Unannotated', 'Structural families with no Pfam, PGAP, or UniProt domain annotation — uncharacterized folds across the tree of life.'],
+    ['fusions', 'Fusion Hubs', 'Multi-domain proteins whose separate domains match two or more distinct structural families (domain fusions & architecture bridges).'],
   ];
+  const PHYLO_FEED_API_KIND = { dark: 'novel' };
+  const phyloFeedApiKind = (kind) => PHYLO_FEED_API_KIND[kind] || kind;
   const PHYLO_EXAMPLES = [
     ['U2UMQ6', 'AsCas12a', 'AsCas12a (U2UMQ6) — open Shared Domains to see TnpB, RuvC, and Ydc2 homologs'],
     ['Q99ZW2', 'SpCas9', 'SpCas9 (Q99ZW2) — 3D Homolog MSA & standalone HNH / PAM-interacting domains'],
     ['A0A7C5SD50', 'Cas13an13', 'Cas13an13 (A0A7C5SD50) — ancestral Type VI RNase (Yoon et al., Science 2024)'],
-    ['A0A7X9E5P7', 'Carbonic anhydrase', 'Carbonic anhydrase (A0A7X9E5P7) — Bacteria + Eukaryota enzyme family #3070'],
+    ['A0A3D4F8Q1', 'Protein kinase', 'Protein kinase (A0A3D4F8Q1) — family 4 · 545 members across domains with a rich Structure+Seq ML tree & conservation logo'],
   ];
+  const TREE_METHOD_DESCRIPTIONS = {
+    joint_ml: 'Maximum-likelihood tree using both 3D structure and amino-acid sequence — best balance of deep fold and fine divergence.',
+    struct_ml: 'Maximum-likelihood tree from 3D structural states alone (ignores sequence; ideal below 15% sequence identity).',
+    struct_dist: 'Fast balanced minimum-evolution (BME) tree built directly from pairwise 3D structural distances.',
+    neighborhood_3d: 'Balanced minimum-evolution (BME) tree built from pairwise 0p 3D structural distances across the closest homologs.',
+    deep_3d: 'Domain-level BME tree computed over the shared aligned structural core for the selected region.',
+  };
   const TREE_SOURCES = [['joint_ml', 'Structure + Seq ML'], ['struct_ml', 'Structure ML'], ['struct_dist', '3D Distance']];
   const phylo = {
     kind: 'largest', items: [], query: '', total: 0, next: 0, listRequest: null, familyRequest: null,
@@ -2045,7 +2054,7 @@ self.onmessage = async (e) => {
     if (!S.stats) { if (!phylo.familyRequest) phyloMessage('Loading phylogeny data…'); return; }
     const stats = S.stats.phylo_stats;
     $('phylo-stats').textContent = stats
-      ? `MSAs & Trees for all ${(S.stats.n_proteins / 1e6).toFixed(2)}M proteins · ${fmt(stats.n_families)} structural families`
+      ? 'Live MSAs & trees for all 2.03M proteins'
       : 'Phylogeny data unavailable';
     $('phylo-stats').title = stats
       ? `${fmt(stats.n_placed_total)} proteins in ${fmt(stats.n_families)} strict full-length families; live 3D MSAs, BME trees, and Shared Domains on demand for all ${fmt(S.stats.n_proteins)} proteins.`
@@ -2065,11 +2074,14 @@ self.onmessage = async (e) => {
   }
   function renderPhyloFeeds() {
     const counts = S.stats?.phylo_stats?.discovery_counts || {};
-    $('phylo-feeds').innerHTML = PHYLO_FEEDS.map(([kind, label, title]) =>
-      `<button class="phylo-chip" data-kind="${kind}" title="${esc(title)}"
+    $('phylo-feeds').innerHTML = PHYLO_FEEDS.map(([kind, label, title]) => {
+      const apiKind = phyloFeedApiKind(kind);
+      const count = counts[kind] ?? counts[apiKind] ?? (kind === 'largest' ? S.stats?.phylo_stats?.n_families : null);
+      return `<button class="phylo-chip" data-kind="${kind}" title="${esc(title)}"
         aria-pressed="${phylo.feedActive && !phylo.query && kind === phylo.kind}" ${S.stats?.phylo_available ? '' : 'disabled'}>
-        ${esc(label)}<span class="mono">${fmt(counts[kind] ?? (kind === 'largest' ? S.stats?.phylo_stats?.n_families : null))}</span>
-      </button>`).join('');
+        <span class="phylo-chip-label">${esc(label)}</span><span class="mono">${fmt(count)}</span>
+      </button>`;
+    }).join('');
     const desc = $('phylo-feed-desc');
     if (desc) {
       const cur = PHYLO_FEEDS.find(([kind]) => kind === phylo.kind);
@@ -2107,7 +2119,7 @@ self.onmessage = async (e) => {
     if (!append) $('phylo-families').replaceChildren();
     status.textContent = 'Loading families…';
     try {
-      const path = query ? `search?q=${encodeURIComponent(query)}` : `discoveries?kind=${phylo.kind}&offset=${offset}`;
+      const path = query ? `search?q=${encodeURIComponent(query)}` : `discoveries?kind=${phyloFeedApiKind(phylo.kind)}&offset=${offset}`;
       const result = await phyloFetch(path, request.signal);
       if (request.signal.aborted) return;
       const items = query ? result : result.items;
@@ -2600,21 +2612,26 @@ self.onmessage = async (e) => {
     }
     const newickBySource = new Map(sources.map(([key, , newick]) => [key, newick]));
     let source = newickBySource.has(preferred) ? preferred : sources[0][0];
+    const methodDescription = (key) => deep ? TREE_METHOD_DESCRIPTIONS.deep_3d
+      : neighborhood ? TREE_METHOD_DESCRIPTIONS.neighborhood_3d
+        : TREE_METHOD_DESCRIPTIONS[key] || '';
     panel.innerHTML = `<div class="phylo-tree-controls">
       ${deep ? `<div class="deep-domain-trees" role="group" aria-label="Domain structural similarity trees">${sources.map(([key, name]) =>
-        `<button type="button" class="phylo-badge" data-source="${esc(key)}">${esc(name)}</button>`).join('')}</div>`
+        `<button type="button" class="phylo-badge" data-source="${esc(key)}" title="${esc(methodDescription(key))}">${esc(name)}</button>`).join('')}</div>`
         : sources.length > 1 ? `<div class="seg small phylo-seg" role="group" aria-label="Tree source">${sources.map(([key, name]) =>
-          `<button data-source="${key}">${name}</button>`).join('')}</div>` : ''}
+          `<button data-source="${key}" title="${esc(methodDescription(key))}">${esc(name)}</button>`).join('')}</div>` : ''}
       <div class="seg small phylo-seg" role="group" aria-label="Branch layout">
-        <button data-layout="phylogram">Phylogram</button><button data-layout="cladogram">Cladogram</button>
+        <button data-layout="phylogram" title="Phylogram: branch lengths reflect evolutionary / structural distance">Branch lengths</button><button data-layout="cladogram" title="Cladogram: equal-length tips showing branching order only">Topology only</button>
       </div>
       <input class="phylo-input" id="phylo-leaf-search" type="search" placeholder="Filter tree members…" aria-label="Highlight tree members">
       <span id="phylo-leaf-count" class="mono phylo-mode-status" role="status"></span>
     </div>
+    <div id="phylo-tree-method-desc" class="phylo-tree-method-desc tiny muted" role="note"></div>
     <div id="phylo-tree-actions" class="hidden"></div>
     <div id="phylo-tree-scroll" tabindex="0" role="region" aria-label="${deep ? 'Scrollable domain similarity tree' : 'Scrollable phylogenetic tree'}"></div>
     <div id="phylo-tree-scale" class="phylo-tree-scale mono"></div>`;
     const scroll = $('phylo-tree-scroll'), actions = $('phylo-tree-actions'), search = $('phylo-leaf-search'), leafCount = $('phylo-leaf-count'), scale = $('phylo-tree-scale');
+    const methodDesc = $('phylo-tree-method-desc');
     const representative = phyloRepresentative(f), memberByLabel = new Map(), cache = new Map();
     for (const m of f.members) {
       if (m.tree_label) memberByLabel.set(m.tree_label, m);
@@ -2633,6 +2650,7 @@ self.onmessage = async (e) => {
         b.setAttribute('aria-pressed', active);
         b.disabled = !treeHasLengths && b.dataset.layout === 'phylogram';
       });
+      if (methodDesc) methodDesc.textContent = methodDescription(source);
     }
     function showActions(member, focus = false) {
       selected = member;
@@ -2657,16 +2675,19 @@ self.onmessage = async (e) => {
       let first = null, hits = 0;
       scroll.querySelectorAll('.phylo-leaf').forEach((b, i) => {
         const member = leaves[i].member;
-        const match = term && [member.uniprot, member.title, member.organism, member.superkingdom_name]
-          .some((v) => v?.toLowerCase().includes(term));
-        b.classList.toggle('phylo-leaf-match', Boolean(match));
-        b.classList.toggle('phylo-leaf-faint', Boolean(term && !match && !isHighlighted(member)));
+        const match = Boolean(term && [member.uniprot, member.title, member.organism, member.superkingdom_name]
+          .some((v) => v?.toLowerCase().includes(term)));
+        b.classList.toggle('phylo-leaf-match', match);
+        b.classList.toggle('phylo-leaf-highlight', Boolean(isHighlighted(member) && (!term || match)));
+        b.classList.toggle('phylo-leaf-faint', Boolean(term && !match));
         if (match) {
           hits += 1;
           if (!first) first = b;
         }
       });
-      if (leafCount) leafCount.textContent = term ? `${hits} / ${leaves.length} match${hits === 1 ? '' : 'es'}` : '';
+      if (leafCount) leafCount.textContent = term
+        ? `${hits} / ${leaves.length} match${hits === 1 ? '' : 'es'}${hits ? '' : ' — no matching tips'}`
+        : '';
       return first;
     }
     search.oninput = matchLeaves;

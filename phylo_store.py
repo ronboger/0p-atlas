@@ -43,7 +43,9 @@ if Path(_EXPORT_SRC).is_dir():
 
 DEFAULT_PHYLO_DIR = Path(os.environ.get("AFDB_PHYLO_DIR", "/data/ron/afdb_phylo_atlas/prod_bidir3d"))
 AA_ORDER = "ARNDCQEGHILKMFPSTWYV"
-_RESIDUE_DB = str(Path(os.environ.get("AFDB_ROOT", "/data/ron/afdb_cluster_2m_0p_careflect")) / "db" / "afdb_cluster_2m_0p_careflect")
+_AFDB_ROOT = Path(os.environ.get("AFDB_ROOT", "/data/ron/afdb_cluster_2m_0p_careflect"))
+_RESIDUE_DB = str(_AFDB_ROOT / "db" / "afdb_cluster_2m_0p_careflect")
+_TOP32_TM_T = Path(os.environ.get("AFDB_ATLAS_DIR", _AFDB_ROOT / "atlas_data")) / "top32_tm_t.f32"
 _AA_BYTES = np.frombuffer((AA_ORDER + "X" * (256 - len(AA_ORDER))).encode(), dtype=np.uint8)
 _GAP_OPEN, _GAP_EXTEND = np.float32(21.0), np.float32(2.1)
 _DEEP_GAP_OPEN1 = 21.0
@@ -376,6 +378,37 @@ class _DeepAlignment:
     blocks: list[dict]
 
 
+def _top32_deep_edges(s, dom_id):
+    columns = {
+        "tids": getattr(s, "top_t", None),
+        "tm_q": getattr(s, "top_tm_q", None),
+        "lr_q": getattr(s, "top_lrlddt_q", getattr(s, "top_lr_q", None)),
+        "k": getattr(s, "top_k", getattr(s, "top_k_aln", None)),
+        "kh": getattr(s, "top_kh", getattr(s, "top_kh_aln", None)),
+    }
+    if any(values is None for values in columns.values()):
+        return None
+    row = {key: values[dom_id] for key, values in columns.items()}
+    tm_t = getattr(s, "top_tm_t", None)
+    if tm_t is not None:
+        row["tm_t"] = tm_t[dom_id]
+    else:
+        # The server's State leaves target-normalized TM scores on disk.
+        dtype = np.dtype("<f4")
+        row_bytes = len(row["tids"]) * dtype.itemsize
+        try:
+            with _TOP32_TM_T.open("rb") as handle:
+                if os.fstat(handle.fileno()).st_size != len(s.top_t) * row_bytes:
+                    return None
+                raw = os.pread(handle.fileno(), row_bytes, dom_id * row_bytes)
+        except OSError:
+            return None
+        if len(raw) != row_bytes:
+            return None
+        row["tm_t"] = np.frombuffer(raw, dtype=dtype)
+    return row
+
+
 def _eligible_deep_edges(row, dom_id, lengths):
     """Yield coherent, gated edge metrics in displayed-query orientation."""
     ids = row["tids"]
@@ -383,7 +416,9 @@ def _eligible_deep_edges(row, dom_id, lengths):
     lq, lt = int(lengths[dom_id]), lengths[ids[idx]]
     short, long = np.minimum(lq, lt), np.maximum(lq, lt)
     k, kh = row["k"][idx], row["kh"][idx]
-    tm_q, tm_t, lr_q, lr_t = (row[key][idx] for key in ("tm_q", "tm_t", "lr_q", "lr_t"))
+    tm_q, tm_t, lr_q = (row[key][idx] for key in ("tm_q", "tm_t", "lr_q"))
+    target_lr = row.get("lr_t")
+    lr_t = lr_q if target_lr is None else target_lr[idx]
     short_tm = np.where(lq <= lt, tm_q, tm_t)
     short_lr = np.where(lq <= lt, lr_q, lr_t)
     min_tm, min_lr = np.minimum(tm_q, tm_t), np.minimum(lr_q, lr_t)
@@ -392,18 +427,22 @@ def _eligible_deep_edges(row, dom_id, lengths):
     common = ((short > 0) & (k >= np.minimum(60, (4 * short.astype(np.int64) + 4) // 5))
               & (kh >= np.minimum(36, (3 * short.astype(np.int64) + 4) // 5)) & (conf >= 0.50)
               & np.isfinite(tm_q) & np.isfinite(tm_t) & np.isfinite(lr_q) & np.isfinite(lr_t))
-    strong = embedded & (short_tm >= 0.45) & (short_lr >= 0.35) & (cov >= 0.50)
-    rescue = embedded & (short_tm >= 0.32) & (short_lr >= 0.50) & (cov >= 0.40)
-    peer = ~embedded & (min_tm >= 0.30) & (min_tm < 0.55) & (min_lr >= 0.35) & (cov >= 0.50)
+    strong = embedded & (short_tm >= 0.36) & (short_lr >= 0.25) & (cov >= 0.35)
+    rescue = embedded & (short_tm >= 0.28) & (short_lr >= 0.42) & (cov >= 0.30)
+    peer = ~embedded & (min_tm >= 0.26) & (min_tm < 0.55) & (min_lr >= 0.28) & (cov >= 0.40)
     ranking = (0.42 * np.where(embedded, short_tm, min_tm)
                + 0.30 * np.where(embedded, short_lr, min_lr) + 0.16 * cov + 0.12 * conf)
     for i in np.flatnonzero(common & (strong | rescue | peer)):
         j = idx[i]
-        qs, qe, ts, te = (int(row[key][j]) for key in ("q_start", "q_end", "t_start", "t_end"))
-        if not (0 <= qs <= qe < lq and 0 <= ts <= te < lt[i]):
-            continue
-        yield int(ids[j]), (qs, qe), (ts, te), {
-            "tm_q": float(tm_q[i]), "tm_t": float(tm_t[i]), "lr_q": float(lr_q[i]), "lr_t": float(lr_t[i]),
+        q_span = t_span = None
+        if "q_start" in row:
+            qs, qe, ts, te = (int(row[key][j]) for key in ("q_start", "q_end", "t_start", "t_end"))
+            if not (0 <= qs <= qe < lq and 0 <= ts <= te < lt[i]):
+                continue
+            q_span, t_span = (qs, qe), (ts, te)
+        yield int(ids[j]), q_span, t_span, {
+            "tm_q": float(tm_q[i]), "tm_t": float(tm_t[i]), "lr_q": float(lr_q[i]),
+            "lr_t": None if target_lr is None else float(lr_t[i]),
             "k": int(k[i]), "kh": int(kh[i]), "cov": float(cov[i]), "conf": float(conf[i]),
             "rank_score": float(ranking[i]),
         }
@@ -1396,20 +1435,26 @@ class PhyloStore:
                                  q_span, t_span, metrics)
 
         outgoing = None if shards is None else shards.domain_edges(dom_id)
+        top32 = _top32_deep_edges(s, dom_id)
         reverse = None if incoming is None else incoming.incoming_edges(dom_id)
-        reciprocal = (set() if outgoing is None or reverse is None else
-                      set(np.intersect1d(outgoing["tids"], reverse["tids"]).tolist()))
-        for direction, row in (("out", outgoing), ("in", reverse)):
+        shard_ids = set() if outgoing is None else set(outgoing["tids"].tolist())
+        outgoing_ids = shard_ids if top32 is None else shard_ids.union(top32["tids"].tolist())
+        reciprocal = set() if reverse is None else outgoing_ids.intersection(reverse["tids"].tolist())
+        for direction, row in (("out", outgoing), ("out", top32), ("in", reverse)):
             if row is None:
                 continue
             for tid, q_span, t_span, metrics in _eligible_deep_edges(row, dom_id, lengths):
+                # A measured shard edge takes precedence over top32's proxy, even if it fails eligibility.
+                if row is top32 and tid in shard_ids:
+                    continue
                 if tid not in hits or metrics["rank_score"] > hits[tid].metrics["rank_score"]:
                     add(tid, "both" if tid in reciprocal else direction, q_span, t_span, metrics)
         for tid, q_span, t_span in self._deep_placements(dom_id, s):
             if tid not in hits:
                 add(tid, "placement", q_span, t_span, dict.fromkeys(
                     ("tm_q", "tm_t", "lr_q", "lr_t", "k", "kh", "cov", "conf", "rank_score")))
-        return sorted(hits.values(), key=lambda hit: -(hit.metrics["rank_score"] or 0))
+        outgoing_available = shards is not None or top32 is not None
+        return sorted(hits.values(), key=lambda hit: -(hit.metrics["rank_score"] or 0)), outgoing_available
 
     def _align_deep(self, query, hit, window, chain, ca_store, query_ca):
         target, aa, conf = chain.result()
@@ -1455,7 +1500,7 @@ class PhyloStore:
         return _DeepAlignment(hit, mapping, target, aa, conf, cc, validated)
 
     def _compute_deep_phylo(self, dom_id, s, shards, incoming, ca_store, limit):
-        candidates = self._deep_candidates(dom_id, s, shards, incoming)
+        candidates, outgoing_available = self._deep_candidates(dom_id, s, shards, incoming)
         preselection = _diverse_deep_hits(candidates, [[h.q_span] if h.q_span else [] for h in candidates],
                                           min(max(limit + 12, 32), 40))
         width = int(s.base.L[dom_id])
@@ -1468,13 +1513,12 @@ class PhyloStore:
             window = slice(0, width)
             if cells + width * hit.length > _DEEP_CELL_BUDGET:
                 truncated = True
-                if hit.q_span is None:
-                    break
-                lo, hi = hit.q_span
-                window = slice(max(0, lo - 150), min(width, hi + 151))
+                if hit.q_span is not None:
+                    lo, hi = hit.q_span
+                    window = slice(max(0, lo - 150), min(width, hi + 151))
             cost = (window.stop - window.start) * hit.length
             if cells + cost > _DEEP_CELL_BUDGET:
-                break
+                continue
             cells += cost
             if query_ca is None and ca_store is not None:
                 query_ca = self._residue_pool.submit(ca_store.chain, dom_id)
@@ -1524,7 +1568,7 @@ class PhyloStore:
             "domain_trees": _deep_domain_trees(query, alignments, [m["uniprot"] for m in members]),
             "members": members, "msa_tracks": tracks, "logo": logo, "aligned_seqs": aligned,
             "track_units": {"aa_entropy": "bits", "mean_conf": "clipped_plddt"},
-            "retrieval": {"outgoing_available": shards is not None, "incoming_available": incoming is not None,
+            "retrieval": {"outgoing_available": outgoing_available, "incoming_available": incoming is not None,
                           "placements_available": True, "truncated": truncated,
                           "n_candidates": len(candidates), "n_preselected": len(preselection),
                           "n_aligned": len(jobs), "n_validated": len(validated), "dp_cells": cells},
