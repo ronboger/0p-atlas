@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include <fcntl.h>
@@ -53,13 +54,14 @@ struct Candidate {
 };
 
 struct Options {
-    fs::path shards, meta, out, scratch;
-    unsigned threads = 6, top_k = 12, max_shards = 32;
+    fs::path shards, meta, out, scratch, family_map;
+    unsigned threads = 6, top_k = 24, max_shards = 32, max_per_family = 2;
 };
 
 constexpr char usage[] =
     "Usage: build_incoming_domain_edges --shards DIR --meta PATH --out DIR\n"
-    "       [--threads 6] [--top-k 12] [--max-shards 32] [--scratch DIR]\n";
+    "       [--threads 6] [--top-k 24] [--family-map PATH] [--max-per-family 2]\n"
+    "       [--max-shards 32] [--scratch DIR]\n";
 
 unsigned positive_number(const std::string& arg, const std::string& name)
 {
@@ -82,8 +84,10 @@ Options parse_args(int argc, char** argv)
         else if (name == "--meta") opts.meta = value;
         else if (name == "--out") opts.out = value;
         else if (name == "--scratch") opts.scratch = value;
+        else if (name == "--family-map") opts.family_map = value;
         else if (name == "--threads") opts.threads = positive_number(value, name);
         else if (name == "--top-k") opts.top_k = positive_number(value, name);
+        else if (name == "--max-per-family") opts.max_per_family = positive_number(value, name);
         else if (name == "--max-shards") opts.max_shards = positive_number(value, name);
         else throw std::runtime_error("unknown option " + name);
     }
@@ -594,11 +598,32 @@ struct TargetStats {
     uint64_t incoming_only = 0, targets = 0, overflow = 0;
 };
 
+constexpr uint32_t unplaced_family = 0xffffffffu;
+
+std::vector<uint32_t> read_family_map(const fs::path& path, size_t n_proteins)
+{
+    if (path.empty())
+        return {};
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        throw std::runtime_error("cannot open family map " + path.string());
+    const uint64_t expected = static_cast<uint64_t>(n_proteins) * sizeof(uint32_t);
+    if (fs::file_size(path) != expected)
+        throw std::runtime_error("unexpected family map size in " + path.string());
+    std::vector<uint32_t> fam(n_proteins);
+    in.read(reinterpret_cast<char*>(fam.data()), static_cast<std::streamsize>(expected));
+    if (!in)
+        throw std::runtime_error("truncated read in " + path.string());
+    return fam;
+}
+
 class TargetSelection {
 public:
-    TargetSelection(const std::vector<uint16_t>& lengths, size_t top_k,
+    TargetSelection(const std::vector<uint16_t>& lengths, const std::vector<uint32_t>& family_of,
+                    size_t top_k, unsigned max_per_family,
                     std::ostream& stream, TargetStats& stats)
-        : lengths(lengths), top_k(top_k), stream(stream), stats(stats) {}
+        : lengths(lengths), family_of(family_of), top_k(top_k),
+          max_per_family(max_per_family), stream(stream), stats(stats) {}
 
     void add(const Candidate& row)
     {
@@ -606,6 +631,25 @@ public:
             finish();
         target = row.target;
         ++seen;
+
+        // Enforce per-source-family cap on placed families so truncated fragments of
+        // one family cannot crowd out distant superfamily/ancestral relatives.
+        bool capped = false;
+        if (!family_of.empty()) {
+            const uint32_t fam = family_of[row.edge.source_id];
+            if (fam != unplaced_family) {
+                unsigned& cnt = fam_seen[fam];
+                if (cnt >= max_per_family)
+                    capped = true;
+                else
+                    ++cnt;
+            }
+        }
+        if (capped) {
+            if (relaxed_fallback.size() < top_k)
+                relaxed_fallback.push_back(row);
+            return;
+        }
         if (fallback.size() < top_k)
             fallback.push_back(row);
 
@@ -631,6 +675,13 @@ public:
         uint32_t header[] = {target, count};
         stream.write(reinterpret_cast<const char*>(header), sizeof(header));
 
+        // Relax family cap only if fewer than `count` family-diverse candidates existed.
+        for (const auto& row : relaxed_fallback) {
+            if (fallback.size() >= count)
+                break;
+            fallback.push_back(row);
+        }
+
         std::array<Candidate, 10> selected;
         auto end = selected.begin();
         for (size_t i = 0; i < slots.size(); ++i)
@@ -639,8 +690,6 @@ public:
         std::sort(selected.begin(), end, better);
         end = selected.begin() + std::min<size_t>(end - selected.begin(), count);
 
-        // The first two additional slots and any backfill use the same sorted prefix.
-        // At most one prefix row per reserved source is skipped, so K rows suffice.
         auto reserved = selected.begin();
         auto next = fallback.begin();
         size_t extra = count - (end - selected.begin());
@@ -664,6 +713,8 @@ public:
         seen = 0;
         occupied.fill(false);
         fallback.clear();
+        relaxed_fallback.clear();
+        fam_seen.clear();
     }
 
 private:
@@ -676,7 +727,9 @@ private:
     }
 
     const std::vector<uint16_t>& lengths;
+    const std::vector<uint32_t>& family_of;
     size_t top_k;
+    unsigned max_per_family;
     std::ostream& stream;
     TargetStats& stats;
     uint32_t target = 0;
@@ -684,6 +737,8 @@ private:
     std::array<Candidate, 10> slots;
     std::array<bool, 10> occupied{};
     std::deque<Candidate> fallback;
+    std::deque<Candidate> relaxed_fallback;
+    std::unordered_map<uint32_t, unsigned> fam_seen;
 };
 
 class HashedOutput {
@@ -841,6 +896,7 @@ void build(const Options& opts)
 {
     const auto started = std::chrono::steady_clock::now();
     auto lengths = read_lengths(opts.meta);
+    auto family_of = read_family_map(opts.family_map, lengths.size());
     TemporaryDirectory scratch(opts.scratch);
     TemporaryDirectory stage(opts.out);
     PartitionFiles pairs(scratch.path, "pair"), targets(scratch.path, "target");
@@ -864,7 +920,7 @@ void build(const Options& opts)
     parallel_for(partitions, workers, [&](size_t i) {
         selections[i] = scratch.path / ("selected" + std::to_string(i));
         auto stream = output(selections[i]);
-        TargetSelection selector(lengths, opts.top_k, stream, target_stats[i]);
+        TargetSelection selector(lengths, family_of, opts.top_k, opts.max_per_family, stream, target_stats[i]);
         sorted_partition(targets.paths[i], target_order, [&](const Candidate& row) { selector.add(row); });
         selector.finish();
         stream.close();
