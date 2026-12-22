@@ -286,3 +286,8 @@ body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,
   .chains { gap:4px; }
   .chains button { padding-inline:6px; }
 }
+
+/* Filter by the pinned query residue. */
+#partner-filter { display:flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; margin:0 0 8px; min-height:32px; }
+#only-partners { width:16px; height:16px; accent-color:var(--accent); margin:0; }
+.hit-row .no-partner { color:var(--muted); }

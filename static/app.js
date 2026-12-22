@@ -1414,10 +1414,10 @@ self.onmessage = async (e) => {
     const hash = location.hash.slice(1);
     setView(0, true);
     if (!hash) { clearSelection(true); return; }
-    const [id, panel, target, position] = hash.split('/');
+    const [id, panel, target, position, method] = hash.split('/');
     let protein = id;
     try { protein = decodeURIComponent(id); } catch { /* Use the literal hash. */ }
-    const route = panel === 'pair' ? { panel, target, position } : null;
+    const route = panel === 'pair' ? { panel, target, position, method } : null;
     if (S.sel?.uniprot === protein) { selectionSeq++; inspection.restore(route); return; }
     selectProtein(protein, true, true, route);
   }

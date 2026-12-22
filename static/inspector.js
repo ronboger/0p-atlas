@@ -41,6 +41,7 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     const parts=[q.p.uniprot];
     if (S.inspectionPage) {
       parts.push(S.inspectionPage,q.viewed && q.hits[q.rank] ? q.hits[q.rank].uniprot : '-',q.pin==null?'-':q.pin+1);
+      if (q.mode==='graph') parts.push('graph');
     }
     const hash='#'+parts.join('/');
     if (hash!==location.hash) history[push?'pushState':'replaceState'](null,'',location.pathname+location.search+hash);
@@ -50,7 +51,7 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     if (picker.open) picker.close();
     clearHover(); S.previewHit=null; S.inspectionPage=name;
     S.ovDirty=S.dirty=true;
-    if (q) { q.preview=null; q.fit=null; }
+    if (q) { q.preview=null; q.checking=false; q.fit=null; }
     document.body.classList.toggle('in-inspector',!!name);
     document.body.classList.add('drawer-closed');
     $('pair-view').hidden=name!=='pair';
@@ -78,6 +79,7 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     if (q && was) $(was==='pair'?'inspect-pairs':'inspect-family').focus({preventScroll:true});
   }
   function clear() {
+    if (q) q.checking=false;
     q?.request.abort(); q=null;
     scene?.query(null); page('');
     $('detail').setAttribute('aria-labelledby','detail-title');
@@ -101,9 +103,10 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     });
   }
   function select(p,route) {
+    if (q) q.checking=false;
     q?.request.abort(); scene?.query(null);
-    const ctx=q={p, hits:p.neighbors||[], rank:0, pin:null, targetOnly:-1,
-      showA:true, showB:true, request:new AbortController(), fits:new Map(),
+    const ctx=q={p, hits:p.neighbors||[], rank:0, pin:null, targetOnly:-1, mode:'full',
+      showA:true, showB:true, request:new AbortController(), fits:new Map(), maps:new Map(),
       base:'/api/superpose/'+encodeURIComponent(p.uniprot)+'/', viewed:false};
     $('detail').setAttribute('aria-labelledby','protein-name');
     $('fit-details').open=false; $('query-site').value=''; $('query-site').max=p.L;
@@ -113,6 +116,7 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     $('chain-a').querySelector('span').textContent=label(p);
     $('jump-site').querySelector('label').textContent=label(p)+' residue';
     $('query-region').innerHTML=workbenchLink('Search a region',{ q:p.uniprot, panel:'regions' });
+    $('switch-method').hidden=!p.graph_paths;
     ctx.chain=api('/api/ca/'+encodeURIComponent(p.uniprot),{signal:ctx.request.signal}).then(ca=>{
       if (ca.uniprot!==p.uniprot || ca.L!==p.L) throw Error('Query mismatch');
       ctx.ca=ca; configureScene(ctx); return ca;
@@ -127,6 +131,7 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     const i=byId(q,route.target), pos=Number(route.position);
     q.rank=i>=0?i:0;
     q.pin=Number.isInteger(pos) && pos>0 && pos<=q.p.L ? pos-1 : null;
+    q.mode=route.method==='graph' && q.p.graph_paths?'graph':'full';
     if (q.hits.length) compare(q.hits[q.rank].uniprot,false);
     else map();
   }
@@ -146,23 +151,48 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     el.onclick=()=>compare(h.uniprot);
     return el;
   }
+  function partnerSummary() {
+    if (q.pin==null) return null;
+    const maps=q.hits.map(h=>q.maps.get(q.mode+'/'+h.uniprot)).filter(Boolean);
+    return { checked:maps.length, paired:maps.filter(m=>m[q.pin]>=0).length,
+      total:q.hits.length, complete:maps.length===q.hits.length };
+  }
   function displayHits() {
     const term=$('filter-hits').value.trim().toLowerCase(), items=[];
     for (const h of q.hits) {
       if (![h.uniprot,h.title,h.organism,h.gene].join(' ').toLowerCase().includes(term)) continue;
+      const map=q.pin!=null ? q.maps.get(q.mode+'/'+h.uniprot) : null;
+      if ($('only-partners').checked && (!map || map[q.pin]<0)) continue;
       const b=hitButton(h);
+      if (map && !$('partner-filter').hidden) {
+        const k=map[q.pin], summary=k<0?'Unpaired':'Residue '+(k+1);
+        const action=b.querySelector('small');
+        action.textContent=summary+' →';
+        if (k<0) action.classList.add('no-partner');
+        b.setAttribute('aria-label',b.getAttribute('aria-label')+' · '+summary);
+      }
       if (q.viewed && h===q.hits[q.rank]) b.setAttribute('aria-current','true');
       items.push(b);
     }
     $('hit-list').replaceChildren(...items);
     if (!items.length) text('hit-list','No matches in this list. Try an accession or a shorter name.');
   }
-  function choose() {
+  function choose(pairedOnly=false) {
+    const counts=partnerSummary(), show=!!(counts?.complete && q.ca);
     text('hit-heading',label(q.p)+' matches');
+    $('partner-filter').hidden=!show;
+    $('only-partners').checked=show && pairedOnly && counts.paired>0;
+    if (show) {
+      const source=q.mode==='graph'?'stored 0p alignments':'full-chain fits';
+      $('partner-filter').querySelector('span').textContent='Hits paired at '+aa(q.ca.seq,q.pin)+' · '+counts.paired+' of '+counts.total+' '+source;
+      $('only-partners').disabled=counts.paired===0;
+    }
     $('filter-hits').value=''; displayHits();
     picker.showModal(); $('filter-hits').focus(); $('hit-list').scrollTop=0;
   }
   $('filter-hits').oninput=displayHits;
+  $('only-partners').onchange=()=>{displayHits(); $('hit-list').scrollTop=0;};
+  $('show-partners').onclick=()=>choose(true);
   picker.onkeydown=e=>{
     if (e.key==='Escape') { e.preventDefault(); e.stopPropagation(); picker.close();return; }
     const rows=[...$('hit-list').querySelectorAll('button')];
@@ -207,17 +237,53 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     for (const p of pairs) result[p[side]]=p[1-side];
     return result;
   }
-  async function getFit(ctx,h) {
-    const key=h.uniprot;
+  async function graphPaths(ctx) {
+    if (!ctx.paths) {
+      ctx.paths=api('/api/graph-paths/'+encodeURIComponent(ctx.p.uniprot),{signal:ctx.request.signal}).then(data=>{
+        if (data.query!==ctx.p.uniprot) throw Error('Wrong query');
+        const paths=new Map(data.hits.map(h=>[h.uniprot,h.pairs]));
+        if (paths.size!==data.hits.length || paths.size!==ctx.hits.length) throw Error('Wrong neighbors');
+        const maps=new Map();
+        for (const h of ctx.hits) {
+          const path=paths.get(h.uniprot);
+          if (!Array.isArray(path)) throw Error('Missing path');
+          let x=-1, y=-1;
+          for (const pair of path) {
+            if (!Array.isArray(pair) || pair.length!==2) throw Error('Invalid path');
+            const [i,j]=pair;
+            if (!Number.isInteger(i) || !Number.isInteger(j) || i<=x || i>=ctx.p.L || j<=y || j>=h.L) {
+              throw Error('Invalid path');
+            }
+            x=i; y=j;
+          }
+          maps.set('graph/'+h.uniprot,buildMap(ctx.p.L,path,0));
+        }
+        // Publish only a complete, self-consistent set. A failed load is retryable.
+        for (const [key,map] of maps) ctx.maps.set(key,map);
+      }).catch(err=>{ctx.paths=null;throw err;});
+    }
+    return ctx.paths;
+  }
+  async function getFit(ctx,h,mode) {
+    const key=mode+'/'+h.uniprot;
     if (ctx.fits.has(key)) return ctx.fits.get(key);
     const job=(async()=>{
       const options={signal:ctx.request.signal};
+      if (mode==='graph') {
+        await graphPaths(ctx);
+        options.method='POST'; options.headers={'Content-Type':'application/json'};
+        options.body=JSON.stringify({target_index:Array.from(ctx.maps.get(key)),target_length:h.L});
+      }
       const j=await api(ctx.base+encodeURIComponent(h.uniprot),options);
       if (j.a.uniprot!==ctx.p.uniprot || j.b.uniprot!==h.uniprot || j.a.L!==ctx.p.L || j.b.L!==h.L ||
           j.pairs.length!==j.pair_dist.length || !j.query_frame) throw Error('Inconsistent pair');
       const a=buildMap(j.a.L,j.pairs,0), b=buildMap(j.b.L,j.pairs,1);
       const d=new Float32Array(j.a.L).fill(NaN);
       j.pairs.forEach(([i,k],p)=>{if (a[i]!==k || b[k]!==i) throw Error('Inconsistent residue mapping'); d[i]=j.pair_dist[p];});
+      if (mode==='graph' && a.some((target,i)=>target!==ctx.maps.get(key)[i])) {
+        throw Error('The fit changed the supplied residue pairs');
+      }
+      ctx.maps.set(key,a);
       return {j,a,b,d};
     })();
     ctx.fits.set(key,job);
@@ -225,14 +291,14 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
   }
   async function compare(id,push=true) {
     if (!q) return;
-    const ctx=q, rank=byId(ctx,id), h=ctx.hits[rank];
+    const ctx=q, rank=byId(ctx,id), h=ctx.hits[rank], mode=ctx.mode;
     if (!h) {openSuperpose(ctx.p.uniprot,id);return;}
     const opening=S.inspectionPage!=='pair';
     if (opening) {
       page('pair'); $('pair-view').scrollTop=0; document.querySelector('.pair-right').scrollTop=0;
     } else {
       if (picker.open) picker.close();
-      revision++; ctx.fit=null; ctx.preview=null;
+      revision++; ctx.fit=null; ctx.preview=null; ctx.checking=false;
       // Hide the previous hit immediately, without a one-frame jump to a query-only camera.
       scene?.show(ctx.showA,false); scene?.point(-1,-1);
     }
@@ -245,10 +311,10 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     $('prev-hit').disabled=rank===0; $('next-hit').disabled=rank===ctx.hits.length-1;
     $('chain-a').disabled=$('chain-b').disabled=true;
     $('pair-loading').hidden=false;
-    text('pair-loading','Aligning structures…');
+    text('pair-loading',mode==='graph'?'Fitting stored 0p pairs…':'Aligning structures…');
     if (opening) $('pair-back').focus({preventScroll:true});
     try {
-      const [fit,ca]=await Promise.all([getFit(ctx,h),ctx.chain]);
+      const [fit,ca]=await Promise.all([getFit(ctx,h,mode),ctx.chain]);
       if (q!==ctx || version!==revision) return;
       if (!ca || fit.j.a.seq!==ca.seq) throw Error('Inconsistent sequence');
       ctx.fit=fit;
@@ -258,20 +324,32 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
       renderPair(fit);
     } catch (err) {
       if (q!==ctx || version!==revision) return;
-      failure('pair-loading','The full-chain fit could not be loaded.',()=>compare(id,false));
+      failure('pair-loading',mode==='graph'?'This stored path could not be fitted.':'The full-chain fit could not be loaded.',()=>compare(id,false));
+      if (ctx.p.graph_paths) {
+        const alt=document.createElement('button'); alt.className='link';
+        alt.textContent=mode==='graph'?'Use full-chain fit':'Use stored 0p pairs';
+        alt.onclick=changeMethod; $('pair-loading').append(alt);
+      }
     }
   }
+  function changeMethod() {
+    q.incomplete=false;
+    q.mode=q.mode==='graph'?'full':'graph'; compare(q.hits[q.rank].uniprot,false);
+  }
+  $('switch-method').onclick=changeMethod;
   $('original-fit').onclick=()=>{
     const h=q.hits[q.rank];
     openSuperpose(q.p.uniprot,h.uniprot);
   };
   function renderPair({j,a,b}) {
-    const n=j.pairs.length;
+    const graph=q.mode==='graph', n=j.pairs.length;
     const pct=L=>(100*n/L).toFixed(1)+'%';
     drawTrack('track-a',a,label(q.p)); drawTrack('track-b',b,j.b.uniprot);
     text('coverage-text',pct(j.a.L)+' of query · '+pct(j.b.L)+' of hit');
-    text('pair-count',fmt(n)+' pairs'); text('fit-name','Full-chain fit');
-    text('fit-note','This fit realigns both chains. Its residue pairs can differ from the original search.'+
+    text('pair-count',fmt(n)+' pairs'); text('fit-name',graph?'Stored 0p alignment':'Full-chain fit');
+    text('switch-method',graph?'Realign full chains':'Use stored 0p pairs');
+    $('original-fit').hidden=graph;
+    text('fit-note',(graph?'The fit keeps the stored 0p residue pairs fixed.':'This fit realigns both chains. Its residue pairs can differ from the original search.')+
       ' Bright segments are paired. Dim segments are unpaired. Distances use the fitted Cα positions.');
     const f=(x,k=2)=>x==null?'—':x.toFixed(k);
     const rows=[
@@ -344,11 +422,38 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
   }
   function updateTip() {
     if (!q?.fit) return;
+    const check=$('check-all'); check.hidden=true;
+    $('show-partners').hidden=true;
     let tip='Hover to trace a pair. Click to pin it across hits.';
     if (q.pin==null && q.targetOnly>=0) tip='This hit residue has no query partner. Its pin applies only to this hit.';
-    if (q.pin!=null) tip='Change hits to follow '+aa(q.ca.seq,q.pin)+'.';
+    if (q.pin!=null) {
+      const {paired:n,checked,total}=partnerSummary();
+      $('show-partners').hidden=checked!==total || !n;
+      const name=aa(q.ca.seq,q.pin);
+      if (checked===total) tip=name+' has a partner in '+n+' of '+total+(q.mode==='graph'?' stored 0p alignments.':' full-chain fits.');
+      else if (q.checking) tip='Checking '+name+' · '+checked+' of '+total+' fits ready';
+      else tip=q.incomplete?'Some fits were unavailable. '+checked+' of '+total+' checked.':'Change hits to follow '+name+'.';
+      if (checked<total) {
+        check.hidden=false; check.textContent=q.checking?'Stop':'Check all '+total;
+      }
+    }
     $('site-tip').querySelector('span').textContent=tip;
   }
+  $('check-all').onclick=async()=>{
+    if (!q?.fit) return;
+    if (q.checking) {q.checking=false;updateTip();return;}
+    const ctx=q, ticket={}, mode=ctx.mode;
+    ctx.checking=ticket; ctx.incomplete=false;
+    const todo=ctx.hits.filter(h=>!ctx.maps.has(mode+'/'+h.uniprot));
+    async function load() {
+      while (ctx.checking===ticket && todo.length) {
+        try {await getFit(ctx,todo.shift(),mode);} catch {ctx.incomplete=true;}
+        if (ctx===q && ctx.fit && ctx.mode===mode) updateTip();
+      }
+    }
+    updateTip(); await Promise.all([load(),load()]);
+    if (ctx===q && ctx.checking===ticket) {ctx.checking=false;updateTip();}
+  };
   function renderSite() {
     if (!q?.fit) return;
     const {j,a,d}=q.fit;
@@ -380,7 +485,7 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     renderSite();
   }
   function dropPin() {
-    q.pin=q.preview=null; q.targetOnly=-1; $('query-site').value='';
+    q.pin=q.preview=null; q.targetOnly=-1; q.checking=false; $('query-site').value='';
     renderSite();writeRoute();
   }
   $('clear-pin').onclick=dropPin;
