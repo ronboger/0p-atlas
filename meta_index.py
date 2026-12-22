@@ -26,8 +26,10 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 
@@ -59,6 +61,8 @@ UNIPROT_REST = "https://rest.uniprot.org/uniprotkb"
 USER_AGENT = "afdb-atlas-meta/1.0"
 REMOTE_TTL_S = 600.0
 REMOTE_FAIL_TTL_S = 60.0
+REMOTE_WAIT_S = 0.15
+REMOTE_TIMEOUT_S = 2.0
 FUNCTION_NOTE_MAX = 320
 SCHEMA_VERSION = "1"
 
@@ -441,9 +445,18 @@ class MetaIndex:
         self.pdb_dir = Path(pdb_dir)
         self.base = base
         self._lock = threading.RLock()
+        self._read_local = threading.local()
+        self._read_connections: list[sqlite3.Connection] = []
+        self._read_lock = threading.Lock()
+        self._closed = False
+        self._remote_sem = threading.Semaphore(4)
+        self._remote_lock = threading.Lock()
+        self._remote_inflight: dict[str, tuple[threading.Event, list[dict]]] = {}
         self._remote_cache: dict[str, tuple[float, list[tuple[str, str, str, str]]]] = {}
+        self._pdb_lock = threading.Lock()
         self._pool: ThreadPoolExecutor | None = None
         self._pending: set[int] = set()
+        self._tax_build_lock = threading.Lock()
         self._tax_order: np.ndarray | None = None
         self._tax_sorted: np.ndarray | None = None
         self.load_info: dict = {}
@@ -490,6 +503,7 @@ class MetaIndex:
                 os.replace(tmp_db, self.db_path)
         else:
             self.db_path = src_db
+        self._read_uri = f"file:{urllib.parse.quote(str(self.db_path.absolute()), safe='/')}?mode=ro"
         self.con = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=5.0)
         with self._lock:
             self.con.execute("PRAGMA journal_mode=WAL")
@@ -506,22 +520,26 @@ class MetaIndex:
         self._common_lower = sorted(((n.lower(), t) for t, n in self.taxid_common.items()))
 
         # ---- seed on first creation
-        n_rows = self.con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
+        with self._read_con() as con:
+            n_rows = con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
         if n_rows < 1000:
             self.load_info["seeded"] = self._seed()
-        self.load_info["n_cached"] = self.con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
+        with self._read_con() as con:
+            self.load_info["n_cached"] = con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
         self.load_s = time.time() - t0
         self.load_info["load_s"] = round(self.load_s, 3)
 
     # ------------------------------------------------------------------ taxonomy
     def _load_taxa(self) -> None:
-        rows = self.con.execute("SELECT taxid, name, common FROM taxa").fetchall()
+        with self._read_con() as con:
+            rows = con.execute("SELECT taxid, name, common FROM taxa").fetchall()
         need = set(int(t) for t in np.unique(self.taxid)) if self.has_taxonomy else set()
         need.discard(0)
         have = {int(r[0]) for r in rows}
         if need and not need <= have:
             self._build_taxa(need - have)
-            rows = self.con.execute("SELECT taxid, name, common FROM taxa").fetchall()
+            with self._read_con() as con:
+                rows = con.execute("SELECT taxid, name, common FROM taxa").fetchall()
         for t, n, c in rows:
             if n:
                 self.taxid_names[int(t)] = n
@@ -551,6 +569,31 @@ class MetaIndex:
         }
 
     # ------------------------------------------------------------------ SQLite helpers
+    @contextmanager
+    def _read_con(self) -> Iterator[sqlite3.Connection]:
+        if self._closed:
+            raise sqlite3.ProgrammingError("MetaIndex is closed")
+        con = getattr(self._read_local, "con", None)
+        if con is None:
+            try:
+                # Each thread uses its own connection. Shutdown can close it from another thread.
+                con = sqlite3.connect(self._read_uri, uri=True, timeout=5.0, check_same_thread=False)
+                con.execute("PRAGMA busy_timeout=5000")
+                con.execute("PRAGMA query_only=ON")
+            except sqlite3.OperationalError:
+                if con is not None:
+                    con.close()
+                with self._lock:
+                    yield self.con
+                return
+            with self._read_lock:
+                if self._closed:
+                    con.close()
+                    raise sqlite3.ProgrammingError("MetaIndex is closed")
+                self._read_connections.append(con)
+                self._read_local.con = con
+        yield con
+
     def _acc(self, i: int) -> str | None:
         try:
             return self.base.name(int(i)) if self.base is not None else None
@@ -577,12 +620,14 @@ class MetaIndex:
     def _fetch_rows(self, ids: list[int]) -> dict[int, tuple]:
         out: dict[int, tuple] = {}
         ids = [int(i) for i in ids]
-        with self._lock:
+        if not ids:
+            return out
+        with self._read_con() as con:
             for k in range(0, len(ids), 900):
                 chunk = ids[k:k + 900]
                 q = ("SELECT dom_id, uniprot, title, gene, organism, function_note, source FROM proteins "
                      f"WHERE dom_id IN ({','.join('?' * len(chunk))})")
-                for r in self.con.execute(q, chunk):
+                for r in con.execute(q, chunk):
                     out[int(r[0])] = r
         return out
 
@@ -669,7 +714,7 @@ class MetaIndex:
         except Exception:  # noqa: BLE001
             pass
         finally:
-            with self._lock:
+            with self._pdb_lock:
                 self._pending.discard(getattr(fut, "_meta_dom_id", -1))
 
     def get_descriptions(self, dom_ids: list[int], max_pdb_reads: int = 36, timeout_s: float = 0.6) -> dict[int, dict]:
@@ -690,20 +735,18 @@ class MetaIndex:
                       "superkingdom_name": tb["superkingdom_name"],
                       "function_note": _out(r[5]) if r else ""}
         missing = [i for i in ids if not out[i]["title"]]
-        with self._lock:
+        with self._pdb_lock:
             missing = [i for i in missing if i not in self._pending][:max(0, int(max_pdb_reads))]
             self._pending.update(missing)
+            if missing and self._pool is None:
+                self._pool = ThreadPoolExecutor(PDB_IO_THREADS, thread_name_prefix="meta-pdb")
         if not missing:
             return out
-        if self._pool is None:
-            with self._lock:
-                if self._pool is None:
-                    self._pool = ThreadPoolExecutor(PDB_IO_THREADS, thread_name_prefix="meta-pdb")
         futs = []
         for i in missing:
             acc = self._acc(i)
             if not acc:
-                with self._lock:
+                with self._pdb_lock:
                     self._pending.discard(i)
                 continue
             f = self._pool.submit(self._read_pdb, i, acc)
@@ -716,7 +759,7 @@ class MetaIndex:
                 row = self._pdb_row(f.result())
             except Exception:  # noqa: BLE001
                 row = None
-            with self._lock:
+            with self._pdb_lock:
                 self._pending.discard(f._meta_dom_id)  # type: ignore[attr-defined]
             if row:
                 new_rows.append(row)
@@ -729,10 +772,47 @@ class MetaIndex:
         return out
 
     # ------------------------------------------------------------------ UniProt
-    def _http_get(self, url: str, timeout_s: float) -> bytes:
+    def _http_get(self, url: str, timeout_s: float) -> bytes | None:
+        """Return None when all UniProt request slots are busy."""
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
-        with urllib.request.urlopen(req, timeout=timeout_s) as r:
-            return r.read()
+        if not self._remote_sem.acquire(timeout=REMOTE_WAIT_S):
+            return None
+        try:
+            with urllib.request.urlopen(req, timeout=min(timeout_s, REMOTE_TIMEOUT_S)) as r:
+                return r.read()
+        finally:
+            self._remote_sem.release()
+
+    def _fetch_uniprot(self, acc: str, timeout_s: float) -> dict | None:
+        with self._remote_lock:
+            pending = self._remote_inflight.get(acc)
+            if pending is None:
+                pending = self._remote_inflight[acc] = (threading.Event(), [])
+                leader = True
+            else:
+                leader = False
+        done, result = pending
+        if not leader:
+            # Bound duplicate callers' wait so a popular accession cannot exhaust request threads.
+            if done.wait(timeout=REMOTE_WAIT_S) and result:
+                return result[0]
+            return None
+
+        url = (f"{UNIPROT_REST}/{acc}.json?"
+               + urllib.parse.urlencode({"fields": "accession,protein_name,gene_primary,organism_name,cc_function"}))
+        try:
+            body = self._http_get(url, timeout_s)
+            if body is not None:
+                data = json.loads(body)
+                if isinstance(data, dict):
+                    result.append(data)
+        except Exception:  # noqa: BLE001 - network failure: do not cache
+            pass
+        finally:
+            with self._remote_lock:
+                del self._remote_inflight[acc]
+                done.set()
+        return result[0] if result else None
 
     def fetch_uniprot_entry(self, dom_id: int, uniprot: str, timeout_s: float = 2.5) -> dict:
         i = int(dom_id)
@@ -749,11 +829,8 @@ class MetaIndex:
                     "source": "unavailable"}
         if not _ACC_RE.match(acc):
             return fallback
-        url = (f"{UNIPROT_REST}/{acc}.json?"
-               + urllib.parse.urlencode({"fields": "accession,protein_name,gene_primary,organism_name,cc_function"}))
-        try:
-            d = json.loads(self._http_get(url, timeout_s))
-        except Exception:  # noqa: BLE001 - network failure: do not cache
+        d = self._fetch_uniprot(acc, timeout_s)
+        if d is None:
             return fallback
         pd = d.get("proteinDescription") or {}
         name = ((pd.get("recommendedName") or {}).get("fullName") or {}).get("value")
@@ -782,7 +859,8 @@ class MetaIndex:
         """Returns (hits, fresh); `fresh` is False when served from the 10-min TTL cache."""
         key = re.sub(r"\s+", " ", q.strip().lower())
         now = time.time()
-        hit = self._remote_cache.get(key)
+        with self._remote_lock:
+            hit = self._remote_cache.get(key)
         if hit and hit[0] > now:
             return hit[1], False
         safe = re.sub(r"\s+", " ", re.sub(r"[^\w\s\-.']", " ", q)).strip()
@@ -796,18 +874,22 @@ class MetaIndex:
                   "fields": "accession,protein_name,gene_primary,organism_name", "format": "tsv", "size": "500"}
         url = f"{UNIPROT_REST}/search?" + urllib.parse.urlencode(params)
         try:
-            text = self._http_get(url, timeout_s).decode("utf-8", "replace")
+            body = self._http_get(url, timeout_s)
         except Exception:  # noqa: BLE001
-            self._remote_cache[key] = (now + REMOTE_FAIL_TTL_S, [])
+            with self._remote_lock:
+                self._remote_cache[key] = (now + REMOTE_FAIL_TTL_S, [])
+            return [], False
+        if body is None:
             return [], False
         res = []
-        for ln in text.splitlines()[1:]:
+        for ln in body.decode("utf-8", "replace").splitlines()[1:]:
             p = ln.split("\t")
             if len(p) >= 4 and p[0]:
                 res.append((p[0].strip(), _primary_name(p[1].strip()), p[2].strip(), p[3].strip()))
-        if len(self._remote_cache) > 512:
-            self._remote_cache = {k: v for k, v in self._remote_cache.items() if v[0] > now}
-        self._remote_cache[key] = (now + REMOTE_TTL_S, res)
+        with self._remote_lock:
+            if len(self._remote_cache) > 512:
+                self._remote_cache = {k: v for k, v in self._remote_cache.items() if v[0] > now}
+            self._remote_cache[key] = (now + REMOTE_TTL_S, res)
         return res, True
 
     # ------------------------------------------------------------------ search
@@ -835,10 +917,13 @@ class MetaIndex:
     def _organism_members(self, taxids: list[int], limit: int) -> list[int]:
         if not taxids or not self.has_taxonomy:
             return []
-        with self._lock:
-            if self._tax_order is None:
-                self._tax_order = np.argsort(self.taxid, kind="stable").astype(np.int64)
-                self._tax_sorted = self.taxid[self._tax_order]
+        if self._tax_order is None:
+            with self._tax_build_lock:
+                if self._tax_order is None:
+                    order = np.argsort(self.taxid, kind="stable").astype(np.int64)
+                    sorted_taxids = self.taxid[order]
+                    self._tax_sorted = sorted_taxids
+                    self._tax_order = order
         order, srt = self._tax_order, self._tax_sorted
         keys = np.asarray(taxids, dtype=srt.dtype)       # same dtype: no 2M-element promotion per call
         los = np.searchsorted(srt, keys, "left")
@@ -895,8 +980,8 @@ class MetaIndex:
         cand = []
         if fts:
             try:
-                with self._lock:
-                    cand = self.con.execute(
+                with self._read_con() as con:
+                    cand = con.execute(
                         "SELECT p.dom_id, p.gene, p.source, bm25(proteins_fts, 10.0, 5.0, 8.0, 1.0) AS r, p.title "
                         "FROM proteins_fts JOIN proteins p ON p.dom_id = proteins_fts.rowid "
                         "WHERE proteins_fts MATCH ? ORDER BY r LIMIT ?", (fts, max(100, limit * 5))).fetchall()
@@ -1014,6 +1099,11 @@ class MetaIndex:
     def close(self) -> None:
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
+        with self._read_lock:
+            self._closed = True
+            read_connections, self._read_connections = self._read_connections, []
+        for con in read_connections:
+            con.close()
         with self._lock:
             self.con.close()
 
