@@ -45,6 +45,32 @@ try {
   await el('#filter-hits').press('Escape');
   await shown('#protein-card');
   assert.equal(await el('#hit-picker').isVisible(), false);
+
+  await click('#inspect-pairs');
+  await shown('#pair-evidence');
+  assert.equal(await el('#target-name').innerText(), firstHit);
+  await el('#query-site').fill('404');
+  await el('#query-site').press('Enter');
+  await contains('#a-val', 'T404');
+  const originalPartner = await el('#b-val').textContent();
+  await el('#track-a').hover({position:{x:5, y:12}});
+  await contains('#pin-state', 'Preview');
+  await el('#pair-site').hover();
+  await contains('#a-val', 'T404');
+  for (const chain of ['#chain-a', '#chain-b']) {
+    await click(chain);
+    assert.equal(await el(chain).getAttribute('aria-pressed'), 'false');
+    await click(chain);
+  }
+  await click('#next-hit');
+  await shown('#pair-evidence');
+  await contains('#a-val', 'T404');
+  assert.notEqual(await el('#target-name').innerText(), firstHit);
+  await click('#prev-hit');
+  await shown('#pair-evidence');
+  await contains('#a-val', 'T404');
+  assert.equal(await el('#b-val').textContent(), originalPartner);
+  assert.equal(new URL(page.url()).hash, '#Q99ZW2/pair/' + firstHit + '/404');
   assert.deepEqual(errors, []);
   console.log('Atlas inspection checks passed');
 } finally {
