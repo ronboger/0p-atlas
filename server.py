@@ -47,9 +47,10 @@ except Exception:
     graph_metrics = None
 
 try:
-    from phylo_store import PhyloStore
+    from phylo_store import DeepResiduesUnavailable, IncomingDomainStore, PhyloStore
 except Exception:
     PhyloStore = None
+    IncomingDomainStore = None
 
 try:
     from meta_index import MetaIndex, SUPERKINGDOM_NAMES
@@ -1443,6 +1444,7 @@ META_IDX: MetaIndex | None = None
 STATE: State | None = None
 CA: "CaStore | None" = None
 SHARD3D: "Shard3DStore | None" = None
+INCOMING_DOMAIN: "IncomingDomainStore | None" = None
 PHYLO: PhyloStore | None = None
 _state_lock = threading.Lock()
 _started = time.time()
@@ -1565,6 +1567,23 @@ class Shard3DStore:
     def count(self, dom_id: int) -> int:
         return int(self.cnt_of[dom_id]) if int(self.shard_of[dom_id]) < 32 else 0
 
+    def domain_edges(self, dom_id: int) -> dict[str, np.ndarray] | None:
+        if not 0 <= dom_id < len(self.shard_of):
+            return None
+        sid, cnt = int(self.shard_of[dom_id]), int(self.cnt_of[dom_id])
+        if sid >= 32 or cnt == 0:
+            return None
+        off = int(self.off_of[dom_id])
+        columns = {
+            "tids": ("tids.u32", "<u4"), "tm_q": ("tm.f32", "<f4"), "tm_t": ("tm_t.f32", "<f4"),
+            "lr_q": ("lddt.f32", "<f4"), "lr_t": ("lrlddt_t.f32", "<f4"),
+            "k": ("k.u16", "<u2"), "kh": ("kh.u16", "<u2"),
+            "q_start": ("q_start.u16", "<u2"), "q_end": ("q_end.u16", "<u2"),
+            "t_start": ("t_start.u16", "<u2"), "t_end": ("t_end.u16", "<u2"),
+        }
+        return {key: self._read_arr(sid, suffix, dtype, off, cnt)
+                for key, (suffix, dtype) in columns.items()}
+
     def summary(self, dom_id: int) -> tuple[int, int, list[float]]:
         sid = int(self.shard_of[dom_id])
         if sid >= 32:
@@ -1624,6 +1643,19 @@ def _open_shard3d_store() -> None:
             SHARD3D = None
 
 
+def _open_incoming_domain_store() -> None:
+    global INCOMING_DOMAIN
+    if INCOMING_DOMAIN is not None:
+        INCOMING_DOMAIN.close()
+    INCOMING_DOMAIN = None
+    if IncomingDomainStore is not None:
+        try:
+            INCOMING_DOMAIN = IncomingDomainStore(ATLAS, BASE.N)
+            log(f"incoming domain store: {INCOMING_DOMAIN.n_edges:,} alignments indexed")
+        except (OSError, ValueError, KeyError) as e:
+            log(f"incoming domain store unavailable: {e!r}")
+
+
 def _startup() -> None:
     global BASE, META_IDX, PHYLO
     t0 = time.time()
@@ -1636,6 +1668,7 @@ def _startup() -> None:
             log(f"protein metadata unavailable: {e!r}")
     _open_ca_store()
     _open_shard3d_store()
+    _open_incoming_domain_store()
     PHYLO = None
     if PhyloStore is not None:
         try:
@@ -1886,14 +1919,20 @@ def phylo_search(q: str = Query(..., min_length=1), limit: int = 25):
 
 
 @app.get("/api/phylo/family/{family_id}")
-def phylo_family(family_id: str, highlight: str | None = None):
+def phylo_family(family_id: str, highlight: str | None = None, limit: int = 24):
     store = phylo_store()
     s = state()
     dom_id = BASE.resolve(highlight) if highlight is not None else None
     try:
-        family = store.get_family(family_id, s, highlight_dom_id=dom_id)
+        if family_id.strip().startswith("deep:"):
+            family = store.get_family(family_id, s, highlight_dom_id=dom_id,
+                                      shards=SHARD3D, incoming=INCOMING_DOMAIN, ca_store=CA, max_hits=limit)
+        else:
+            family = store.get_family(family_id, s, highlight_dom_id=dom_id)
     except KeyError:
         family = None
+    except DeepResiduesUnavailable as e:
+        raise HTTPException(503, str(e)) from e
     if family is None:
         raise HTTPException(404, "Structural family not found")
     return family
@@ -1927,6 +1966,17 @@ def phylo_neighborhood(query: str, limit: int = 24):
         raise HTTPException(503, "3D neighborhood alignments are unavailable")
     dom_id = BASE.resolve(query)
     return store.build_neighborhood_phylo(dom_id, state(), max_members=min(max(limit, 4), 32))
+
+
+@app.get("/api/phylo/deep/{query}")
+def phylo_deep(query: str, limit: int = 24):
+    store = phylo_store()
+    s = state()
+    dom_id = BASE.resolve(query)
+    try:
+        return store.build_deep_phylo(dom_id, s, SHARD3D, INCOMING_DOMAIN, CA, min(max(limit, 4), 32))
+    except DeepResiduesUnavailable as e:
+        raise HTTPException(503, str(e)) from e
 
 
 @app.get("/api/protein/{query}/neighbors")
@@ -2138,6 +2188,7 @@ def stats(compact: bool = False):
         topo = BASE.topo
         rec = topo.get("reciprocity_and_asymmetry", {}).get("reciprocity", {})
         result.update({
+            "deep_domain_index_available": INCOMING_DOMAIN is not None,
             "percolation_snorm": [
                 {k: p[k] for k in ("threshold_snorm", "giant_frac", "n_components", "n_singletons")}
                 for p in topo.get("topology", {}).get("percolation_snorm", [])

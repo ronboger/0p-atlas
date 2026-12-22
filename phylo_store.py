@@ -11,8 +11,8 @@ import os
 import struct
 import sys
 import weakref
-from collections import OrderedDict, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict, defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from numbers import Integral
@@ -46,6 +46,12 @@ AA_ORDER = "ARNDCQEGHILKMFPSTWYV"
 _RESIDUE_DB = str(Path(os.environ.get("AFDB_ROOT", "/data/ron/afdb_cluster_2m_0p_careflect")) / "db" / "afdb_cluster_2m_0p_careflect")
 _AA_BYTES = np.frombuffer((AA_ORDER + "X" * (256 - len(AA_ORDER))).encode(), dtype=np.uint8)
 _GAP_OPEN, _GAP_EXTEND = np.float32(21.0), np.float32(2.1)
+_DEEP_GAP_OPEN1 = 21.0
+_DEEP_GAP_EXTEND1 = 2.1
+_DEEP_GAP_OPEN2 = 90.0
+_DEEP_GAP_EXTEND2 = 0.15
+_DEEP_CELL_BUDGET = 40_000_000
+_DEEP_CAVEAT = "Structural relatives with shared domains or divergent architectures. Evolutionary direction is unresolved."
 _TM_NEIGHBOR_MIN = float(np.float32(0.22))
 _SUPERKINGDOMS = ("Bacteria", "Archaea", "Eukaryota", "Viruses", "Unknown")
 _STATUS_LABELS = {
@@ -151,13 +157,84 @@ class _ResidueStore:
         return desc, np.frombuffer(aa, np.uint8), 50.0 + np.frombuffer(conf, np.uint8).astype(np.float32) * (30.0 / 255)
 
 
-def _load_gotoh():
+class IncomingDomainStore:
+    """Resident reverse CSR offsets with on-demand reads of packed edge rows."""
+
+    _dtype = np.dtype([
+        ("source_id", "<u4"), ("q_start", "<u2"), ("q_end", "<u2"),
+        ("t_start", "<u2"), ("t_end", "<u2"), ("k", "<u2"), ("kh", "<u2"),
+        ("tm_q", "u1"), ("tm_t", "u1"), ("lr_q", "u1"), ("lr_t", "u1"),
+    ])
+
+    def __init__(self, directory, n_proteins=None):
+        directory = Path(directory)
+        manifest = _json(directory / "incoming_domain.json")
+        if not isinstance(manifest, dict) or manifest.get("schema") != "afdb_incoming_domain_v1":
+            raise ValueError("unsupported incoming domain index schema")
+        n, self.n_edges = manifest["n_proteins"], manifest["n_edges"]
+        if (type(n) is not int or type(self.n_edges) is not int or n < 0
+                or not 0 <= self.n_edges <= np.iinfo(np.uint32).max
+                or (n_proteins is not None and n != n_proteins)):
+            raise ValueError("invalid incoming domain index counts")
+        offset_path = directory / "incoming_domain.offsets.u32"
+        if offset_path.stat().st_size != (n + 1) * 4:
+            raise ValueError("incorrect incoming domain offsets file size")
+        self.offsets = np.fromfile(offset_path, dtype="<u4")
+        if (len(self.offsets) != n + 1 or self.offsets[0] != 0 or self.offsets[-1] != self.n_edges
+                or np.any(self.offsets[1:] < self.offsets[:-1])):
+            raise ValueError("invalid incoming domain offsets")
+        self._fd = os.open(directory / "incoming_domain.edges.bin", os.O_RDONLY)
+        try:
+            if os.fstat(self._fd).st_size != self.n_edges * self._dtype.itemsize:
+                raise ValueError("incorrect incoming domain edges file size")
+        except BaseException:
+            self.close()
+            raise
+        self.signature = object()
+
+    def close(self):
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    def incoming_edges(self, target_dom_id: int) -> dict[str, np.ndarray] | None:
+        if not 0 <= target_dom_id < len(self.offsets) - 1:
+            return None
+        start, end = map(int, self.offsets[target_dom_id:target_dom_id + 2])
+        if start == end:
+            return None
+        offset = start * self._dtype.itemsize
+        size = (end - start) * self._dtype.itemsize
+        raw = bytearray()
+        while len(raw) < size:
+            chunk = os.pread(self._fd, size - len(raw), offset + len(raw))
+            if not chunk:
+                raise OSError("short read of incoming domain edges")
+            raw.extend(chunk)
+        edges = np.frombuffer(raw, dtype=self._dtype)
+        return {
+            "tids": edges["source_id"], "k": edges["k"], "kh": edges["kh"],
+            "q_start": edges["t_start"], "q_end": edges["t_end"],
+            "t_start": edges["q_start"], "t_end": edges["q_end"],
+            "tm_q": edges["tm_t"].astype(np.float32) / 255,
+            "tm_t": edges["tm_q"].astype(np.float32) / 255,
+            "lr_q": edges["lr_t"].astype(np.float32) / 255,
+            "lr_t": edges["lr_q"].astype(np.float32) / 255,
+        }
+
+
+class DeepResiduesUnavailable(RuntimeError):
+    pass
+
+
+def _load_gotoh(deep=False):
     try:
-        gotoh = ctypes.CDLL(str(Path(__file__).resolve().parent / "bin/libfast_star_msa.so")).gotoh_local
+        lib = ctypes.CDLL(str(Path(__file__).resolve().parent / "bin/libfast_star_msa.so"))
+        gotoh = lib.gotoh_local_deep if deep else lib.gotoh_local
     except (OSError, AttributeError):
         return None
     gotoh.argtypes = [np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-                      ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
+                      ctypes.c_int, ctypes.c_int, *([ctypes.c_float] * (4 if deep else 2)),
                       np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS")]
     gotoh.restype = ctypes.c_int
     return gotoh
@@ -214,6 +291,305 @@ def _numpy_gotoh(scores):
         else:
             break
     return mapping
+
+
+def _numpy_gotoh_deep(scores, open1=_DEEP_GAP_OPEN1, extend1=_DEEP_GAP_EXTEND1,
+                      open2=_DEEP_GAP_OPEN2, extend2=_DEEP_GAP_EXTEND2):
+    """Local alignment with two independent affine gap states in each direction."""
+    nq, nt = scores.shape
+    mapping = np.full(nq, -1, dtype=np.int32)
+    if not scores.size:
+        return mapping
+    # Roll the score states across anti-diagonals and retain one traceback byte per cell.
+    h, prev, diag = np.zeros((3, nq + 1), np.float32)
+    gaps, old_gaps = np.full((2, 4, nq + 1), -np.inf, np.float32)
+    trace = np.empty((nq, nt), dtype=np.uint8)
+    opens = np.array([open1, open1, open2, open2], np.float32)[:, None]
+    extends = np.array([extend1, extend1, extend2, extend2], np.float32)[:, None]
+    step_up = np.array([1, 0, 1, 0], dtype=np.intp)[:, None]
+    gap_ids = np.arange(4)[:, None]
+    extend_bits = (8 << gap_ids).astype(np.uint8)
+    best, best_i, best_j = 0.0, 0, 0
+    for d in range(2, nq + nt + 1):
+        i = np.arange(max(1, d - nt), min(nq, d - 1) + 1)
+        j = d - i
+        starts = prev[i - step_up] - opens
+        continuations = old_gaps[gap_ids, i - step_up] - extends
+        values = np.maximum(starts, continuations)
+        gaps[:, i] = values
+        match = diag[i - 1] + scores[i - 1, j - 1]
+        gap_choice = values.argmax(axis=0)
+        gap = np.take_along_axis(values, gap_choice[None, :], axis=0)[0]
+        value = np.maximum(match, gap)
+        h[i] = np.maximum(0, value)
+        directions = np.where(value > 0, np.where(match >= gap, 1, gap_choice + 2), 0).astype(np.uint8)
+        trace[i - 1, j - 1] = directions | np.bitwise_or.reduce(
+            np.where(continuations > starts, extend_bits, np.uint8(0)), axis=0)
+        peak = int(value.argmax())
+        if value[peak] > best or (value[peak] == best and i[peak] < best_i):
+            best, best_i, best_j = value[peak], int(i[peak]), int(j[peak])
+        # An up/left predecessor on the current diagonal's boundary is outside the matrix.
+        h[i[0] - 1] = 0
+        gaps[:, i[0] - 1] = -np.inf
+        if i[-1] < nq:
+            h[i[-1] + 1] = 0
+            gaps[:, i[-1] + 1] = -np.inf
+        h, prev, diag = diag, h, prev
+        gaps, old_gaps = old_gaps, gaps
+
+    i, j, state = best_i, best_j, 0
+    while i and j:
+        cell = int(trace[i - 1, j - 1])
+        state = state or (cell & 7)
+        if state == 0:
+            break
+        if state == 1:
+            mapping[i - 1] = j - 1
+            i, j, state = i - 1, j - 1, 0
+        else:
+            i -= int(state % 2 == 0)
+            j -= int(state % 2 == 1)
+            state = state if cell & (8 << (state - 2)) else 0
+    return mapping
+
+
+@dataclass
+class _DeepHit:
+    dom_id: int
+    length: int
+    family_id: str | None
+    role: str
+    direction: str
+    q_span: tuple[int, int] | None
+    t_span: tuple[int, int] | None
+    metrics: dict
+
+
+@dataclass
+class _DeepAlignment:
+    hit: _DeepHit
+    mapping: np.ndarray
+    target: np.ndarray
+    aa: np.ndarray
+    conf: np.ndarray
+    cc: np.ndarray
+    blocks: list[dict]
+
+
+def _eligible_deep_edges(row, dom_id, lengths):
+    """Yield coherent, gated edge metrics in displayed-query orientation."""
+    ids = row["tids"]
+    idx = np.flatnonzero((ids != dom_id) & (ids >= 0) & (ids < len(lengths)))
+    lq, lt = int(lengths[dom_id]), lengths[ids[idx]]
+    short, long = np.minimum(lq, lt), np.maximum(lq, lt)
+    k, kh = row["k"][idx], row["kh"][idx]
+    tm_q, tm_t, lr_q, lr_t = (row[key][idx] for key in ("tm_q", "tm_t", "lr_q", "lr_t"))
+    short_tm = np.where(lq <= lt, tm_q, tm_t)
+    short_lr = np.where(lq <= lt, lr_q, lr_t)
+    min_tm, min_lr = np.minimum(tm_q, tm_t), np.minimum(lr_q, lr_t)
+    embedded = short < 0.75 * long
+    cov, conf = k / np.maximum(1, short), kh / np.maximum(1, k)
+    common = ((short > 0) & (k >= np.minimum(60, (4 * short.astype(np.int64) + 4) // 5))
+              & (kh >= np.minimum(36, (3 * short.astype(np.int64) + 4) // 5)) & (conf >= 0.50)
+              & np.isfinite(tm_q) & np.isfinite(tm_t) & np.isfinite(lr_q) & np.isfinite(lr_t))
+    strong = embedded & (short_tm >= 0.45) & (short_lr >= 0.35) & (cov >= 0.50)
+    rescue = embedded & (short_tm >= 0.32) & (short_lr >= 0.50) & (cov >= 0.40)
+    peer = ~embedded & (min_tm >= 0.30) & (min_tm < 0.55) & (min_lr >= 0.35) & (cov >= 0.50)
+    ranking = (0.42 * np.where(embedded, short_tm, min_tm)
+               + 0.30 * np.where(embedded, short_lr, min_lr) + 0.16 * cov + 0.12 * conf)
+    for i in np.flatnonzero(common & (strong | rescue | peer)):
+        j = idx[i]
+        qs, qe, ts, te = (int(row[key][j]) for key in ("q_start", "q_end", "t_start", "t_end"))
+        if not (0 <= qs <= qe < lq and 0 <= ts <= te < lt[i]):
+            continue
+        yield int(ids[j]), (qs, qe), (ts, te), {
+            "tm_q": float(tm_q[i]), "tm_t": float(tm_t[i]), "lr_q": float(lr_q[i]), "lr_t": float(lr_t[i]),
+            "k": int(k[i]), "kh": int(kh[i]), "cov": float(cov[i]), "conf": float(conf[i]),
+            "rank_score": float(ranking[i]),
+        }
+
+
+def _deep_span_clusters(spans_by_row):
+    """Assign intervals to the best matching existing cluster representative."""
+    representatives, groups = [], []
+    for spans in spans_by_row:
+        memberships = []
+        for start, end in spans:
+            best, cluster = 0.60, None
+            for i, (lo, hi) in enumerate(representatives):
+                overlap = max(0, min(end, hi) - max(start, lo) + 1)
+                iou = overlap / (max(end, hi) - min(start, lo) + 1)
+                if iou >= best and (cluster is None or iou > best):
+                    best, cluster = iou, i
+            if cluster is None:
+                cluster = len(representatives)
+                representatives.append((start, end))
+            if cluster not in memberships:
+                memberships.append(cluster)
+        groups.append(memberships)
+    return groups
+
+
+def _diverse_deep_hits(hits, spans, limit):
+    groups = _deep_span_clusters(spans)
+    buckets = defaultdict(lambda: defaultdict(list))
+    for i, (hit, clusters) in enumerate(zip(hits, groups, strict=True)):
+        for cluster in clusters or [None]:
+            buckets[cluster][hit.role].append(i)
+    selected = {}
+    family_counts, span_counts = defaultdict(int), defaultdict(int)
+    for family_cap, span_cap in ((2, 4), (4, 8), (math.inf, math.inf)):
+        cluster_queues = deque(deque(deque(rows) for rows in roles.values()) for roles in buckets.values())
+        while cluster_queues and len(selected) < limit:
+            roles = cluster_queues.popleft()
+            rows = roles.popleft()
+            while rows:
+                i = rows.popleft()
+                family = hits[i].family_id
+                if (i in selected or (family is not None and family_counts[family] >= family_cap)
+                        or any(span_counts[cluster] >= span_cap for cluster in groups[i])):
+                    continue
+                selected[i] = None
+                if family is not None:
+                    family_counts[family] += 1
+                for cluster in groups[i]:
+                    span_counts[cluster] += 1
+                break
+            if rows:
+                roles.append(rows)
+            if roles:
+                cluster_queues.append(roles)
+        if len(selected) >= min(limit, len(hits)):
+            break
+    return list(selected)
+
+
+def _deep_ca_consistent(query_ca, target_ca, q, t, primary_q, primary_t):
+    # Sample along the trace to bound the cost of checking long domains.
+    for other_q, other_t, cross_block in ((q, t, False), (primary_q, primary_t, True)):
+        a = np.linspace(0, len(q) - 1, min(64, len(q)), dtype=np.intp)
+        b = np.linspace(0, len(other_q) - 1, min(64, len(other_q)), dtype=np.intp)
+        dq = np.linalg.norm(query_ca[q[a], None] - query_ca[other_q[b]][None, :], axis=2)
+        dt = np.linalg.norm(target_ca[t[a], None] - target_ca[other_t[b]][None, :], axis=2)
+        nonlocal_pairs = ((np.abs(q[a, None] - other_q[b]) >= 8)
+                          & (np.abs(t[a, None] - other_t[b]) >= 8) & np.isfinite(dq) & np.isfinite(dt))
+        if not nonlocal_pairs.any():
+            return False
+        dq, dt = dq[nonlocal_pairs], dt[nonlocal_pairs]
+        tolerance = max(8.0, 0.25 * min(dq.mean(), dt.mean())) if cross_block else 4.0
+        if np.abs(dq - dt).mean() > tolerance:
+            return False
+    return True
+
+
+def _deep_tracks(query_aa, alignments):
+    width = len(query_aa)
+    hits = len(alignments)
+    aligned = np.full((hits, width), -1, dtype=np.int16)
+    mapped = np.zeros((hits, width), dtype=bool)
+    eligible = np.zeros(width, dtype=np.int32)
+    cc_sum = np.zeros(width)
+    conf_sum = np.zeros(width)
+    families = defaultdict(list)
+    for i, a in enumerate(alignments):
+        for block in a.blocks:
+            eligible[block["q_start"] - 1:block["q_end"]] += 1
+        mask = mapped[i] = a.mapping >= 0
+        aligned[i, mask] = a.aa[a.mapping[mask]]
+        cc_sum += a.cc
+        conf_sum[mask] += a.conf[a.mapping[mask]]
+        families[(a.hit.family_id, None if a.hit.family_id is not None else a.hit.dom_id)].append(i)
+    support = mapped.sum(axis=0)
+    occ = support / np.maximum(eligible, 1)
+    global_occ = support / max(hits, 1)
+    cc = cc_sum / np.maximum(support, 1)
+    mean_conf = conf_sum / np.maximum(support, 1)
+    counts = np.stack([(aligned == j).sum(axis=0) for j in range(len(AA_ORDER))], axis=1)
+    aa_count = counts.sum(axis=1, keepdims=True)
+    freq = counts / np.maximum(aa_count, 1)
+    logs = np.zeros_like(freq)
+    np.log2(freq, out=logs, where=freq > 0)
+    entropy = -(freq * logs).sum(axis=1)
+    distinct = np.zeros(width, dtype=np.int32)
+    for rows in families.values():
+        distinct += mapped[rows].any(axis=0)
+
+    step = max(1, (width + 1199) // 1200)
+    tracks = {"msa_width": width, "step": step, "positions": list(range(1, width + 1, step)),
+              "support": support[::step].tolist(), "global_occ": _track(global_occ[::step], 3),
+              "core_loss_cols": []}
+    for key, values, valid in (
+        ("occ", occ, eligible > 0), ("cc", cc, support > 0),
+        ("aa_entropy", entropy, (support >= 2) & (aa_count[:, 0] > 0)),
+        ("mean_conf", mean_conf, support > 0),
+    ):
+        tracks[key] = [v if ok else None for v, ok in zip(_track(values[::step], 3), valid[::step], strict=True)]
+    sites = np.flatnonzero((support >= 8) & (distinct >= 3) & (occ >= 0.70) & (cc >= 0.85) & (entropy >= 2.8))
+    sites = sites[np.argsort(-(cc[sites] * entropy[sites]), kind="stable")[:12]]
+    tracks["invisible_sites"] = [
+        {"col": i + 1, "cc": round(float(cc[i]), 3), "aa_entropy": round(float(entropy[i]), 3),
+         "occ": round(float(occ[i]), 3), "support": int(support[i]),
+         "note": "Structure remains conserved despite amino-acid variation"}
+        for i in sites.tolist()
+    ]
+    consensus, columns = [], []
+    for i, ranked in enumerate(np.argsort(-counts, axis=1, kind="stable").tolist()):
+        aas = [[AA_ORDER[j], round(float(freq[i, j]), 3)] for j in ranked if counts[i, j]] if support[i] >= 2 else []
+        consensus.append(aas[0][0] if aas else "X")
+        bits = round(max(0.0, math.log2(len(AA_ORDER)) - float(entropy[i])), 3) if aas else 0.0
+        columns.append({"pos": i + 1, "bits": bits, "cc": round(float(cc[i]), 3) if support[i] else None, "aas": aas})
+
+    chars = _AA_BYTES[np.maximum(aligned, 0)]
+    chars[~mapped] = ord("-")
+    sequences = [_AA_BYTES[query_aa].tobytes().decode("ascii"), *(row.tobytes().decode("ascii") for row in chars)]
+    return tracks, {"profile_len": width, "consensus": "".join(consensus), "columns": columns}, sequences
+
+
+def _deep_domain_trees(query, alignments, names):
+    if len(alignments) < 3:
+        return []
+    mappings = np.stack([np.arange(len(query)), *(a.mapping for a in alignments)])
+    features = [query, *(a.target for a in alignments)]
+    mapped = (mappings >= 0).astype(np.int32)
+    shared = mapped @ mapped.T
+    overlap = (shared >= 40) & (2 * shared >= np.minimum.outer(shared.diagonal(), shared.diagonal()))
+    spans = [[(b["q_start"], b["q_end"]) for b in a.blocks] for a in alignments]
+    clusters = defaultdict(list)
+    for i, memberships in enumerate(_deep_span_clusters(spans), start=1):
+        for cluster in memberships:
+            clusters[cluster].append(i)
+    priority = list(dict.fromkeys(i for rows in sorted(clusters.values(), key=len, reverse=True) for i in rows))
+    cliques = []
+    for seed in priority:
+        if not overlap[0, seed]:
+            continue
+        group = [0, seed]
+        for i in priority:
+            if i != seed and overlap[i, group].all():
+                group.append(i)
+        members = frozenset(group)
+        if len(members) >= 4 and members not in cliques:
+            cliques.append(members)
+
+    trees = []
+    distances = {}
+    for clique in cliques:
+        group = sorted(clique)
+        matrix = np.zeros((len(group), len(group)))
+        for a, i in enumerate(group):
+            for b, j in enumerate(group[:a]):
+                if (i, j) not in distances:
+                    columns = (mapped[i] & mapped[j]).astype(bool)
+                    cos = np.einsum("ij,ij->i", features[i][mappings[i, columns]], features[j][mappings[j, columns]])
+                    distances[i, j] = -math.log(max(0.05, min(1.0, float(cos.mean()))))
+                matrix[a, b] = matrix[b, a] = distances[i, j]
+        members = [names[i] for i in group]
+        newick, _ = _neighbor_joining(matrix, members)
+        columns = np.flatnonzero(mapped[group[1:]].sum(axis=0) >= 2)
+        lo, hi = int(columns[0]) + 1, int(columns[-1]) + 1
+        trees.append({"id": f"dom_{len(trees) + 1}", "label": f"aa {lo}–{hi}", "q_span": [lo, hi],
+                      "n_members": len(group), "members": members, "newick": newick})
+    return trees
 
 
 def _neighbor_joining(distances, names):
@@ -327,6 +703,7 @@ class PhyloStore:
         self._profile_maps = ()
         self._residues = None
         self._gotoh = _load_gotoh()
+        self._gotoh_deep = _load_gotoh(deep=True)
         self._blas_threads = _local_blas_threads()
         self._align_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="atlas-msa",
                                               initializer=self._blas_threads, initargs=(1,))
@@ -334,6 +711,9 @@ class PhyloStore:
         self._neighborhood_lock = Lock()
         self._neighborhood_cache = OrderedDict()
         self._neighborhood_state = None
+        self._deep_lock = Lock()
+        self._deep_cache = OrderedDict()
+        self._deep_inflight = {}
         try:
             placement_dir = root / "placements"
             with np.load(placement_dir / "afdb_2m_placements.npz", allow_pickle=False) as placements:
@@ -399,6 +779,7 @@ class PhyloStore:
             self._residues.close()
         self._residues = None
         self._neighborhood_cache.clear()
+        self._deep_cache.clear()
 
     def _load_discoveries(self, directory, hubs):
         receipts = sorted(directory.glob("afdb_2m_bidir3d_*.receipt.json"))
@@ -688,8 +1069,7 @@ class PhyloStore:
             neighbors = list(row)[:12]
         return [dom_id, *neighbors[:limit - 1]], row
 
-    def _align_neighbor(self, query, target_future):
-        target, aa, conf = target_future.result()
+    def _alignment_scores(self, query, target):
         if self._blas_threads is not None:
             scores = query @ target.T
         else:
@@ -700,6 +1080,11 @@ class PhyloStore:
                 np.matmul(query[block], target.T, out=scores[block])
         scores *= 55.0
         scores -= 20.0
+        return scores
+
+    def _align_neighbor(self, query, target_future):
+        target, aa, conf = target_future.result()
+        scores = self._alignment_scores(query, target)
         mapping = np.empty(len(query), dtype=np.int32)
         if self._gotoh is None or self._gotoh(scores, *scores.shape, _GAP_OPEN, _GAP_EXTEND, mapping):
             mapping = _numpy_gotoh(scores)
@@ -839,7 +1224,261 @@ class PhyloStore:
                     self._neighborhood_cache.popitem(last=False)
         return deepcopy(result)
 
-    def get_family(self, fid: str | int, s, highlight_dom_id: int | None = None) -> dict:
+    def _deep_placements(self, dom_id, s):
+        slots = self._slots
+        by_family = defaultdict(list)
+        for slot in self._placement_indices(dom_id):
+            by_family[str(int(slots["family_id"][slot]))].append(slot)
+
+        def placement_span(slot, length):
+            start, end = int(slots["p_start"][slot]), int(slots["p_end"][slot])
+            return (start - 1, end - 1) if 1 <= start <= end <= length else None
+
+        families = deque()
+        for fid, indices in by_family.items():
+            ranked = sorted(indices, key=lambda i: -_finite(slots["tm_core"][i], 0.0))
+            choices = {}
+            for i in ranked:
+                choices.setdefault(int(slots["core_member"][i]), i)
+            if fid in self._catalog:
+                rep = s.base.lookup(self._catalog[fid].rep)
+                if rep is not None:
+                    choices.setdefault(rep, ranked[0])
+                for member in self._atlas.family_payload(fid)["member_ids"][:9]:
+                    choices.setdefault(int(member), ranked[0])
+            families.append(iter(choices.items()))
+
+        seen = {dom_id}
+        while families and len(seen) <= 8:
+            choices = families.popleft()
+            for tid, slot in choices:
+                if tid not in seen:
+                    seen.add(tid)
+                    yield tid, placement_span(slot, int(s.base.L[dom_id])), None
+                    families.append(choices)
+                    break
+
+        fid = self._atlas.family_id_for_protein(dom_id)
+        ranked = sorted(self._attached_by_fam.get(fid, ()), key=lambda i: -_finite(slots["tm_core"][i], 0.0))
+        n_attached = 0
+        for slot in ranked:
+            tid = int(self._slot_targets[slot])
+            if tid in seen:
+                continue
+            seen.add(tid)
+            yield tid, None, placement_span(slot, int(s.base.L[tid]))
+            n_attached += 1
+            if n_attached >= 8:
+                break
+
+    def _deep_candidates(self, dom_id, s, shards, incoming):
+        lengths = s.base.L
+        lq = int(lengths[dom_id])
+        hits = {}
+
+        def add(tid, direction, q_span, t_span, metrics):
+            lt = int(lengths[tid])
+            role = ("compact_domain" if lt < 0.75 * lq else
+                    "larger_host" if lt > 1.35 * lq else "distant_homolog")
+            hits[tid] = _DeepHit(tid, lt, self._atlas.family_id_for_protein(tid), role, direction,
+                                 q_span, t_span, metrics)
+
+        outgoing = None if shards is None else shards.domain_edges(dom_id)
+        reverse = None if incoming is None else incoming.incoming_edges(dom_id)
+        reciprocal = (set() if outgoing is None or reverse is None else
+                      set(np.intersect1d(outgoing["tids"], reverse["tids"]).tolist()))
+        for direction, row in (("out", outgoing), ("in", reverse)):
+            if row is None:
+                continue
+            for tid, q_span, t_span, metrics in _eligible_deep_edges(row, dom_id, lengths):
+                if tid not in hits or metrics["rank_score"] > hits[tid].metrics["rank_score"]:
+                    add(tid, "both" if tid in reciprocal else direction, q_span, t_span, metrics)
+        for tid, q_span, t_span in self._deep_placements(dom_id, s):
+            if tid not in hits:
+                add(tid, "placement", q_span, t_span, dict.fromkeys(
+                    ("tm_q", "tm_t", "lr_q", "lr_t", "k", "kh", "cov", "conf", "rank_score")))
+        return sorted(hits.values(), key=lambda hit: -(hit.metrics["rank_score"] or 0))
+
+    def _align_deep(self, query, hit, window, chain, ca_store, query_ca):
+        target, aa, conf = chain.result()
+        scores = self._alignment_scores(query[window], target)
+        path = np.empty(scores.shape[0], dtype=np.int32)
+        if self._gotoh_deep is None or self._gotoh_deep(
+            scores, *scores.shape, _DEEP_GAP_OPEN1, _DEEP_GAP_EXTEND1,
+            _DEEP_GAP_OPEN2, _DEEP_GAP_EXTEND2, path,
+        ):
+            path = _numpy_gotoh_deep(scores)
+        del scores
+        q = np.flatnonzero(path >= 0)
+        t = path[q]
+        q += window.start
+        if not len(q):
+            return None
+        similarities = np.clip(np.einsum("ij,ij->i", query[q], target[t]), -1, 1)
+        splits = np.flatnonzero((np.diff(q) >= 35) | (np.diff(t) >= 35)) + 1
+        blocks = np.split(np.arange(len(q)), splits)
+        primary = max(range(len(blocks)), key=lambda i: float(np.maximum(similarities[blocks[i]], 0).sum()))
+        p = blocks[primary]
+        min_count, min_cos = (40, 0.25) if hit.direction == "placement" else (20, 0.15)
+        if len(p) < min_count or not similarities[p].mean() >= min_cos:
+            return None
+        mapping = np.full(len(query), -1, dtype=np.int32)
+        cc = np.zeros(len(query), dtype=np.float32)
+        validated = []
+        target_ca = None
+        for i, block in enumerate(blocks):
+            qb, tb = q[block], t[block]
+            if i != primary:
+                if len(block) < 20 or not similarities[block].mean() >= 0.20:
+                    continue
+                if ca_store is not None:
+                    if target_ca is None:
+                        target_ca = ca_store.chain(hit.dom_id)[0]
+                    if not _deep_ca_consistent(query_ca.result()[0], target_ca, qb, tb, q[p], t[p]):
+                        continue
+            mapping[qb] = tb
+            cc[qb] = similarities[block]
+            validated.append({"q_start": int(qb[0]) + 1, "q_end": int(qb[-1]) + 1,
+                              "t_start": int(tb[0]) + 1, "t_end": int(tb[-1]) + 1, "n_aligned": len(block)})
+        return _DeepAlignment(hit, mapping, target, aa, conf, cc, validated)
+
+    def _compute_deep_phylo(self, dom_id, s, shards, incoming, ca_store, limit):
+        candidates = self._deep_candidates(dom_id, s, shards, incoming)
+        preselection = _diverse_deep_hits(candidates, [[h.q_span] if h.q_span else [] for h in candidates],
+                                          min(max(limit + 12, 32), 40))
+        width = int(s.base.L[dom_id])
+        query, query_aa, _ = self._residue_pool.submit(self._residues.chain, dom_id, width).result()
+        query_ca = None
+        cells, truncated = 0, False
+        jobs = []
+        for i in preselection:
+            hit = candidates[i]
+            window = slice(0, width)
+            if cells + width * hit.length > _DEEP_CELL_BUDGET:
+                truncated = True
+                if hit.q_span is None:
+                    break
+                lo, hi = hit.q_span
+                window = slice(max(0, lo - 150), min(width, hi + 151))
+            cost = (window.stop - window.start) * hit.length
+            if cells + cost > _DEEP_CELL_BUDGET:
+                break
+            cells += cost
+            if query_ca is None and ca_store is not None:
+                query_ca = self._residue_pool.submit(ca_store.chain, dom_id)
+            chain = self._residue_pool.submit(self._residues.chain, hit.dom_id, hit.length)
+            jobs.append(self._align_pool.submit(self._align_deep, query, hit, window, chain, ca_store, query_ca))
+        validated = [alignment for job in jobs if (alignment := job.result()) is not None]
+        spans = [[(b["q_start"], b["q_end"]) for b in a.blocks] for a in validated]
+        selected = _diverse_deep_hits([a.hit for a in validated], spans, limit)
+        alignments = [validated[i] for i in selected]
+        ids = [dom_id, *(a.hit.dom_id for a in alignments)]
+        metadata = s.cached_meta(ids)
+        members = [self._member_brief(i, s, metadata) for i in ids]
+        for member in members:
+            member.update(tree_label=member["uniprot"], loo_anomaly=None, is_outlier=False)
+        tracks, logo, sequences = _deep_tracks(query_aa, alignments)
+        aligned = []
+        counts = dict.fromkeys(_SUPERKINGDOMS, 0)
+        for i, member in enumerate(members):
+            counts[member["superkingdom_name"]] += 1
+            row = {key: member[key] for key in ("dom_id", "uniprot", "title", "organism", "superkingdom_name", "L")}
+            if i == 0:
+                row.update(direction=None, role="query", tm_q=1.0, tm_t=1.0, lrlddt_q=None, lrlddt_t=None,
+                           k=None, kh=None, edge_q_span=None, edge_t_span=None, blocks=[],
+                           family_id=self._atlas.family_id_for_protein(dom_id))
+            else:
+                a = alignments[i - 1]
+                hit = a.hit
+                row.update(hit.metrics, lrlddt_q=hit.metrics["lr_q"], lrlddt_t=hit.metrics["lr_t"],
+                           direction=hit.direction, role=hit.role, family_id=hit.family_id,
+                           blocks=a.blocks, edge_q_span=[x + 1 for x in hit.q_span] if hit.q_span else None,
+                           edge_t_span=[x + 1 for x in hit.t_span] if hit.t_span else None)
+            member.update(row, is_query=i == 0)
+            aligned.append(dict(row, is_query=i == 0, seq=sequences[i]))
+        acc = members[0]["uniprot"]
+        notes = [] if alignments else [{
+            "kind": "deep", "title": "Query-only alignment",
+            "detail": ("The alignment budget was reached before a match could be validated." if truncated else
+                       "No candidates passed the domain eligibility and alignment checks."),
+        }]
+        return {
+            "family_id": f"deep:{acc}", "source": "deep_3d", "query_uniprot": acc,
+            "display_name": f"Deep Domain Relatives of {acc}", "highlight_dom_id": dom_id,
+            "n_members": len(members), "novelty_tier": None, "pfam39": None, "pgap13": None, "badges": [],
+            "superkingdom_counts": counts, "n_human": sum(m["is_human"] for m in members),
+            "dark_frac": sum(not _informative_title(m["title"]) for m in members) / len(members),
+            "trees": dict.fromkeys(("joint_ml", "struct_ml", "struct_dist", "default_tree")),
+            "domain_trees": _deep_domain_trees(query, alignments, [m["uniprot"] for m in members]),
+            "members": members, "msa_tracks": tracks, "logo": logo, "aligned_seqs": aligned,
+            "track_units": {"aa_entropy": "bits", "mean_conf": "clipped_plddt"},
+            "retrieval": {"outgoing_available": shards is not None, "incoming_available": incoming is not None,
+                          "placements_available": True, "truncated": truncated,
+                          "n_candidates": len(candidates), "n_preselected": len(preselection),
+                          "n_aligned": len(jobs), "n_validated": len(validated), "dp_cells": cells},
+            "caveat": _DEEP_CAVEAT, "discovery_notes": notes, "n_attached": 0, "attached_members": [],
+        }
+
+    def build_deep_phylo(self, dom_id, s, shards=None, incoming=None, ca_store=None, max_hits=24):
+        dom_id, limit = int(dom_id), min(32, max(4, int(max_hits)))
+        if not 0 <= dom_id < s.base.N:
+            raise KeyError(dom_id)
+        incoming_sig = None if incoming is None else getattr(incoming, "signature", id(incoming))
+        key = id(s), dom_id, limit, incoming_sig, id(shards), id(ca_store)
+        with self._deep_lock:
+            cached = self._deep_cache.get(key)
+            if cached is not None and cached[0]() is s:
+                self._deep_cache.move_to_end(key)
+            else:
+                cached = None
+                future = self._deep_inflight.get(key)
+                owner = future is None
+                if owner:
+                    future = self._deep_inflight[key] = Future()
+        if cached is not None:
+            return deepcopy(cached[1])
+        if not owner:
+            return deepcopy(future.result())
+
+        try:
+            with self._neighborhood_lock:
+                if self._residues is None:
+                    prefix = os.environ.get("AFDB_CA_DB", _RESIDUE_DB)
+                    try:
+                        self._residues = _ResidueStore(prefix, s.base.N)
+                    except (OSError, ValueError, struct.error) as e:
+                        raise DeepResiduesUnavailable("Residue features are unavailable") from e
+            result = self._compute_deep_phylo(dom_id, s, shards, incoming, ca_store, limit)
+            try:
+                state_ref = weakref.ref(s)
+            except TypeError:
+                # Some lightweight in-process state objects do not support weak references.
+                def state_ref():
+                    return s
+            with self._deep_lock:
+                self._deep_cache[key] = (state_ref, result)
+                self._deep_cache.move_to_end(key)
+                if len(self._deep_cache) > 32:
+                    self._deep_cache.popitem(last=False)
+            future.set_result(result)
+        except BaseException as e:
+            future.set_exception(e)
+            raise
+        finally:
+            with self._deep_lock:
+                del self._deep_inflight[key]
+        return deepcopy(result)
+
+    def get_family(self, fid: str | int, s, highlight_dom_id: int | None = None, *,
+                   shards=None, incoming=None, ca_store=None, max_hits=24) -> dict:
+        if isinstance(fid, str) and fid.strip().startswith("deep:"):
+            dom_id = s.base.lookup(fid.strip()[5:])
+            if dom_id is None:
+                raise KeyError(fid)
+            result = self.build_deep_phylo(dom_id, s, shards, incoming, ca_store, max_hits)
+            if highlight_dom_id is not None:
+                result["highlight_dom_id"] = int(highlight_dom_id)
+            return result
         if isinstance(fid, str) and fid.strip().startswith("nb:"):
             dom_id = s.base.lookup(fid.strip()[3:])
             if dom_id is None:
