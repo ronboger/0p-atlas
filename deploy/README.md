@@ -33,6 +33,34 @@ curl -u "$USER_NAME:$PASSWORD" 'https://atlas.0psearch.com/api/stats?compact=1'
 
 Use the configured credentials for the last command. An unauthenticated request should return 401. Compose reads `.env` in the deploy directory; keep it private and never commit it. To make the site public later, remove `ATLAS_PASSWORD` from `.env` and recreate the service with `docker compose up -d`. For optional Caddy-level authentication instead, see the commented Caddyfile example.
 
+## Analytics, usage counters, and indexing
+
+Cloudflare Web Analytics is optional and cookie-free. Create a Web Analytics site in the Cloudflare dashboard, copy the token from the beacon snippet, and add it to `deploy/.env`. Also set a long random token for the aggregate operations endpoint:
+
+```sh
+ATLAS_PUBLIC_URL=https://atlas.0psearch.com
+ATLAS_CF_ANALYTICS_TOKEN=0123456789abcdef0123456789abcdef
+ATLAS_STATS_TOKEN=replace-with-a-long-random-token
+```
+
+Recreate the container with `docker compose up -d`. `ATLAS_CF_ANALYTICS_TOKEN` accepts only 16–64 alphanumeric characters; empty or invalid values are never injected into the page. `ATLAS_STATS_TOKEN` enables only `GET /api/usage`; the dataset metadata route `/api/stats` is unchanged. The usage snapshot contains aggregate counters, route categories, latency percentiles, hourly UTC totals, and sanitized referrer hostnames. It does not store IPs, cookies, UniProt IDs, search terms, query strings, or full URLs.
+
+While Basic Auth is enabled, pass the usage token in the query string because the `Authorization` header is already used for Basic Auth:
+
+```sh
+curl -u "$ATLAS_USER:$ATLAS_PASSWORD" --get \
+  --data-urlencode "token=$ATLAS_STATS_TOKEN" \
+  https://atlas.0psearch.com/api/usage
+```
+
+After the site is public, either form works:
+
+```sh
+curl -H "Authorization: Bearer $ATLAS_STATS_TOKEN" https://atlas.0psearch.com/api/usage
+```
+
+The server publishes `/robots.txt`, `/sitemap.xml`, and `/llms.txt`. Defer Google Search Console verification and sitemap submission until `ATLAS_PASSWORD` or Caddy Basic Auth is removed and the site is public; authenticated responses are marked `noindex`. After removing authentication, confirm that `https://atlas.0psearch.com/robots.txt`, `/sitemap.xml`, and `/` return 200 without credentials, then submit or refresh the sitemap.
+
 To update, update the checkout and run `docker compose up -d --build`, then check `docker compose ps` and logs. Data is mounted read-only; the separate cache volume persists across container updates.
 
 ## Cloudflare Free CDN (Launch-Day Burst Protection & Global Latency)

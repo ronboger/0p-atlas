@@ -18,12 +18,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
+import datetime
 import gzip
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
+import re
 import struct
 import threading
 import time
@@ -40,7 +44,7 @@ from urllib.parse import urlsplit
 import numpy as np
 from anyio import CapacityLimiter, to_thread
 from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import StrictInt
 from starlette.datastructures import Headers, MutableHeaders
@@ -115,6 +119,400 @@ CONTINENT_STATS = ("count", "pct", "median_L", "mean_plddt", "pct_helix", "pct_s
                    "pct_tm_ge2", "median_top1_tm", "pct_uncharacterized")
 CONTINENT_TAXONOMY = ("pct_bacteria", "pct_archaea", "pct_eukaryota", "n_human", "median_cluster_size",
                       "top_organisms", "pct_with_pfam", "pct_with_ec")
+
+# --------------------------------------------------------------------------------------------
+# SEO, crawler hygiene, and privacy-safe aggregate usage counters
+# --------------------------------------------------------------------------------------------
+DEFAULT_PUBLIC_URL = "https://atlas.0psearch.com"
+_PUBLIC_ORIGIN_RE = re.compile(r"^https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$")
+_CF_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{16,64}$")
+ROOT_ASSETS = {
+    "favicon.ico": "image/x-icon",
+    "apple-touch-icon.png": "image/png",
+    "site.webmanifest": "application/manifest+json; charset=utf-8",
+}
+
+
+def _sha8(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()[:8]
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def normalize_public_url(raw: str | None) -> str:
+    """Normalize a host-only public origin, accepting HTTPS or loopback HTTP."""
+    val = (raw or "").strip().rstrip("/")
+    if not val or not _PUBLIC_ORIGIN_RE.fullmatch(val):
+        return DEFAULT_PUBLIC_URL
+    try:
+        parts = urlsplit(val)
+        port = parts.port
+    except ValueError:
+        return DEFAULT_PUBLIC_URL
+    if not parts.hostname or port is not None and not 1 <= port <= 65535:
+        return DEFAULT_PUBLIC_URL
+    if parts.scheme == "https":
+        return val
+    if parts.scheme == "http" and _is_loopback_host(parts.hostname):
+        return val
+    return DEFAULT_PUBLIC_URL
+
+
+def valid_cf_analytics_token(raw: str | None) -> str:
+    tok = (raw or "").strip()
+    return tok if _CF_TOKEN_RE.fullmatch(tok) else ""
+
+
+def render_index_html(
+    html: str,
+    cf_analytics_token: str = "",
+    public_url: str = DEFAULT_PUBLIC_URL,
+    og_version: str | None = None,
+) -> str:
+    """Apply the canonical origin, cache-busted Open Graph image, and optional Cloudflare beacon."""
+    base_url = normalize_public_url(public_url)
+    if base_url != DEFAULT_PUBLIC_URL:
+        html = html.replace(DEFAULT_PUBLIC_URL, base_url)
+    og_url = f"{base_url}/static/og-preview.png"
+    if og_url in html:
+        version = asset_hash("og-preview.png") if og_version is None else og_version
+        html = html.replace(og_url, f"{og_url}?v={version}")
+    tok = valid_cf_analytics_token(cf_analytics_token)
+    if tok:
+        tag = (
+            '<script defer src="https://static.cloudflareinsights.com/beacon.min.js" '
+            f'data-cf-beacon=\'{{"token": "{tok}"}}\'></script>\n</head>'
+        )
+        html = html.replace("</head>", tag, 1)
+    return html
+
+
+def render_robots_txt(public_url: str = DEFAULT_PUBLIC_URL) -> bytes:
+    base_url = normalize_public_url(public_url)
+    return (
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Disallow: /api/\n"
+        "Disallow: /healthz\n\n"
+        f"Sitemap: {base_url}/sitemap.xml\n"
+    ).encode("utf-8")
+
+
+def render_sitemap_xml(public_url: str = DEFAULT_PUBLIC_URL) -> bytes:
+    base_url = normalize_public_url(public_url)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        "  <url>\n"
+        f"    <loc>{base_url}/</loc>\n"
+        "    <changefreq>weekly</changefreq>\n"
+        "    <priority>1.0</priority>\n"
+        "  </url>\n"
+        "</urlset>\n"
+    ).encode("utf-8")
+
+
+def render_llms_txt(public_url: str = DEFAULT_PUBLIC_URL) -> bytes:
+    base_url = normalize_public_url(public_url)
+    return (
+        "# 0p-Atlas\n\n"
+        "> Interactive atlas of 2,026,453 AlphaFold DB cluster representatives (AFDB-2M), aligned "
+        "all-vs-all with zero-parameter (0p) structural alignment. The alignment model uses no learned "
+        "weights and no discrete structural alphabet.\n\n"
+        "## What the site provides\n\n"
+        "- Interactive Fold Map across 16 structural galaxies.\n"
+        "- 78,847 strict full-length structural families.\n"
+        "- Live 3D Homolog and double-affine split-domain MSAs.\n"
+        "- Balanced minimum-evolution phylogenies.\n"
+        "- WebGL2 3D Cα superposition viewer.\n\n"
+        "## Resources\n\n"
+        f"- [0p-Atlas]({base_url}/)\n"
+        "- [Zenodo v1 dataset](https://doi.org/10.5281/zenodo.25535517)\n"
+        "- [0p bioRxiv preprint](https://doi.org/10.64898/2026.12.03.771265)\n"
+        "- [Source code](https://github.com/ronboger/0p-atlas)\n"
+        "- [Companion 0p structure search server](https://0psearch.com/)\n\n"
+        "## Privacy\n\n"
+        "Aggregate, cookie-free counters monitor server health; queries and browsing history are not tracked.\n"
+    ).encode("utf-8")
+
+
+def load_hashed_asset(path: Path, media_type: str) -> tuple[bytes, str, str]:
+    body = path.read_bytes()
+    return body, media_type, _sha8(body)
+
+
+def load_root_assets(static_dir: Path) -> dict[str, tuple[bytes, str, str]]:
+    out = {}
+    base = Path(static_dir)
+    for name, media_type in ROOT_ASSETS.items():
+        p = base / name
+        if p.is_file():
+            out[name] = load_hashed_asset(p, media_type)
+    return out
+
+
+ROOT_ASSET_DATA = load_root_assets(STATIC)
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    inm = request.headers.get("if-none-match", "")
+    if not inm:
+        return False
+    target = f'"{etag}"'
+    for part in inm.split(","):
+        tok = part.strip()
+        if tok == "*" or tok == target or tok == f"W/{target}":
+            return True
+    return False
+
+
+def bytes_response(
+    request: Request,
+    body: bytes,
+    media_type: str,
+    headers: dict[str, str],
+    etag: str | None = None,
+) -> Response:
+    out_headers = dict(headers)
+    if etag is not None:
+        out_headers["ETag"] = f'"{etag}"'
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers=out_headers)
+    out_headers["Content-Length"] = str(len(body))
+    content = b"" if request.method == "HEAD" else body
+    return Response(content, media_type=media_type, headers=out_headers)
+
+
+class SeoHeadersMiddleware:
+    """Attach baseline security and crawler-hygiene headers without buffering response bodies."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        is_noindex = path.startswith("/api/") or path == "/healthz"
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {k.lower() for k, _ in headers}
+                if b"x-content-type-options" not in existing:
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                if b"referrer-policy" not in existing:
+                    headers.append((b"referrer-policy", b"strict-origin-when-cross-origin"))
+                if is_noindex and b"x-robots-tag" not in existing:
+                    headers.append((b"x-robots-tag", b"noindex, nofollow"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+USAGE_CATEGORIES = ("search", "protein", "phylo", "superpose", "points", "pick", "structure", "stats")
+
+
+def usage_category(path: str) -> str | None:
+    """Map an API route path to its coarse privacy-safe category, or None when untracked."""
+    if path in ("/api/search", "/api/phylo/search"):
+        return "search"
+    if path.startswith("/api/protein/") or path == "/api/descriptions" or path.startswith("/api/uniprot/"):
+        return "protein"
+    if path.startswith("/api/phylo/"):
+        return "phylo"
+    if path.startswith("/api/superpose/"):
+        return "superpose"
+    if path.startswith("/api/points/"):
+        return "points"
+    if path in ("/api/pick", "/api/pick_roles"):
+        return "pick"
+    if path.startswith("/api/pdb/") or path.startswith("/api/ca/"):
+        return "structure"
+    if path in ("/api/stats", "/api/labels", "/api/bookmarks", "/api/continents", "/api/continent_network"):
+        return "stats"
+    return None
+
+
+class UsageStats:
+    """Thread-safe aggregate counters with bounded cardinality and no identifiers, queries, URLs, or IPs."""
+
+    def __init__(self, max_latencies: int = 500, max_hours: int = 72, max_referrers: int = 64):
+        self._lock = threading.Lock()
+        self._max_lat = max_latencies
+        self._max_hours = max_hours
+        self._max_refs = max_referrers
+        self._reset_unlocked()
+
+    def _reset_unlocked(self) -> None:
+        self._started_wall = time.time()
+        self._started_mono = time.monotonic()
+        self._page_views = 0
+        self._api_requests = 0
+        self._errors_4xx = 0
+        self._errors_5xx = 0
+        self._categories = {cat: self._new_category() for cat in USAGE_CATEGORIES}
+        self._by_hour: collections.OrderedDict[str, dict[str, int]] = collections.OrderedDict()
+        self._referrers: dict[str, int] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._reset_unlocked()
+
+    def _new_category(self) -> dict:
+        return {
+            "requests": 0,
+            "errors_4xx": 0,
+            "errors_5xx": 0,
+            "in_flight": 0,
+            "latencies": collections.deque(maxlen=self._max_lat),
+        }
+
+    @staticmethod
+    def _hour_key() -> str:
+        return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:00Z")
+
+    def _bump_hour(self, field: str) -> None:
+        hk = self._hour_key()
+        row = self._by_hour.get(hk)
+        if row is None:
+            row = {"page_views": 0, "api_requests": 0}
+            self._by_hour[hk] = row
+        row[field] += 1
+        while len(self._by_hour) > self._max_hours:
+            self._by_hour.popitem(last=False)
+
+    @staticmethod
+    def _referrer_host(referer: str | None) -> str:
+        if not referer:
+            return "direct"
+        try:
+            host = (urlsplit(referer).hostname or "").lower().strip()
+        except (TypeError, ValueError):
+            host = ""
+        return host[:80] if host else "direct"
+
+    def record_page_view(self, referer: str | None) -> None:
+        host = self._referrer_host(referer)
+        with self._lock:
+            self._page_views += 1
+            self._bump_hour("page_views")
+            n_hosts = sum(1 for k in self._referrers if k not in ("direct", "other"))
+            if host == "direct" or host in self._referrers or n_hosts < self._max_refs:
+                self._referrers[host] = self._referrers.get(host, 0) + 1
+            else:
+                self._referrers["other"] = self._referrers.get("other", 0) + 1
+
+    def start_api(self, category: str) -> float:
+        with self._lock:
+            self._categories[category]["in_flight"] += 1
+        return time.monotonic()
+
+    def finish_api(self, category: str, t0: float, status: int | None) -> None:
+        dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        code = int(status or 500)
+        with self._lock:
+            row = self._categories[category]
+            row["in_flight"] = max(0, row["in_flight"] - 1)
+            row["requests"] += 1
+            row["latencies"].append(dt_ms)
+            self._api_requests += 1
+            self._bump_hour("api_requests")
+            if 400 <= code < 500:
+                row["errors_4xx"] += 1
+                self._errors_4xx += 1
+            elif code >= 500:
+                row["errors_5xx"] += 1
+                self._errors_5xx += 1
+
+    @staticmethod
+    def _summarize_latencies(vals: collections.deque[float]) -> dict:
+        if not vals:
+            return {"n": 0, "p50_ms": None, "p95_ms": None, "max_ms": None}
+        s = sorted(vals)
+        n = len(s)
+        return {
+            "n": n,
+            "p50_ms": s[int(0.50 * (n - 1))],
+            "p95_ms": s[int(0.95 * (n - 1))],
+            "max_ms": s[-1],
+        }
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            categories = {}
+            for cat in USAGE_CATEGORIES:
+                row = self._categories[cat]
+                categories[cat] = {
+                    "requests": row["requests"],
+                    "errors_4xx": row["errors_4xx"],
+                    "errors_5xx": row["errors_5xx"],
+                    "in_flight": row["in_flight"],
+                    "latency": self._summarize_latencies(row["latencies"]),
+                }
+            refs = sorted(self._referrers.items(), key=lambda kv: (-kv[1], kv[0]))
+            return {
+                "started_at": datetime.datetime.fromtimestamp(
+                    self._started_wall, tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "uptime_s": round(time.monotonic() - self._started_mono, 1),
+                "page_views": self._page_views,
+                "api_requests": self._api_requests,
+                "errors_4xx": self._errors_4xx,
+                "errors_5xx": self._errors_5xx,
+                "in_flight": {cat: self._categories[cat]["in_flight"] for cat in USAGE_CATEGORIES},
+                "categories": categories,
+                "by_hour_utc": [{"hour": h, **counts} for h, counts in self._by_hour.items()],
+                "referrer_hosts": dict(refs),
+            }
+
+
+class UsageStatsMiddleware:
+    """Pure-ASGI observer; it never inspects bodies, query strings, identifiers, cookies, or client IPs."""
+
+    def __init__(self, app, stats: UsageStats):
+        self.app = app
+        self.stats = stats
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        method = scope.get("method", "")
+        category = usage_category(path)
+        track_page = path == "/" and method == "GET"
+        if category is None and not track_page:
+            await self.app(scope, receive, send)
+            return
+
+        t0 = self.stats.start_api(category) if category is not None else 0.0
+        status = None
+
+        async def send_capture(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = int(message.get("status", 500))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_capture)
+        finally:
+            if category is not None:
+                self.stats.finish_api(category, t0, status)
+            if track_page and status is not None and 200 <= status < 400:
+                headers = Headers(scope=scope)
+                self.stats.record_page_view(headers.get("referer"))
 
 K_TOP = 32
 MAX_NEIGHBORS_BROWSE = 100
@@ -1503,6 +1901,7 @@ class PrivateAtlasAuth:
         if not valid:
             response = Response("Unauthorized", status_code=401, headers={
                 "WWW-Authenticate": 'Basic realm="AFDB-2M Protein Universe Atlas"', "Cache-Control": "no-store",
+                "X-Robots-Tag": "noindex, nofollow",
             })
             await response(scope, receive, send)
             return
@@ -1511,11 +1910,15 @@ class PrivateAtlasAuth:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 cache = headers.get("cache-control")
-                headers["Cache-Control"] = (
-                    cache.replace("public, ", "private, ") if cache and cache.startswith("public, ")
-                    else "private, no-store"
-                )
+                cache_tokens = {part.strip().lower() for part in cache.split(",")} if cache else set()
+                if "no-store" not in cache_tokens:
+                    headers["Cache-Control"] = (
+                        cache.replace("public, ", "private, ") if cache and cache.startswith("public, ")
+                        else "private, no-store"
+                    )
                 headers.add_vary_header("Authorization")
+                if headers.get("x-robots-tag") is None:
+                    headers["X-Robots-Tag"] = "noindex, nofollow"
             await send(message)
 
         await self.app(scope, receive, private_response)
@@ -1526,10 +1929,14 @@ def configure_private_auth(app: FastAPI) -> None:
         app.add_middleware(PrivateAtlasAuth, password=password, username=os.environ.get("ATLAS_USER"))
 
 
+USAGE_STATS = UsageStats()
 app = FastAPI(title="AFDB-2M Protein Universe Atlas", version="1.0", lifespan=_lifespan)
 # JSON and static text use middleware compression unless the endpoint has already negotiated encoding.
 app.add_middleware(AtlasGZipMiddleware, minimum_size=512, compresslevel=GZIP_LEVEL)
 configure_private_auth(app)
+# Outermost layers only observe or annotate ASGI headers; they do not buffer binary streaming bodies.
+app.add_middleware(SeoHeadersMiddleware)
+app.add_middleware(UsageStatsMiddleware, stats=USAGE_STATS)
 BASE: Base | None = None
 META_IDX: MetaIndex | None = None
 STATE: State | None = None
@@ -2400,6 +2807,79 @@ def reload_ep(force: bool = False):
     return {"reloaded": changed, "version": state().version, "sources": state().sources}
 
 
+def _usage_response_headers() -> dict[str, str]:
+    return {"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"}
+
+
+@app.api_route("/api/usage", methods=["GET", "HEAD"])
+def usage(request: Request):
+    """Token-gated aggregate operational counters; intentionally separate from the cached dataset /api/stats."""
+    stats_token = os.environ.get("ATLAS_STATS_TOKEN", "").strip()
+    headers = _usage_response_headers()
+    if not stats_token:
+        raise HTTPException(404, "Not Found", headers=headers)
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        candidate = auth[7:].strip()
+    else:
+        # Basic Auth already consumes Authorization in private deployments, so a query token remains usable there.
+        candidate = request.query_params.get("token", "").strip()
+    if not candidate or not hmac.compare_digest(candidate.encode("utf-8"), stats_token.encode("utf-8")):
+        raise HTTPException(401, "Invalid stats token", headers=headers)
+    snap = USAGE_STATS.snapshot()
+    snap["cf_analytics_enabled"] = bool(valid_cf_analytics_token(os.environ.get("ATLAS_CF_ANALYTICS_TOKEN")))
+    body = json.dumps(snap, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    out_headers = {**headers, "Content-Length": str(len(body))}
+    return Response(b"" if request.method == "HEAD" else body, media_type="application/json", headers=out_headers)
+
+
+@app.api_route("/healthz", methods=["GET", "HEAD"])
+def healthz(request: Request):
+    headers = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"}
+    if request.method == "HEAD":
+        return Response(status_code=200, headers=headers)
+    return JSONResponse({"ok": True}, headers=headers)
+
+
+def _crawler_text_response(request: Request, renderer, media_type: str) -> Response:
+    body = renderer(os.environ.get("ATLAS_PUBLIC_URL"))
+    return bytes_response(
+        request, body, media_type,
+        {"Cache-Control": "public, max-age=86400"}, etag=_sha8(body),
+    )
+
+
+@app.api_route("/robots.txt", methods=["GET", "HEAD"])
+def robots_txt(request: Request):
+    return _crawler_text_response(request, render_robots_txt, "text/plain; charset=utf-8")
+
+
+@app.api_route("/sitemap.xml", methods=["GET", "HEAD"])
+def sitemap_xml(request: Request):
+    return _crawler_text_response(request, render_sitemap_xml, "application/xml; charset=utf-8")
+
+
+@app.api_route("/llms.txt", methods=["GET", "HEAD"])
+def llms_txt(request: Request):
+    return _crawler_text_response(request, render_llms_txt, "text/plain; charset=utf-8")
+
+
+for _asset_name in ROOT_ASSETS:
+    def _make_root_route(name: str):
+        @app.api_route(f"/{name}", methods=["GET", "HEAD"])
+        def _serve_root_asset(request: Request):
+            asset = ROOT_ASSET_DATA.get(name)
+            if asset is None:
+                raise HTTPException(404, "Not Found")
+            body, media_type, asset_sha8 = asset
+            return bytes_response(
+                request, body, media_type,
+                {"Cache-Control": "public, max-age=86400"}, etag=asset_sha8,
+            )
+        _serve_root_asset.__name__ = f"root_asset_{name.replace('.', '_').replace('-', '_')}"
+    _make_root_route(_asset_name)
+
+
 _asset_hash: dict[str, tuple[float, str]] = {}
 
 
@@ -2428,11 +2908,11 @@ def workbench_url():
     return None
 
 
-@app.get("/")
-def index():
+@app.api_route("/", methods=["GET", "HEAD"])
+def index(request: Request):
     """index.html with content-hashed asset URLs (immutable) and the point-buffer signature inlined, so the
     browser starts the preview download in parallel with /api/stats and repeat visits are 0-byte cache hits."""
-    html = (STATIC / "index.html").read_text()
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
     if url := workbench_url():
         html = html.replace("</head>", f'<meta name="atlas-workbench" content="{escape(url)}">\n</head>', 1)
     sig = STATE.content_sig if STATE is not None else ""
@@ -2442,7 +2922,15 @@ def index():
     html = html.replace("</head>", f'<meta name="atlas-sig" content="{sig}">\n'
                                    f'<link rel="preload" href="{pre}" as="fetch" crossorigin="use-credentials">\n'
                                    f'<link rel="preload" href="/api/stats?compact=1" as="fetch" crossorigin="use-credentials">\n</head>', 1)
-    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+    html = render_index_html(
+        html,
+        cf_analytics_token=os.environ.get("ATLAS_CF_ANALYTICS_TOKEN", ""),
+        public_url=os.environ.get("ATLAS_PUBLIC_URL", DEFAULT_PUBLIC_URL),
+        og_version=asset_hash("og-preview.png"),
+    )
+    body = html.encode("utf-8")
+    headers = {"Cache-Control": "no-cache", "Content-Length": str(len(body))}
+    return Response(b"" if request.method == "HEAD" else body, media_type="text/html", headers=headers)
 
 
 class AtlasStatic(StaticFiles):

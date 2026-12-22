@@ -7,6 +7,9 @@ services:
     environment:
       ATLAS_USER: ${ATLAS_USER:-}
       ATLAS_PASSWORD: ${ATLAS_PASSWORD:-}
+      ATLAS_PUBLIC_URL: ${ATLAS_PUBLIC_URL:-}
+      ATLAS_CF_ANALYTICS_TOKEN: ${ATLAS_CF_ANALYTICS_TOKEN:-}
+      ATLAS_STATS_TOKEN: ${ATLAS_STATS_TOKEN:-}
     volumes:
       - ${ATLAS_DATA_DIR:-/opt/0p-atlas/data}:/data/atlas:ro
       - atlas_cache:/var/cache/0p-atlas

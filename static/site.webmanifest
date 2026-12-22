@@ -1,0 +1,21 @@
+{
+  "name": "0p-Atlas · Mapping the Universe of Folds",
+  "short_name": "0p-Atlas",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#04060a",
+  "background_color": "#04060a",
+  "icons": [
+    {
+      "src": "/static/favicon.png",
+      "sizes": "64x64",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

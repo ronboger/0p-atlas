@@ -4,23 +4,132 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>0p-Atlas · Mapping the Universe of Folds</title>
-<link rel="icon" type="image/png" href="/static/favicon.png">
-<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-<meta name="description" content="0p-Atlas: all-vs-all alignment and phylogeny of 2M AlphaFold DB structures using zero-parameter (0p) structural alignment.">
+<meta name="description" content="0p-Atlas: all-vs-all alignment and phylogeny of 2.03 million AlphaFold DB structures using zero-parameter (0p) structural alignment.">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+<link rel="canonical" href="https://atlas.0psearch.com/">
+<meta name="theme-color" content="#04060a">
+<meta property="og:site_name" content="0p-Atlas">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://atlas.0psearch.com/">
 <meta property="og:title" content="0p-Atlas · Mapping the Universe of Folds">
-<meta property="og:description" content="All-vs-all alignment and phylogeny of 2M AlphaFold DB structures using zero-parameter (0p) structural alignment.">
+<meta property="og:description" content="All-vs-all alignment and phylogeny of 2.03 million AlphaFold DB structures using zero-parameter (0p) structural alignment.">
+<meta property="og:locale" content="en_US">
 <meta property="og:image" content="https://atlas.0psearch.com/static/og-preview.png">
+<meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="0p-Atlas interactive fold map of 2.03 million AlphaFold DB protein structures across 16 structural galaxies">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="0p-Atlas · Mapping the Universe of Folds">
-<meta name="twitter:description" content="All-vs-all alignment and phylogeny of 2M AlphaFold DB structures using zero-parameter (0p) structural alignment.">
+<meta name="twitter:description" content="All-vs-all alignment and phylogeny of 2.03 million AlphaFold DB structures using zero-parameter (0p) structural alignment.">
 <meta name="twitter:image" content="https://atlas.0psearch.com/static/og-preview.png">
+<meta name="twitter:image:alt" content="0p-Atlas interactive fold map of 2.03 million AlphaFold DB protein structures across 16 structural galaxies">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/static/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<link rel="describedby" href="/llms.txt" type="text/plain">
 <link rel="stylesheet" href="/static/style.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://atlas.0psearch.com/#website",
+      "name": "0p-Atlas",
+      "alternateName": ["0p Atlas", "AFDB-2M Protein Universe Atlas", "zerop atlas"],
+      "url": "https://atlas.0psearch.com/",
+      "description": "Interactive atlas of 2,026,453 AlphaFold DB cluster representatives aligned all-vs-all with zero-parameter structural alignment.",
+      "inLanguage": "en"
+    },
+    {
+      "@type": "WebApplication",
+      "@id": "https://atlas.0psearch.com/#app",
+      "name": "0p-Atlas",
+      "url": "https://atlas.0psearch.com/",
+      "description": "Interactive fold map, structural phylogeny, MSAs, shared-domain analysis, full-text search, and 3D superposition for 2.03 million AlphaFold DB protein structures.",
+      "applicationCategory": "ScienceApplication",
+      "applicationSubCategory": "Bioinformatics",
+      "operatingSystem": "Any",
+      "softwareVersion": "1.0",
+      "isAccessibleForFree": true,
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "license": "https://opensource.org/licenses/MIT",
+      "author": [
+        { "@type": "Person", "name": "Ron S. Boger" },
+        { "@type": "Person", "name": "Jennifer A. Doudna" }
+      ],
+      "isBasedOn": { "@id": "https://atlas.0psearch.com/#source" },
+      "citation": { "@id": "https://atlas.0psearch.com/#paper" },
+      "featureList": [
+        "Fold Map of 2,026,453 AlphaFold DB cluster representatives across 16 structural galaxies",
+        "Phylogeny and MSAs for 78,847 strict full-length structural families",
+        "Shared Domains and double-affine split-domain MSAs",
+        "WebGL2 3D C-alpha superposition viewer",
+        "Full-text search over protein titles, genes, organisms, Pfam annotations, and UniProt accessions"
+      ]
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://atlas.0psearch.com/#source",
+      "name": "0p-atlas",
+      "codeRepository": "https://github.com/ronboger/0p-atlas",
+      "license": "https://opensource.org/licenses/MIT",
+      "programmingLanguage": ["Python", "JavaScript", "C", "C++"],
+      "author": [
+        { "@type": "Person", "name": "Ron S. Boger" },
+        { "@type": "Person", "name": "Jennifer A. Doudna" }
+      ]
+    },
+    {
+      "@type": "Dataset",
+      "@id": "https://atlas.0psearch.com/#dataset",
+      "name": "0p-Atlas v1: All-vs-All Structural Alignment and Phylogeny of 2.03 Million AlphaFold DB Structures",
+      "url": "https://doi.org/10.5281/zenodo.25535517",
+      "sameAs": "https://doi.org/10.5281/zenodo.25535517",
+      "creator": [
+        { "@type": "Person", "name": "Ron S. Boger" },
+        { "@type": "Person", "name": "Jennifer A. Doudna" }
+      ]
+    },
+    {
+      "@type": "ScholarlyArticle",
+      "@id": "https://atlas.0psearch.com/#paper",
+      "headline": "A zero-parameter biophysical model outperforms learned protein structural alignments",
+      "url": "https://www.biorxiv.org/content/10.64898/2026.12.03.771265v1",
+      "sameAs": "https://doi.org/10.64898/2026.12.03.771265",
+      "datePublished": "2026-12-07",
+      "publisher": { "@type": "Organization", "name": "bioRxiv" },
+      "author": [
+        { "@type": "Person", "name": "Ron S. Boger" },
+        { "@type": "Person", "name": "Jennifer A. Doudna" }
+      ]
+    }
+  ]
+}
+</script>
 </head>
+
 <body>
+<noscript>
+  <section aria-label="About 0p-Atlas">
+    <h1>0p-Atlas · Mapping the Universe of Folds</h1>
+    <p>0p-Atlas is an interactive atlas of 2,026,453 AlphaFold DB cluster representatives (AFDB-2M), aligned all-vs-all with zero-parameter (0p) structural alignment. The method uses no learned weights and no discrete structural alphabet.</p>
+    <p>The atlas includes an interactive Fold Map across 16 structural galaxies, 78,847 strict full-length structural families, live 3D Homolog and double-affine split-domain MSAs, balanced minimum-evolution phylogenies, and a WebGL2 3D Cα superposition viewer. JavaScript is required for the interactive map and structure viewer.</p>
+    <nav aria-label="0p-Atlas resources">
+      <a href="https://doi.org/10.5281/zenodo.25535517">Zenodo v1 dataset</a> ·
+      <a href="https://doi.org/10.64898/2026.12.03.771265">0p bioRxiv preprint</a> ·
+      <a href="https://github.com/ronboger/0p-atlas">GitHub source</a> ·
+      <a href="https://0psearch.com/">Companion 0p structure search server</a>
+    </nav>
+  </section>
+</noscript>
+
 <canvas id="gl"></canvas>
 <canvas id="overlay"></canvas>
 
