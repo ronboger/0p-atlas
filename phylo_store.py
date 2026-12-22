@@ -638,7 +638,8 @@ def _deep_domain_trees(query, alignments, names):
             kept.append((lo, lo, hi, group, mset))
             if len(kept) >= 4:
                 break
-    kept.sort(key=lambda k: (k[1], k[2]))
+    # Show the richest (most-populated) conserved-domain tree first, breaking ties N-to-C.
+    kept.sort(key=lambda k: (-len(k[3]), k[1], k[2]))
 
     trees = []
     distances = {}
