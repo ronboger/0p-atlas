@@ -197,6 +197,7 @@ def test_static_head_metadata_json_ld_and_noscript():
     assert paper["datePublished"] == "2026-12-07"
     assert paper["publisher"] == {"@type": "Organization", "name": "bioRxiv"}
 
+    assert "#about-btn" in html
     assert "<noscript>\n<style>" in html
     assert "overflow: auto" in html
     noscript = re.findall(r"<noscript>(.*?)</noscript>", html, re.S)[-1]
@@ -367,6 +368,13 @@ def test_security_and_crawler_headers_on_public_and_private_responses(client):
         assert authed.status_code == 200
         assert authed.headers["x-robots-tag"] == "noindex, nofollow"
         assert "authorization" in authed.headers["vary"].lower()
+        denied_usage = pc.get("/api/usage")
+        assert denied_usage.status_code == 401
+        assert denied_usage.headers["referrer-policy"] == "no-referrer"
+        assert denied_usage.headers["x-robots-tag"] == "noindex, nofollow"
+        denied_usage_slash = pc.get("/api/usage/")
+        assert denied_usage_slash.status_code == 401
+        assert denied_usage_slash.headers["referrer-policy"] == "no-referrer"
         usage_hdr = pc.get(
             "/api/usage",
             auth=("reader", "secret-password"),
@@ -375,8 +383,8 @@ def test_security_and_crawler_headers_on_public_and_private_responses(client):
         assert usage_hdr.status_code == 200
         assert usage_hdr.headers["cache-control"] == "no-store"
         assert usage_hdr.headers["referrer-policy"] == "no-referrer"
-        usage_q = pc.get(f"/api/usage?token={usage_tok}", auth=("reader", "secret-password"))
-        assert usage_q.status_code == 200
+        # Query tokens are rejected even alongside Basic Auth so secrets never enter URLs/logs.
+        assert pc.get(f"/api/usage?token={usage_tok}", auth=("reader", "secret-password")).status_code == 401
 
 
 def test_api_usage_token_gate_and_snapshot_contract(client):
@@ -393,8 +401,9 @@ def test_api_usage_token_gate_and_snapshot_contract(client):
         assert client.get("/api/usage").status_code == 401
         assert client.get("/api/usage", headers={"Authorization": "Bearer wrong"}).status_code == 401
         assert client.get("/api/usage", headers={"X-Atlas-Stats-Token": "wrong"}).status_code == 401
-        # Public deployments reject query-string tokens and do not redirect /api/usage/.
+        # Query-string tokens are rejected (even with a forged Basic header) and /api/usage/ does not redirect.
         assert client.get(f"/api/usage?token={usage_tok}").status_code == 401
+        assert client.get(f"/api/usage?token={usage_tok}", headers={"Authorization": "Basic ZmFrZTpmYWtl"}).status_code == 401
         slash = client.get(f"/api/usage/?token={usage_tok}", follow_redirects=False)
         assert slash.status_code == 401
         assert slash.headers["cache-control"] == "no-store"
@@ -462,6 +471,26 @@ def test_page_views_get_only_head_excluded_and_referrer_hosts_sanitized(client):
 
 
 def test_referrer_host_length_cardinality_and_overflow():
+    # Verify IP literals (including alternate IPv4 spellings) and private/reserved hosts are
+    # rejected BEFORE the hostname cap fills, not merely overflowed.
+    usage = S.UsageStats(max_referrers=10)
+    private_refs = (
+        "http://192.0.2.1/page",
+        "http://127.1/page",
+        "http://192.0.002.1/page",
+        "https://[2001:db8::1]/page",
+        "http://localhost:8095/",
+        "http://intranet/portal",
+        "https://lab-box.local/atlas",
+        "https://app.internal/home",
+        "https://gateway.test/portal",
+        "https://bad.invalid/x",
+    )
+    for private_ref in private_refs:
+        usage.record_page_view(private_ref)
+    refs_pre = usage.snapshot()["referrer_hosts"]
+    assert refs_pre == {"other": len(private_refs)}
+
     usage = S.UsageStats(max_referrers=2)
     usage.record_page_view("https://One.example/path?q=secret")
     usage.record_page_view("https://two.example/")
@@ -469,25 +498,13 @@ def test_referrer_host_length_cardinality_and_overflow():
     usage.record_page_view("https://three.example/")
     long_host = ("a" * 100) + ".example"
     usage.record_page_view(f"https://{long_host}/x")
-    # IP literals and private/local hostnames must never be stored verbatim.
-    for private_ref in (
-        "http://192.0.2.1/page",
-        "https://[2001:db8::1]/page",
-        "http://localhost:8095/",
-        "http://intranet/portal",
-        "https://lab-box.local/atlas",
-        "https://app.internal/home",
-    ):
-        usage.record_page_view(private_ref)
     refs = usage.snapshot()["referrer_hosts"]
     assert refs["one.example"] == 1
     assert refs["two.example"] == 1
     assert refs["direct"] == 1
-    assert refs["other"] == 8
+    assert refs["other"] == 2
     assert "three.example" not in refs
     assert long_host not in refs
-    for leaked in ("192.0.2.1", "2001:db8::1", "localhost", "intranet", "lab-box.local", "app.internal"):
-        assert leaked not in refs
     assert all(len(k) <= 80 for k in refs)
 
     usage = S.UsageStats(max_referrers=64)

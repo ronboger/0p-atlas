@@ -35,7 +35,7 @@ Use the configured credentials for the last command. An unauthenticated request 
 
 ## Analytics, usage counters, and indexing
 
-Cloudflare Web Analytics is optional and cookie-free. In the Cloudflare dashboard, add `atlas.0psearch.com` using **Enable with JS Snippet installation** (not automatic injection) so the origin environment variable controls whether the beacon loads, then copy the token into `deploy/.env`. To opt out completely, leave `ATLAS_CF_ANALYTICS_TOKEN` unset **and** ensure automatic Web Analytics injection is disabled in Cloudflare. Also generate a random token of at least 32 printable ASCII characters (for example, `openssl rand -hex 24`) for the aggregate operations endpoint:
+Cloudflare Web Analytics is optional and cookie-free. In the Cloudflare dashboard, add `atlas.0psearch.com` using **Enable with JS Snippet installation** (not automatic injection) so the origin environment variable controls whether the beacon loads, then copy the token into `deploy/.env`. To opt out completely, leave `ATLAS_CF_ANALYTICS_TOKEN` unset **and** disable automatic injection in Cloudflare (**Web Analytics → Manage site → Disable**). Also generate a random token of at least 32 printable ASCII characters (for example, `openssl rand -hex 24`) for the aggregate operations endpoint:
 
 ```sh
 ATLAS_PUBLIC_URL=https://atlas.0psearch.com

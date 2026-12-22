@@ -128,10 +128,11 @@ _PUBLIC_ORIGIN_RE = re.compile(r"^https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])
 _CF_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{16,64}$")
 _STATS_TOKEN_RE = re.compile(r"^[\x21-\x7e]{32,256}$")
 _PUBLIC_DNS_HOST_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$"
 )
 _PRIVATE_HOST_SUFFIXES = (
-    ".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa", ".corp", ".intranet", ".localdomain",
+    ".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa",
+    ".corp", ".intranet", ".localdomain", ".test", ".invalid",
 )
 _OG_IMAGE_META_RE = re.compile(
     r'^[ \t]*<meta\s+(?:property="og:image(?::[^"]*)?"|name="twitter:image(?::[^"]*)?")[^>]*>\r?\n?',
@@ -1946,15 +1947,19 @@ class PrivateAtlasAuth:
                 pass
         if not valid:
             body = b"Unauthorized"
+            path = scope.get("path", "")
+            headers = {
+                "WWW-Authenticate": 'Basic realm="AFDB-2M Protein Universe Atlas"',
+                "Cache-Control": "no-store",
+                "X-Robots-Tag": "noindex, nofollow",
+                "Content-Length": str(len(body)),
+            }
+            if path in ("/api/usage", "/api/usage/"):
+                headers["Referrer-Policy"] = "no-referrer"
             response = Response(
                 b"" if scope.get("method") == "HEAD" else body,
                 status_code=401,
-                headers={
-                    "WWW-Authenticate": 'Basic realm="AFDB-2M Protein Universe Atlas"',
-                    "Cache-Control": "no-store",
-                    "X-Robots-Tag": "noindex, nofollow",
-                    "Content-Length": str(len(body)),
-                },
+                headers=headers,
             )
             await response(scope, receive, send)
             return
@@ -2882,9 +2887,6 @@ def usage(request: Request):
         candidate = auth[7:].strip()
     elif header_tok:
         candidate = header_tok
-    elif auth.lower().startswith("basic "):
-        # Compatibility fallback for private Basic-Auth deployments; public deployments must use a header.
-        candidate = request.query_params.get("token", "").strip()
     else:
         candidate = ""
     if not candidate or not hmac.compare_digest(candidate.encode("utf-8"), stats_token.encode("utf-8")):
