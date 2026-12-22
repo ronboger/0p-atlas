@@ -11,8 +11,20 @@
   const kfmt = (n) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n));
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
   const smoother = (l) => l * l * l * (l * (l * 6 - 15) + 10);
-  const api = async (u) => { const r = await fetch(u); if (!r.ok) throw new Error(`${u} → ${r.status}`); return r.json(); };
+  const api = async (u, options) => { const r = await fetch(u, options); if (!r.ok) throw new Error(`${u} → ${r.status}`); return r.json(); };
   const STATS_URL = '/api/stats?compact=true';
+  const workbench = document.querySelector('meta[name="atlas-workbench"]')?.content;
+  function workbenchLink(label, params) {
+    if (!workbench) return '';
+    const url = workbench + '?' + new URLSearchParams(params);
+    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)} ↗</a>`;
+  }
+  if (workbench) {
+    $('map-guide').insertAdjacentHTML('afterend', `<div class="links">
+      ${workbenchLink('Add protein', { add: 1 })}
+      ${workbenchLink('Distinct regions', { view: 'roles', list: 1, basis: 'supported', screen: 'distinct' })}
+    </div>`);
+  }
   const METRIC = {
     tm: 'TM-score: overall 3D fold similarity, 0–1. Above 0.5 usually means the same fold.',
     lr: 'Long-range local 3D accuracy, 0–1',
@@ -1510,6 +1522,7 @@ self.onmessage = async (e) => {
       <div class="links">
         <button id="btn-struct">View 3D structure</button>
         <button id="btn-ego">Neighborhood graph</button>
+        ${workbenchLink('Search a region', { q: p.uniprot, panel: 'regions' })}
         <a href="${esc(p.afdb_url)}" target="_blank" rel="noopener">AlphaFold DB ↗</a>
         <a href="${esc(p.uniprot_url)}" target="_blank" rel="noopener">UniProt ↗</a>
         ${p.has_pdb ? `<a href="/api/pdb/${esc(p.uniprot)}" download>PDB ↓</a>` : ''}
@@ -2373,6 +2386,17 @@ self.onmessage = async (e) => {
           <b>${esc(d.family_name)}</b> · ${fmt(d.p_start)}–${fmt(d.p_end)} aa · TM ${phyloNumber(d.tm_core)}</button>`).join('')}</div>
     </section>` };
   }
+  // Draw runs in residue coordinates. A single bounding box would fill internal gaps.
+  function residueBars(indices) {
+    let path = '';
+    for (let i = 0; i < indices.length; i++) {
+      if (indices[i] < 0) continue;
+      const start = i;
+      while (indices[i + 1] >= 0) i++;
+      path += `M${start} 0h${i + 1 - start}v1H${start}Z`;
+    }
+    return `<svg viewBox="0 0 ${indices.length} 1" preserveAspectRatio="none" aria-hidden="true"><path fill="currentColor" d="${path}"/></svg>`;
+  }
   function renderDeepDomainMap(f) {
     const rows = (f.aligned_seqs || []).filter((r) => !r.is_query && r.blocks?.length);
     const qRow = (f.aligned_seqs || []).find((r) => r.is_query);
@@ -2390,7 +2414,7 @@ self.onmessage = async (e) => {
         const width = Math.max(1.2, ((b.q_end - b.q_start + 1) / Lq * 100)).toFixed(2);
         return `<span class="deep-map-seg role-${esc(r.role || 'compact_domain')}" style="left:${left}%;width:${width}%"></span>`;
       }).join('');
-      const tmBest = r.role === 'compact_domain' ? r.tm_t : r.role === 'larger_host' ? r.tm_q : Math.max(r.tm_q || 0, r.tm_t || 0);
+      const tmBest = r.role === 'compact_domain' ? r.tm_t : r.role === 'larger_host' ? r.tm_q : Math.max(r.tm_q ?? -Infinity, r.tm_t ?? -Infinity);
       const tmText = Number.isFinite(tmBest) ? `TM ${tmBest.toFixed(2)}` : 'Placement';
       const lenText = Number.isFinite(r.L) ? `${fmt(r.L)} aa` : '';
       const spans = blocks.map((b) => `${b.q_start}–${b.q_end}`).join(', ');
@@ -2410,10 +2434,46 @@ self.onmessage = async (e) => {
           <span><i class="deep-map-dot role-distant_homolog"></i>Similar length</span>
         </span>
       </div>
-      <div class="tiny muted deep-map-explainer">Each bar maps to the exact residue columns in the Structural MSA below (thin grey lines bridge split domains across insertions). Click any row to superpose in 3D.</div>
+      <div class="tiny muted deep-map-explainer">
+        ${rows.length > 1 && rows.every(r => r.target_index?.length === Lq) ? '<button type="button" class="btn" id="deep-compare" aria-pressed="false">Compare regions</button>' : ''}
+        <span id="deep-hint" role="status">Select a row to see its alignment in 3D. Thin lines join split blocks.</span>
+      </div>
       <div class="deep-map-axis mono"><span>1 aa</span><span>${fmt(Math.round(Lq / 2))} aa</span><span>${fmt(Lq)} aa</span></div>
       <div class="deep-map-list">${htmlRows}</div>
     </section>`;
+  }
+  function compareRegions(f, button) {
+    const toggle = $('deep-compare'), hint = $('deep-hint');
+    const rows = [...$('phylo-domains-sec').querySelectorAll('[data-deep-superpose]')];
+    const active = toggle.getAttribute('aria-pressed') === 'true';
+    if (button === toggle) {
+      toggle.setAttribute('aria-pressed', String(!active));
+      toggle.textContent = active ? 'Compare regions' : 'Done';
+      for (const row of rows) {
+        if (active) { row.removeAttribute('aria-pressed'); row.title = row.dataset.tip; }
+        else { row.setAttribute('aria-pressed', 'false'); row.dataset.tip = row.title; row.title = 'Select to compare regions'; }
+      }
+    } else {
+      const selected = rows.filter(row => row.getAttribute('aria-pressed') === 'true');
+      if (selected.length === 2 && !selected.includes(button)) selected.forEach(row => row.setAttribute('aria-pressed', 'false'));
+      button.setAttribute('aria-pressed', String(!selected.includes(button)));
+    }
+    for (const row of rows) row.querySelector('.deep-map-track svg')?.remove();
+    if (toggle.getAttribute('aria-pressed') === 'false') {
+      hint.textContent = 'Select a row to see its alignment in 3D. Thin lines join split blocks.';
+      return;
+    }
+    const chosen = rows.filter(row => row.getAttribute('aria-pressed') === 'true');
+    if (chosen.length < 2) {
+      hint.textContent = chosen.length ? 'Select a second match.' : 'Select two matches to compare on the query.';
+      return;
+    }
+    const [a, b] = chosen.map(row => f.aligned_seqs.find(r => r.uniprot === row.dataset.deepSuperpose).target_index);
+    const shared = a.map((j, i) => b[i] >= 0 ? j : -1);
+    const count = map => map.filter(j => j >= 0).length;
+    const n = count(shared), shorter = Math.min(count(a), count(b));
+    hint.textContent = `${n} of ${shorter} query residues shared (${(100 * n / shorter).toFixed(1)}% of the smaller match).`;
+    for (const row of chosen) row.querySelector('.deep-map-track').insertAdjacentHTML('beforeend', residueBars(shared));
   }
   function renderDeepProvenance({ caveat, retrieval }) {
     const badges = [];
@@ -2442,9 +2502,14 @@ self.onmessage = async (e) => {
     main.onclick = (e) => {
       const button = e.target.closest('[data-phylo-mode]');
       if (button && ctx) selectPhyloMode(button, ctx);
-      const superposeAcc = e.target.closest('[data-deep-superpose]')?.dataset.deepSuperpose;
-      if (superposeAcc && f?.query_uniprot) {
-        openSuperpose(f.query_uniprot, superposeAcc);
+      const row = e.target.closest('[data-deep-superpose]');
+      if (e.target.id === 'deep-compare' || (row && $('deep-compare')?.getAttribute('aria-pressed') === 'true')) {
+        compareRegions(f, row || e.target);
+        return;
+      }
+      if (row && f?.query_uniprot) {
+        const acc = row.dataset.deepSuperpose;
+        openSuperpose(f.query_uniprot, acc, f.aligned_seqs.find(r => r.uniprot === acc));
         return;
       }
       const jump = e.target.closest('[data-phylo-jump]');
@@ -3685,6 +3750,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     let maxSegs = 0; for (const ch of mol.chains) maxSegs += ch.segStart.length;
     const d = new Float32Array(maxSegs * 10); let o = 0, inst = 0;
     for (const ch of mol.chains) {
+      if (ch.hidden) continue;
       const P = ch.pts;
       for (let s = 0; s < ch.segStart.length; s++) {
         const res = ch.segRes[s];
@@ -3706,7 +3772,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     mgl.bindVertexArray(null);
     // superposition rungs between aligned CA pairs (< 5 Å)
     const r = [];
-    if (mol.sup && mol.chains.length === 2) {
+    if (mol.sup && mol.chains.length === 2 && mol.chains.every(ch => !ch.hidden)) {
       const [A, B] = mol.chains;
       mol.sup.pairs.forEach(([i, k], q) => {
         if (q % 2 || !(mol.sup.pair_dist[q] < 5)) return;
@@ -3728,8 +3794,19 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     const W = molC.width, H = molC.height;
     mgl.viewport(0, 0, W, H);
     mgl.clearColor(0, 0, 0, 0); mgl.clearDepth(1); mgl.clear(mgl.COLOR_BUFFER_BIT | mgl.DEPTH_BUFFER_BIT);
-    if (!molInst) return;
     const R = mol.R, sc = 0.44 * Math.min(W, H) / mol.radius * mol.zoom, f = mol.radius * 4, zr = mol.radius * 1.05;
+    // Project the two Cα markers just like MOL_VS, even when a residue is buried.
+    for (const ch of mol.chains) {
+      if (!ch.marker) continue;
+      const i = ch.mark;
+      ch.marker.hidden = ch.hidden || i < 0 || (mol.focusCore && !(ch.pairDist[i] < 5));
+      if (ch.marker.hidden) continue;
+      const dot = k => R[k] * ch.ca[i * 3] + R[k + 1] * ch.ca[i * 3 + 1] + R[k + 2] * ch.ca[i * 3 + 2];
+      const scale = sc * f / (f - dot(6));
+      ch.marker.style.left = (50 + 100 * dot(0) * scale / W) + '%';
+      ch.marker.style.top = (50 - 100 * dot(3) * scale / H) + '%';
+    }
+    if (!molInst) return;
     // mat3 uniform is column-major: transpose our row-major R
     const Rt = [R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]];
     mgl.enable(mgl.DEPTH_TEST); mgl.depthFunc(mgl.LEQUAL);
@@ -3753,10 +3830,17 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     mgl.disable(mgl.SAMPLE_ALPHA_TO_COVERAGE);
     mgl.bindVertexArray(null);
   }
-  let viewerSeq = 0;           // drops late responses from a viewer the user already replaced
+  let viewerSeq = 0, viewerOpener;  // drops late responses from a viewer the user already replaced
   function openViewerShell(titleHTML) {
     viewerSeq++;
+    if (!molOpen) viewerOpener = document.activeElement;
+    $('viewer-tracks').replaceChildren();
+    $('viewer-method').classList.add('hidden');
+    $('viewer-method').onchange = null;
+    $('mark-a').hidden = $('mark-b').hidden = true;
+    $('mol-stage').classList.remove('both-hidden');
     $('viewer').classList.remove('hidden'); molOpen = true; sizeMol();
+    $('viewer-close').focus({ preventScroll: true });
     $('viewer-title').innerHTML = titleHTML; $('viewer-stats').innerHTML = '<span>loading…</span>'; $('viewer-links').innerHTML = '';
     mol.chains = []; mol.sup = null; mol.pal = []; buildMolBuffers();
   }
@@ -3807,16 +3891,84 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
       const title = (t) => { $('viewer-title').innerHTML = `<span>${esc(j.uniprot)}</span> <span class="muted">${esc(t || '')}</span>`; };
       title(j.title); structStats(j, ch);
       $('viewer-links').innerHTML = afLink(j.uniprot) + `<a href="/api/pdb/${esc(j.uniprot)}" download>Download PDB ↓</a>`;
+      sizeMol();
       if (!ch.plddtExact || !j.title) refineChain(j.uniprot, 'a', seq, (e) => { title(e.title); structStats(j, ch); });
     } catch { if (seq === viewerSeq) $('viewer-stats').textContent = 'Could not load the structure'; }
   }
-  async function openSuperpose(u1, u2) {
+  function renderPairTracks(j) {
+    const tracks = $('viewer-tracks');
+    let pinned = null;
+    const mates = mol.chains.map(ch => new Int32Array(ch.n).fill(-1));
+    for (const [i, k] of j.pairs) { mates[0][i] = k; mates[1][k] = i; }
+    function trace(side, pos) {
+      mol.chains.forEach((ch, index) => {
+        const i = ch.mark = pos < 0 || side === index ? pos : mates[side][pos];
+        const protein = j[ch.role];
+        ch.readout.textContent = pos < 0 ? `${ch.n} aa` : i < 0 ? 'Gap' : `${protein.seq?.[i] || ''}${i + 1}`;
+        ch.track.style.setProperty('--cursor', `${100 * (i + 0.5) / ch.n}%`);
+        ch.track.classList.toggle('tracing', i >= 0);
+      });
+      molDirty = true;
+    }
+    mol.chains.forEach((ch, side) => {
+      const id = esc(j[ch.role].uniprot);
+      const row = document.createElement('div');
+      row.className = `pair-track ${ch.role}`;
+      row.innerHTML = `<label title="Show or hide ${id} in 3D"><input type="checkbox" checked aria-label="Show ${id} in 3D">${id}</label>
+        <div class="pair-strip">${residueBars(mates[side])}
+          <input type="range" min="1" max="${ch.n}" value="1" aria-label="${id} residue"
+                 title="Colored residues are aligned. Hover or use arrow keys to trace. Click or press Enter to pin or release.">
+        </div><span></span>`;
+      tracks.append(row);
+      ch.track = row.querySelector('.pair-strip');
+      ch.readout = row.lastElementChild;
+      ch.marker = $('mark-' + ch.role);
+      row.querySelector('input[type=checkbox]').onchange = e => {
+        ch.hidden = !e.target.checked;
+        $('mol-stage').classList.toggle('both-hidden', mol.chains.every(c => c.hidden));
+        buildMolBuffers();
+      };
+      const input = row.querySelector('input[type=range]');
+      input.oninput = input.onfocus = () => {
+        const i = input.valueAsNumber - 1, k = mates[side][i];
+        trace(side, i);
+        input.setAttribute('aria-valuetext', `${ch.readout.textContent}, ${k < 0 ? 'unaligned' : 'paired with ' + mol.chains[1 - side].readout.textContent}`);
+      };
+      function position(e) {
+        const rect = input.getBoundingClientRect();
+        return clamp(Math.floor((e.clientX - rect.left) * ch.n / rect.width), 0, ch.n - 1);
+      }
+      input.onpointermove = e => trace(side, position(e));
+      function pin(i) {
+        pinned = pinned?.[0] === side && pinned[1] === i ? null : [side, i];
+        input.value = i + 1;
+        input.oninput();
+      }
+      input.onclick = e => pin(position(e));
+      input.onkeydown = e => {
+        if (e.key === 'Enter') { e.preventDefault(); pin(input.valueAsNumber - 1); }
+      };
+      input.onblur = input.onpointerleave = () => trace(...(pinned || [side, -1]));
+    });
+    trace(0, -1);
+  }
+  async function openSuperpose(u1, u2, domain = null, realign = false) {
     openViewerShell(`<span class="a">${esc(u1)}</span> ⟷ <span class="b">${esc(u2)}</span>`);
     const seq = viewerSeq;
+    const fixed = domain && !realign;
+    if (domain) {
+      const mode = $('viewer-method');
+      mode.classList.remove('hidden');
+      mode.value = fixed ? 'domain' : 'full';
+      mode.onchange = () => { openSuperpose(u1, u2, domain, mode.value === 'full'); mode.focus(); };
+    }
     mol.color = 'chain'; mol.focusCore = false; setViewerColorButtons();
     $('viewer-stats').textContent = 'Aligning structures…';
     try {
-      const j = await api(`/api/superpose/${encodeURIComponent(u1)}/${encodeURIComponent(u2)}`);
+      const j = await api(`/api/superpose/${encodeURIComponent(u1)}/${encodeURIComponent(u2)}`, fixed ? {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_index: domain.target_index, target_length: domain.L }),
+      } : undefined);
       if (seq !== viewerSeq) return;
       const dA = new Float32Array(j.a.L).fill(NaN), dB = new Float32Array(j.b.L).fill(NaN);
       j.pairs.forEach(([i, k], q) => { dA[i] = j.pair_dist[q]; dB[k] = j.pair_dist[q]; });
@@ -3835,11 +3987,21 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
         `<span title="${METRIC.tm}">TM-score <b>${r(j.tm_score_norm_b)}</b> (${esc(j.b.uniprot)})</span>` +
         `<span title="Root-mean-square distance for residue pairs within 5 Å">Close-pair distance <b>${r(j.rmsd_close_5A, 2)} Å</b></span>` +
         `<span>Aligned amino acids <b>${fmt(j.n_aligned)}</b></span><span>Sequence identity <b>${(100 * j.seq_identity).toFixed(1)}%</b></span>`;
-      $('viewer-links').innerHTML = afLink(j.a.uniprot) + afLink(j.b.uniprot) +
+      $('viewer-links').innerHTML = workbenchLink(`Search ${j.a.uniprot} regions`, { q: j.a.uniprot, panel: 'regions' }) +
+        afLink(j.a.uniprot) + afLink(j.b.uniprot) +
         `<a href="/api/pdb/${esc(j.a.uniprot)}" download>PDB ${esc(j.a.uniprot)} ↓</a><a href="/api/pdb/${esc(j.b.uniprot)}" download>PDB ${esc(j.b.uniprot)} ↓</a>`;
-    } catch { if (seq === viewerSeq) $('viewer-stats').textContent = 'Could not align the structures'; }
+      renderPairTracks(j);
+      sizeMol();
+    } catch {
+      if (seq === viewerSeq) $('viewer-stats').textContent = fixed
+        ? 'Could not fit the selected domain alignment. Reload the Domain-level results and try again.'
+        : 'Could not align the structures';
+    }
   }
-  function closeViewer() { $('viewer').classList.add('hidden'); molOpen = false; viewerSeq++; }
+  function closeViewer() {
+    $('viewer').classList.add('hidden'); molOpen = false; viewerSeq++;
+    viewerOpener?.focus({ preventScroll: true });
+  }
   $('viewer-close').onclick = closeViewer;
   document.querySelectorAll('#viewer-color button').forEach((b) => { b.onclick = () => { mol.color = b.dataset.c; setViewerColorButtons(); recolor(); }; });
   if ($('viewer-focus')) $('viewer-focus').onclick = () => { if (!mol.sup) return; mol.focusCore = !mol.focusCore; setViewerColorButtons(); buildMolBuffers(); };

@@ -1553,6 +1553,10 @@ class PhyloStore:
                            edge_t_span=[x + 1 for x in hit.t_span] if hit.t_span else None)
             member.update(row, is_query=i == 0)
             aligned.append(dict(row, is_query=i == 0, seq=sequences[i]))
+            if i:
+                # Query columns alone lose insertions in the target. Keep the exact
+                # zero-based target index for each column (-1 for a gap).
+                aligned[-1]["target_index"] = alignments[i - 1].mapping.tolist()
         acc = members[0]["uniprot"]
         notes = [] if alignments else [{
             "kind": "deep", "title": "Query-only alignment",

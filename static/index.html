@@ -161,18 +161,26 @@
 </section>
 
 <!-- §8 structure / superposition viewer -->
-<div id="viewer" class="glass hidden">
+<div id="viewer" class="glass hidden" role="dialog" aria-labelledby="viewer-title">
   <div class="viewer-head">
     <div id="viewer-title"></div>
+    <select id="viewer-method" class="btn hidden" aria-label="Alignment method">
+      <option value="domain">Domain-level</option>
+      <option value="full">Realign full chains</option>
+    </select>
     <div class="seg small" id="viewer-color">
       <button data-c="plddt" class="active">Confidence</button>
       <button data-c="chain">Chain</button>
       <button data-c="dist">Pair distance</button>
     </div>
-    <button id="viewer-focus" class="btn viewer-focus hidden" type="button" aria-pressed="false" title="Hide unaligned regions to isolate the aligned structural core">Aligned core only</button>
+    <button id="viewer-focus" class="btn viewer-focus hidden" type="button" aria-pressed="false" title="Only show residue pairs less than 5 Å apart">Aligned core only</button>
     <button class="close icon-btn" id="viewer-close" aria-label="Close">×</button>
   </div>
-  <canvas id="mol"></canvas>
+  <div id="mol-stage">
+    <canvas id="mol"></canvas>
+    <i id="mark-a" class="a" hidden></i><i id="mark-b" class="b" hidden></i>
+  </div>
+  <div id="viewer-tracks" class="mono"></div>
   <div id="viewer-stats" class="mono"></div>
   <div id="viewer-links"></div>
 </div>

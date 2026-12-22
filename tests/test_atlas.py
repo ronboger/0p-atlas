@@ -697,6 +697,15 @@ def t_static(c):
     return {}
 
 
+@check("Optional workbench links")
+def t_workbench(c):
+    for url in ("", "javascript:alert(1)", "https://user:secret@example.org", "https://example.org/?token=value"):
+        with patch.dict(os.environ, ATLAS_WORKBENCH_URL=url):
+            assert b'atlas-workbench' not in c.get("/").content
+    with patch.dict(os.environ, ATLAS_WORKBENCH_URL="https://example.org/tools/"):
+        assert b'<meta name="atlas-workbench" content="https://example.org/tools/">' in c.get("/").content
+
+
 # ------------------------------------------------------------------------------------------------ v2 wire format
 GZ = {"Accept-Encoding": "gzip, deflate"}          # what browsers send over plain http://
 
