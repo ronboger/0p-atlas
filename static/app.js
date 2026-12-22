@@ -2013,9 +2013,9 @@ self.onmessage = async (e) => {
   const PHYLO_FEED_API_KIND = { dark: 'novel' };
   const phyloFeedApiKind = (kind) => PHYLO_FEED_API_KIND[kind] || kind;
   const PHYLO_EXAMPLES = [
-    ['U2UMQ6', 'AsCas12a · Deep Domains', 'AsCas12a (U2UMQ6) — Deep Domains tree & MSA recovering Cas12f, TnpB (IS605 OrfB / IS891), and RuvC resolvases', 'deep'],
+    ['U2UMQ6', 'AsCas12a', 'AsCas12a (U2UMQ6) — domain-level tree & MSA linking Cas12a, Cas12f, TnpB (IS605 OrfB / IS891), and RuvC resolvases', 'deep'],
     ['D3BGR4', 'Class II Fusogens (HAP2)', 'Class II fusogens (D3BGR4) — pan-kingdom tree uniting eukaryotic HAP2 gamete fusogens, Phlebovirus G2 / EFF-1 fusogens, and archaeal Bathyarchaeota Fusexin', 'auto'],
-    ['A0A1F7XB69', 'Ribosomal uS13 · LUCA', 'Small ribosomal subunit protein uS13 (A0A1F7XB69) — universal Bacteria + Archaea + Eukaryota LUCA family #464', 'auto'],
+    ['A0A1F7XB69', 'Ribosomal uS13', 'Small ribosomal subunit protein uS13 (A0A1F7XB69) — universal Bacteria + Archaea + Eukaryota LUCA family #464', 'auto'],
     ['A0A3D4F8Q1', 'Protein kinase', 'Protein kinase (A0A3D4F8Q1) — 545-member family with Structure + Seq ML tree & conservation logo', 'auto'],
   ];
   const TREE_METHOD_DESCRIPTIONS = {
@@ -2304,8 +2304,8 @@ self.onmessage = async (e) => {
         class="${isActive ? 'active' : ''}">${label}${f ? ` (${fmt(f.n_members)})` : ''}</button>`;
     return `<div class="phylo-mode-bar">
       <div class="seg small phylo-seg" role="group" aria-label="Protein alignment mode">
-        ${button(homologMode, 'Homologs', homologData, homologActive, 'Full-length structural homologs and ortholog family')}
-        ${button('deep', 'Deep Domains', deep, active === 'deep', 'Cross-architecture shared domains and remote structural relatives')}
+        ${button(homologMode, 'Full-length', homologData, homologActive, 'Full-length structural homologs and ortholog family')}
+        ${button('deep', 'Domain-level', deep, active === 'deep', 'Shared structural domains across different protein architectures')}
       </div><span class="phylo-mode-status" role="status"></span>
     </div>`;
   }
@@ -2485,7 +2485,7 @@ self.onmessage = async (e) => {
       : '';
     main.innerHTML = `<header class="phylo-hero">
       <div class="phylo-hero-meta">
-        <span class="phylo-badge mono">${deep ? 'Deep Domains' : neighborhood ? '3D Homologs' : `Family #${esc(f.family_id)}`}</span>
+        <span class="phylo-badge mono">${deep ? 'Domain-level' : neighborhood ? 'Full-length homologs' : `Family #${esc(f.family_id)}`}</span>
         <span>${f.n_attached > 0 ? `${fmt(f.n_members)} core · ${fmt(f.n_attached)} attached` : `${fmt(f.n_members)} members`}</span>
       </div>
       <h1>${esc(heroTitle)}</h1>
