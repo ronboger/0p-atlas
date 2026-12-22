@@ -466,7 +466,7 @@ html, body { overflow: auto; height: auto; }
         <input id="residue-search" type="text" autocomplete="off" spellcheck="false" placeholder="Residue, range or motif" aria-label="Find a query residue, range or motif" aria-describedby="find-note" title="Find a position, a range like 24–54, or a sequence in the query">
         <span id="motif-count" role="status"></span>
         <button type="submit" title="Find in query. Press Enter again for the next match." aria-label="Find next in query">→</button>
-      </form><span class="coverage-label">Neighbor coverage</span></div>
+      </form><span id="overview-label" class="coverage-label">Neighbor coverage</span></div>
       <div class="overview-wrap">
         <button id="family-overview" type="button" aria-label="Move the visible alignment window" aria-describedby="coverage-help">
           <svg aria-hidden="true" preserveAspectRatio="none"><path/></svg>
@@ -496,6 +496,7 @@ html, body { overflow: auto; height: auto; }
     </div>
   </div>
   <nav id="family-tools" aria-label="Explore this alignment">
+    <button id="clear-profile" hidden aria-describedby="profile-help"></button>
     <button id="find-feature" hidden aria-describedby="feature-help"></button>
     <button id="change-scope">Shared domains</button>
     <button data-analysis="deep" aria-expanded="false" aria-controls="family-extra" hidden>Region overlap &amp; details</button>
@@ -509,6 +510,8 @@ html, body { overflow: auto; height: auto; }
         <p id="coverage-help">The blue profile counts hits with a residue at each query position. Drag the outlined window to pan. Find a number, a residue like T404, or a sequence. Press Enter again for the next match.</p>
         <p id="interval-help">Type a query range like 24–54, or pin a residue and Shift-click the other end. Gold marks the interval. Press Escape to clear it. The range changes which pairs you inspect in 3D while keeping the original fit.</p>
         <p id="feature-help">Violet marks flag similar local structures with variable amino acids. Mean 0p similarity compares residue vectors across the group. Check individual distances in 3D. Similar geometry alone cannot establish common ancestry, function or evolutionary direction.</p>
+        <p id="profile-help">After checking distances, show the fits on the alignment. Violet marks Cα pairs under 5 Å in each fixed fit. Bold letters match the query. A shared stretch has at least three consecutive positions under 5 Å in every checked hit. This cutoff is a visual guide.</p>
+        <p>Counts use the proteins paired at the original site. Dimmed rows are outside that set. Select a range to count across all its positions. Gaps stay in the distance total. Identity uses only aligned pairs. Links keep the range and pin. Shading stays in this tab.</p>
         <p id="neighbor-scores">Up to 12 sites are shown. The neighborhood includes the query. At least 70% of rows have a residue, mean 0p residue-vector similarity is at least 0.85, and amino acid entropy is at least 2.8 bits. The neighbor count excludes the query.</p>
         <p id="domain-scores" hidden>Violet sites use all domain hits. Each needs at least eight aligned hits across three groups, 70% occupancy among hits spanning that column, mean 0p residue-vector similarity of 0.85 or higher and amino acid entropy of at least 2.8 bits. Unclassified hits count separately. Choose All to see up to 12 sites.</p>
         <p id="retrieval-note" hidden></p>
@@ -531,6 +534,7 @@ html, body { overflow: auto; height: auto; }
   <div class="fit-check"><p id="identity-note" title="Identical amino acids divided by all aligned pairs. X never counts as a match." hidden>Lowest sequence identity first</p>
     <button class="link" id="check-distances" type="button" hidden>Check 3D distances</button>
     <span id="check-progress" role="status"></span>
+    <button class="link" id="show-profile" type="button" hidden>Show on alignment →</button>
   </div>
   <label id="partner-filter" hidden><input type="checkbox" id="only-partners"><span></span></label>
   <div id="hit-list"></div>
