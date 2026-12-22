@@ -71,6 +71,34 @@ try {
   await contains('#a-val', 'T404');
   assert.equal(await el('#b-val').textContent(), originalPartner);
   assert.equal(new URL(page.url()).hash, '#Q99ZW2/pair/' + firstHit + '/404');
+
+  // Use a short protein for the explicit all-neighbor check.
+  await el('#search').fill('A0A420E610');
+  await el('#search').press('Enter');
+  await contains('#open-record .identity', 'A0A420E610');
+  await click('#inspect-pairs');
+  await shown('#pair-evidence');
+  await el('#query-site').fill('42');
+  await el('#query-site').press('Enter');
+  if (await el('#check-all').isVisible()) await click('#check-all');
+  await contains('#site-tip', 'full-chain fits.');
+  await click('#browse-hits');
+  await shown('#partner-filter');
+  const allRows = await el('#hit-list button').count();
+  if (await el('#only-partners').isEnabled()) {
+    await el('#only-partners').check();
+    assert.equal(await el('#hit-list .no-partner').count(), 0);
+    assert.ok(await el('#hit-list button').count() <= allRows);
+  }
+  await click('#close-hits');
+  await click('#fit-details summary');
+  if (await el('#switch-method').isVisible()) {
+    await click('#switch-method');
+    await contains('#site-tip', 'stored 0p alignments.');
+    await click('#switch-method');
+    await contains('#site-tip', 'full-chain fits.');
+  }
+  await click('#pair-back');
   assert.deepEqual(errors, []);
   console.log('Atlas inspection checks passed');
 } finally {

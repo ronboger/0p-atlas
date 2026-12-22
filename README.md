@@ -47,6 +47,10 @@ Optional data layers (phylogeny store, 3D shards, network roles, continent netwo
 
 Leave `ATLAS_WORKBENCH_URL` unset for a standalone atlas. A configured workbench must accept `?add=1` to open its protein input, `?view=roles&list=1&basis=supported&screen=distinct` to browse proteins with distinct regions, and `?q=<accession>&panel=regions` to choose a region. Links open on demand. The workbench handles files, searches and its own grouping of proteins. Only the accession or view settings travel in the link.
 
+The pair inspector uses fresh full-chain fits by default. **Check all** loads only the selected protein’s listed neighbors, with up to two requests at once. Stopping prevents new fits from starting. Failed fits are excluded from the count and can be retried.
+
+A deployment that already has matching 0p paths can opt in by returning `"graph_paths": true` on the protein response and serving `GET /api/graph-paths/{accession}`. Return `{ "query": "Q", "hits": [{ "uniprot": "H", "pairs": [[0, 2], [2, 3], [3, 4]] }] }` with the same query, sequences and exact neighbor set as the protein endpoint. Indices are zero-based and strictly increasing on both chains. The browser validates the set, uses the stored pairs for residue counts, and sends a selected path to the existing fixed-pair endpoint for display. The default server requires no additional files or service.
+
 ### 3. Run the server
 
 ```bash

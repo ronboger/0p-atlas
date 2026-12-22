@@ -313,12 +313,13 @@
         <label for="query-site">Query residue</label><input type="number" id="query-site" min="1" step="1" autocomplete="off" required>
         <button type="submit">Pin</button><button class="link" id="try-site" type="button"></button>
       </form>
-      <p id="site-tip"><span></span></p>
+      <p id="site-tip"><span></span> <button class="link" id="check-all" hidden></button><button class="link" id="show-partners" hidden>See hits →</button></p>
       <details id="fit-details">
         <summary><span id="fit-name">Full-chain fit</span><span id="pair-count"></span></summary>
         <dl id="fit-metrics"></dl>
         <p id="fit-note"></p>
         <div class="secondary-actions">
+          <button id="switch-method"></button>
           <button id="original-fit">More 3D controls</button>
         </div>
       </details>
@@ -339,6 +340,7 @@
 <dialog id="hit-picker" class="inspect-ui" aria-labelledby="hit-heading">
   <div class="hits-title"><h2 id="hit-heading"></h2><button id="close-hits" aria-label="Close match list">×</button></div>
   <input id="filter-hits" type="search" aria-label="Filter structures" autocomplete="off" placeholder="Find a protein or organism…">
+  <label id="partner-filter" hidden><input type="checkbox" id="only-partners"><span></span></label>
   <div id="hit-list"></div>
 </dialog>
 
