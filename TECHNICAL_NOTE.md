@@ -21,7 +21,7 @@ The live web portal is hosted at [https://atlas.0psearch.com](https://atlas.0pse
 
 ## How to Cite
 
-Cite both the `0p-Atlas v1` dataset release and the `0p` method preprint:
+Cite both the `0p-Atlas v1` dataset release and the `0p` method preprint (a companion preprint covering `0p-Atlas` and `0p-MSA` is in preparation and will replace the interim dataset citation once posted):
 
 ```bibtex
 @dataset{boger2026_0p_atlas_v1,

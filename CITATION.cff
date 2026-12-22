@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 title: "0p-Atlas v1: All-vs-All Structural Alignment and Phylogeny of 2.03 Million AlphaFold DB Structures"
-message: "If you use 0p-Atlas or its dataset, please cite both the 0p-Atlas v1 dataset and the underlying 0p preprint."
+message: "If you use 0p-Atlas or its dataset, please cite the 0p-Atlas v1 dataset and the 0p preprint (and the companion 0p-Atlas / 0p-MSA preprint once posted in the new year)."
 type: software
 version: "1.0.0"
 date-released: "2026-12-22"
