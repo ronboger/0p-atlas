@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AFDB-2M · Protein Universe Atlas</title>
+<title>0p-Atlas · Mapping the Protein Structure Universe</title>
+<meta name="description" content="0p-Atlas: mapping the protein structure universe across 2,026,453 AlphaFold DB cluster representatives using zero-parameter (0p) structural alignment.">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -14,13 +15,15 @@
 <header id="hud">
   <button id="drawer-toggle" class="icon-btn" title="Toggle drawer (F)" aria-label="Toggle drawer">☰</button>
   <div class="brand">
-    <span class="title">Protein Universe</span>
+    <span class="title">0p-Atlas</span>
+    <span class="sub" id="hud-tagline">Mapping the protein structure universe</span>
     <span class="sub mono" id="hud-count">loading…</span>
   </div>
   <div class="search-wrap">
     <input id="search" type="search" placeholder="Search protein, gene, organism, or UniProt ID  ( / )" aria-label="Search protein, gene, organism, or UniProt ID" autocomplete="off" spellcheck="false">
     <div id="search-results" class="glass hidden"></div>
   </div>
+  <button id="about-btn" class="btn about-btn" type="button" title="About 0p-Atlas &amp; how to cite" aria-haspopup="dialog" aria-controls="about-modal">About</button>
 </header>
 
 <nav id="views" class="glass seg" aria-label="Atlas view">
@@ -171,6 +174,42 @@
     </div>
   </div>
   <div id="ego-stats" class="mono" aria-live="polite"></div>
+</div>
+
+<div id="about-backdrop" class="modal-backdrop hidden"></div>
+<div id="about-modal" class="glass hidden" role="dialog" aria-modal="true" aria-labelledby="about-title">
+  <div class="viewer-head">
+    <div>
+      <h2 id="about-title">0p-Atlas</h2>
+      <div class="tiny muted">Mapping the protein structure universe</div>
+    </div>
+    <button class="close icon-btn" id="about-close" aria-label="Close about dialog">×</button>
+  </div>
+  <div class="about-body">
+    <p><strong>0p-Atlas</strong> maps all <strong>2,026,453</strong> AlphaFold DB cluster representatives (AFDB-2M) into one interactive structural atlas using <strong>0p</strong>, a zero-parameter biophysical alignment method with no learned neural weights and no discrete structural alphabet.</p>
+    <ul>
+      <li><b>Fold Map:</b> Density-compensated HDR view of 16 structural galaxies across all 2.03M proteins, with instant neighbor arcs and 3D Cα superposition.</li>
+      <li><b>Phylogeny &amp; MSAs:</b> 78,847 strict structural families alongside live C-backed 3D Homolog MSAs, BME phylogenies, sequence logos, and geometric conservation tracks.</li>
+      <li><b>Shared Domains:</b> Cross-architecture structural search uncovering shorter standalone domains, larger fusion hosts, and split-domain relatives via double-affine alignment.</li>
+    </ul>
+    <h3>How to cite</h3>
+    <p class="about-cite-text">Boger, R. S. et al. <em>A zero-parameter biophysical model outperforms learned protein structural alignments</em> (manuscript in preparation; 0p-Atlas release 2026).</p>
+    <div class="about-bib-wrap">
+      <pre id="about-bibtex" class="mono">@misc{boger2026zerop_atlas,
+  author       = {Boger, Ron S. and others},
+  title        = {0p-Atlas: Mapping the Protein Structure Universe with Zero-Parameter Structural Alignment},
+  year         = {2026},
+  howpublished = {\url{https://atlas.0psearch.com}},
+  note         = {Code: https://github.com/ronboger/0p-atlas}
+}</pre>
+      <button id="about-copy-bib" class="btn" type="button">Copy BibTeX</button>
+    </div>
+    <div class="about-links">
+      <a href="https://0psearch.com" target="_blank" rel="noopener">0p Structure Search</a>
+      <a href="https://github.com/ronboger/0p-atlas" target="_blank" rel="noopener">GitHub · 0p-atlas</a>
+      <a href="https://github.com/ronboger/zerop" target="_blank" rel="noopener">GitHub · 0p</a>
+    </div>
+  </div>
 </div>
 
 <div id="tooltip" class="glass mono hidden"></div>

@@ -714,3 +714,22 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 [data-theme="light"] .role-compact_domain { background: #0284c7; color: #fff; }
 [data-theme="light"] .role-larger_host { background: #7c3aed; color: #fff; }
 [data-theme="light"] .role-distant_homolog { background: #d97706; color: #fff; }
+
+/* 0p-Atlas brand tagline & About modal */
+#hud-tagline { font-size: 11px; color: var(--muted); }
+.about-btn { flex: none; padding: 6px 11px; font-size: 12px; }
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .52); z-index: 48; backdrop-filter: blur(3px); }
+#about-modal { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(560px, calc(100vw - 28px)); max-height: min(82vh, 680px); overflow-y: auto; z-index: 50; padding: 16px 18px 18px; border-radius: 14px; }
+#about-modal h2 { margin: 0; font-size: 18px; }
+#about-modal h3 { margin: 14px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.about-body { font-size: 13px; line-height: 1.5; color: var(--fg); margin-top: 10px; }
+.about-body p { margin: 0 0 10px; }
+.about-body ul { margin: 0 0 12px; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+.about-cite-text { font-size: 12.5px; color: var(--muted); }
+.about-bib-wrap { position: relative; margin-top: 8px; }
+#about-bibtex { margin: 0; padding: 10px 12px; border-radius: 8px; background: rgba(128, 128, 128, .12); border: 1px solid var(--line, rgba(255, 255, 255, .12)); font-size: 11px; line-height: 1.45; overflow-x: auto; white-space: pre; }
+#about-copy-bib { position: absolute; top: 7px; right: 7px; padding: 3px 8px; font-size: 11px; }
+.about-links { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line, rgba(255, 255, 255, .12)); font-size: 12.5px; }
+.about-links a { color: var(--accent, #60a5fa); text-decoration: none; }
+.about-links a:hover { text-decoration: underline; }
+@media (max-width: 720px) { #hud-tagline { display: none; } }

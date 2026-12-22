@@ -1885,7 +1885,36 @@ self.onmessage = async (e) => {
     S.ovDirty = true;
   });
 
+  function openAbout() {
+    $('about-backdrop')?.classList.remove('hidden');
+    $('about-modal')?.classList.remove('hidden');
+    $('about-close')?.focus({ preventScroll: true });
+  }
+  function closeAbout() {
+    $('about-backdrop')?.classList.add('hidden');
+    $('about-modal')?.classList.add('hidden');
+    $('about-btn')?.focus({ preventScroll: true });
+  }
+  if ($('about-btn')) $('about-btn').onclick = openAbout;
+  if ($('about-close')) $('about-close').onclick = closeAbout;
+  if ($('about-backdrop')) $('about-backdrop').onclick = closeAbout;
+  if ($('about-copy-bib')) {
+    $('about-copy-bib').onclick = async () => {
+      const btn = $('about-copy-bib');
+      const text = $('about-bibtex')?.textContent || '';
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy BibTeX'; }, 1600);
+      } catch {
+        btn.textContent = 'Select & copy';
+        setTimeout(() => { btn.textContent = 'Copy BibTeX'; }, 1600);
+      }
+    };
+  }
+
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('about-modal') && !$('about-modal').classList.contains('hidden')) { closeAbout(); return; }
     if (e.key === 'Escape' && !$('viewer').classList.contains('hidden')) { closeViewer(); return; }
     if (e.key === 'Escape' && ego.open) { closeEgo(); return; }
     if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
@@ -3694,13 +3723,10 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     galaxyAnchors = layoutGalaxyAnchors(S.stats.clusters);
     S.nTotal = S.nTotal || st.n_proteins; S.lenMax = st.length.max;
     if (!S.n) S.plddtAvail = st.plddt_status === 'ready';
-    const n3d = st.total_3d_alignments;
-    $('hud-count').textContent = `${fmt(st.n_proteins)} proteins · ${(st.total_pairs_screened / 1e12).toFixed(1)}T pairs searched` +
-      (n3d ? ` · ${(n3d / 1e9).toFixed(2)}B 3D` : '');
+    $('hud-count').textContent = `${fmt(st.n_proteins)} proteins · ${(st.total_pairs_screened / 1e12).toFixed(1)}T pairs searched`;
     $('hud-count').title = `All-vs-all search across ${(st.n_proteins / 1e6).toFixed(2)}M proteins: ` +
       `${(st.total_pairs_screened / 1e12).toFixed(2)} trillion pairs screened → ` +
-      `${Math.round(st.total_local_alignments / 1e9)} billion local alignments` +
-      (n3d ? ` → ${(n3d / 1e9).toFixed(2)} billion 3D superpositions` : '');
+      `${Math.round(st.total_local_alignments / 1e9)} billion local alignments`;
     document.querySelectorAll('#color-modes [data-mode="4"], #kingdom-filters button:not([data-kingdom="-1"])').forEach((b) => {
       b.disabled = !st.kingdom_available;
       b.title = st.kingdom_available ? 'Domain of life' : 'Domain of life data is unavailable';
