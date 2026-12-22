@@ -734,6 +734,9 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .about-body p { margin: 0 0 10px; }
 .about-body ul { margin: 0 0 12px; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
 .about-cite-text { font-size: 12.5px; color: var(--muted); }
+.about-cite-list { margin: 6px 0 10px; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; line-height: 1.45; color: var(--muted); }
+.about-cite-list a { color: var(--accent, #60a5fa); text-decoration: none; }
+.about-cite-list a:hover { text-decoration: underline; }
 .about-bib-wrap { position: relative; margin-top: 8px; }
 #about-bibtex { margin: 0; padding: 10px 12px; border-radius: 8px; background: rgba(128, 128, 128, .12); border: 1px solid var(--line, rgba(255, 255, 255, .12)); font-size: 11px; line-height: 1.45; overflow-x: auto; white-space: pre; }
 #about-copy-bib { position: absolute; top: 7px; right: 7px; padding: 3px 8px; font-size: 11px; }
