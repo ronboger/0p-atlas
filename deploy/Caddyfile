@@ -1,0 +1,16 @@
+{$DOMAIN:localhost} {
+    encode zstd gzip
+    # Alternative edge authentication: leave ATLAS_PASSWORD empty, generate a
+    # hash with `docker compose exec caddy caddy hash-password`, and enable:
+    # basic_auth {
+    #     your_username <hashed_password>
+    # }
+    reverse_proxy atlas:8095 {
+        transport http {
+            dial_timeout 30s
+            response_header_timeout 10m
+            read_timeout 30m
+            write_timeout 30m
+        }
+    }
+}

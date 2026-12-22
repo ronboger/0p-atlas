@@ -1,0 +1,25 @@
+FROM python:3.12-slim AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY tools/fast_star_msa.c tools/build_pdb_titles.cpp ./tools/
+RUN mkdir bin && gcc -O3 -fPIC -shared -o bin/libfast_star_msa.so tools/fast_star_msa.c && \
+    g++ -O3 -std=c++17 -pthread -o bin/scan_pdb_titles tools/build_pdb_titles.cpp
+
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt && \
+    useradd --create-home --uid 10001 atlas && mkdir -p /var/cache/0p-atlas && chown atlas:atlas /var/cache/0p-atlas
+COPY server.py phylo_store.py atlas_export_reader.py meta_index.py graph_metrics.py DESIGN_ADVICE.md ./
+COPY static/ ./static/
+COPY --from=builder /app/bin/ ./bin/
+ENV AFDB_ROOT=/data/atlas AFDB_ATLAS_DIR=/data/atlas/atlas_data \
+    AFDB_META=/data/atlas/db/afdb_cluster_2m_0p_careflect.meta \
+    AFDB_PLDDT=/data/atlas/db/afdb_cluster_2m_0p_careflect.plddt_stats.f32 \
+    AFDB_CA_DB=/data/atlas/db/afdb_cluster_2m_0p_careflect \
+    AFDB_PHYLO_DIR=/data/atlas/phylo AFDB_TAXONOMY_NPZ=/data/atlas/meta/afdb_2m_taxonomy.npz \
+    AFDB_TAXDUMP_DIR=/data/atlas/taxdump AFDB_CACHE_DIR=/var/cache/0p-atlas
+USER atlas
+EXPOSE 8095
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD python3 -c "import urllib.request,urllib.error; u='http://127.0.0.1:8095/api/stats?compact=1'; exec('try:\n r=urllib.request.urlopen(u,timeout=8); assert r.status == 200\nexcept urllib.error.HTTPError as e:\n assert e.code == 401')"
+CMD ["python3", "server.py", "--host", "0.0.0.0", "--port", "8095"]
