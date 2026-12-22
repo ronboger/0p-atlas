@@ -1973,9 +1973,9 @@ self.onmessage = async (e) => {
 
   // ---------------------------------------------------------------- phylogeny workspace
   const PHYLO_FEEDS = [
-    ['largest', 'All Families', 'Browse all 78,847 structural families by size'],
-    ['novel', 'Dark / Unannotated', 'Structural families with no Pfam or PGAP sequence match'],
-    ['fusions', 'Fusion Hubs', 'Domain families reused across the most multi-domain architectures'],
+    ['largest', 'All Families', '78,847 strict full-length clusters (well-folded, ≥ 2 reps, TM ≥ 0.55). Search any of the 2.03M proteins above for an instant live MSA & tree.'],
+    ['novel', 'Dark / Unannotated', 'No Pfam 39 or PGAP 13 sequence-profile hit: 8,585 fully uncharacterized families listed first, then 10,365 partially unannotated (bridge) families.'],
+    ['fusions', 'Fusion Hubs', 'Top 50 domain families reused with the most distinct partner domain families inside multi-domain fusion proteins.'],
   ];
   const PHYLO_EXAMPLES = [
     ['U2UMQ6', 'AsCas12a', 'AsCas12a (U2UMQ6) — open Shared Domains to see TnpB, RuvC, and Ydc2 homologs'],
@@ -2070,6 +2070,11 @@ self.onmessage = async (e) => {
         aria-pressed="${phylo.feedActive && !phylo.query && kind === phylo.kind}" ${S.stats?.phylo_available ? '' : 'disabled'}>
         ${esc(label)}<span class="mono">${fmt(counts[kind] ?? (kind === 'largest' ? S.stats?.phylo_stats?.n_families : null))}</span>
       </button>`).join('');
+    const desc = $('phylo-feed-desc');
+    if (desc) {
+      const cur = PHYLO_FEEDS.find(([kind]) => kind === phylo.kind);
+      desc.textContent = (!phylo.query && cur) ? cur[2] : '';
+    }
   }
   function phyloComposition(counts = {}, detailed = false, human = 0) {
     const entries = DOMAINS.map(([name, color], key) => [name, color, Number(counts?.[name] ?? counts?.[key] ?? 0)]);
