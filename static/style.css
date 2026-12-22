@@ -706,7 +706,9 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 }
 
 /* Shared Domains overview map */
-.deep-map-card { padding: 12px 14px; }
+.phylo-hero-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; margin-top: 8px; }
+.phylo-hero-toolbar .phylo-mode-bar, .phylo-hero-toolbar .phylo-jump { margin: 0; }
+.deep-map-card { padding: 14px 16px; }
 .deep-map-key { display: flex; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
 .deep-map-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
 .deep-map-explainer { margin: 4px 0 6px; line-height: 1.4; }

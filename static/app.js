@@ -2013,8 +2013,8 @@ self.onmessage = async (e) => {
   const PHYLO_FEED_API_KIND = { dark: 'novel' };
   const phyloFeedApiKind = (kind) => PHYLO_FEED_API_KIND[kind] || kind;
   const PHYLO_EXAMPLES = [
-    ['U2UMQ6', 'AsCas12a · Deep MSA', 'AsCas12a (U2UMQ6) — Deep Shared Domains MSA recovering TnpB (IS605 OrfB / IS891), Cas12f, and RuvC resolvases', 'deep'],
-    ['A0A7C5SD50', 'Cas13an13', 'Cas13an13 (A0A7C5SD50) — ancestral Type VI RNase bridging Cas13a, HEPN, and Abi relatives (Yoon et al., Science 2024)', 'auto'],
+    ['U2UMQ6', 'AsCas12a · Deep Domains', 'AsCas12a (U2UMQ6) — Deep Domains tree & MSA recovering Cas12f, TnpB (IS605 OrfB / IS891), and RuvC resolvases', 'deep'],
+    ['A0A1F7XB69', 'Ribosomal uS13 · LUCA', 'Small ribosomal subunit protein uS13 (A0A1F7XB69) — universal Bacteria + Archaea + Eukaryota LUCA family #464', 'auto'],
     ['A0A3D4F8Q1', 'Protein kinase', 'Protein kinase (A0A3D4F8Q1) — 545-member family with Structure + Seq ML tree & conservation logo', 'auto'],
     ['A0A7X9E5P7', 'Carbonic anhydrase', 'Carbonic anhydrase (A0A7X9E5P7) — Bacteria + Eukaryota enzyme family #3070', 'auto'],
   ];
@@ -2272,10 +2272,9 @@ self.onmessage = async (e) => {
         if (request.signal.aborted) return;
         phylo.context = { protein: response.protein, summary: response.phylo,
           family: response.family, neighborhood: response.neighborhood, deep: deepResp };
-        phylo.family = (preferMode === 'deep' && deepResp)
-          ? deepResp
-          : (response.default_mode === 'neighborhood' && response.neighborhood
-            ? response.neighborhood : response.family);
+        const bestHomolog = (response.family && (response.family.n_members >= 5 || !response.neighborhood))
+          ? response.family : (response.neighborhood || response.family);
+        phylo.family = (preferMode === 'deep' && deepResp) ? deepResp : bestHomolog;
       } else {
         phylo.context = context;
         phylo.family = response;
@@ -2296,15 +2295,17 @@ self.onmessage = async (e) => {
 
   function phyloModeControls(context, active) {
     if (!context) return '';
-    const { neighborhood, deep, family, summary } = context;
-    const button = (mode, label, f) =>
-      `<button type="button" data-phylo-mode="${mode}" aria-pressed="${mode === active}"
-        class="${mode === active ? 'active' : ''}">${label}${f ? ` (${fmt(f.n_members)})` : ''}</button>`;
+    const { neighborhood, deep, family } = context;
+    const homologMode = (family && (family.n_members >= 5 || !neighborhood)) ? 'family' : 'neighborhood';
+    const homologData = context[homologMode];
+    const homologActive = active !== 'deep';
+    const button = (mode, label, f, isActive, tip) =>
+      `<button type="button" data-phylo-mode="${mode}" aria-pressed="${isActive}" title="${esc(tip)}"
+        class="${isActive ? 'active' : ''}">${label}${f ? ` (${fmt(f.n_members)})` : ''}</button>`;
     return `<div class="phylo-mode-bar">
       <div class="seg small phylo-seg" role="group" aria-label="Protein alignment mode">
-        ${button('neighborhood', '3D Homolog MSA', neighborhood)}
-        ${button('deep', 'Shared Domains', deep)}
-        ${family ? button('family', summary.family_id != null ? 'Strict Core Family' : 'Closest Structural Family', family) : ''}
+        ${button(homologMode, 'Homologs', homologData, homologActive, 'Full-length structural homologs and ortholog family')}
+        ${button('deep', 'Deep Domains', deep, active === 'deep', 'Cross-architecture shared domains and remote structural relatives')}
       </div><span class="phylo-mode-status" role="status"></span>
     </div>`;
   }
@@ -2400,7 +2401,7 @@ self.onmessage = async (e) => {
         <span class="deep-map-meta mono"><span class="deep-role-tag role-${esc(r.role || 'compact_domain')}">${roleLabel[r.role] || 'Match'}</span> ${lenText ? `${lenText} · ` : ''}${tmText}</span>
       </button>`;
     }).join('');
-    return `<section class="phylo-arch deep-map-card" aria-label="Shared domain coverage map">
+    return `<section id="phylo-domains-sec" class="phylo-panel deep-map-card" aria-label="Shared domain coverage map">
       <div class="phylo-arch-head">
         <strong>Where ${fmt(rows.length)} structural relatives align on ${esc(f.query_uniprot || 'query')}</strong>
         <span class="deep-map-key">
@@ -2476,34 +2477,43 @@ self.onmessage = async (e) => {
     const annotation = (db, hit) => hit ? [db, hit.acc || hit, hit.name].filter(Boolean).join(' · ') : null;
     const annotations = [annotation('Pfam', f.pfam39), annotation('PGAP', f.pgap13)].filter(Boolean);
     if (/novel|dark/i.test(`${f.novelty_tier} ${f.display_name}`)) annotations.push('Novel dark-proteome family');
+    const heroTitle = deep && ctx?.protein?.title
+      ? `${ctx.protein.title} (${ctx.protein.uniprot})`
+      : f.display_name;
+    const deepSubtitle = deep
+      ? '<p class="phylo-source-note">Cross-architecture shared domains &amp; remote structural relatives across AFDB-2M (evolutionary direction unresolved).</p>'
+      : '';
     main.innerHTML = `<header class="phylo-hero">
       <div class="phylo-hero-meta">
-        <span class="phylo-badge mono">${deep ? 'Shared Domains' : neighborhood ? '3D Structural Neighborhood MSA' : `Family #${esc(f.family_id)}`}</span>
+        <span class="phylo-badge mono">${deep ? 'Deep Domains' : neighborhood ? '3D Homologs' : `Family #${esc(f.family_id)}`}</span>
         <span>${f.n_attached > 0 ? `${fmt(f.n_members)} core · ${fmt(f.n_attached)} attached` : `${fmt(f.n_members)} members`}</span>
       </div>
-      <h1>${esc(f.display_name)}</h1>
-      ${deepEmpty ? '' : `<nav class="phylo-jump" aria-label="Jump to section">
-        <button type="button" data-phylo-jump="phylo-tree-sec">${deep ? 'Domain trees' : 'Tree'}</button>
-        <button type="button" data-phylo-jump="phylo-msa-sec">MSA &amp; Logo</button>
-        <button type="button" data-phylo-jump="phylo-members-sec">Members</button>
-      </nav>`}
-      ${modes}
-      ${neighborhood ? '<p class="phylo-source-note">Live 0p 3D structural alignment &amp; BME phylogeny of the closest structural homologs in AFDB-2M.</p>' : ''}
-      ${deep ? renderDeepProvenance(f) : ''}
+      <h1>${esc(heroTitle)}</h1>
+      <div class="phylo-hero-toolbar">
+        ${modes}
+        ${deepEmpty ? '' : `<nav class="phylo-jump" aria-label="Jump to section">
+          <button type="button" data-phylo-jump="phylo-tree-sec">Tree</button>
+          ${deep ? '<button type="button" data-phylo-jump="phylo-domains-sec">Domains</button>' : ''}
+          <button type="button" data-phylo-jump="phylo-msa-sec">MSA &amp; Logo</button>
+          <button type="button" data-phylo-jump="phylo-members-sec">Members</button>
+        </nav>`}
+      </div>
+      ${deepSubtitle}
       ${deepEmpty ? '<p class="phylo-empty deep-empty">No cross-architecture or twilight-zone domain relatives passed structural quality gates for this protein.</p>' : ''}
-      <div class="phylo-badges">${phyloBadges([...annotations, ...(f.badges || [])])}</div>
+      ${annotations.length || (f.badges || []).length ? `<div class="phylo-badges">${phyloBadges([...annotations, ...(f.badges || [])])}</div>` : ''}
       ${phyloComposition(f.superkingdom_counts, true, f.n_human)}
       ${nearest ? `<div class="phylo-context"><strong>${esc(ctx.protein.uniprot)} · ${esc(ctx.summary.status_label || 'Structural singleton')}.</strong>
         Showing its closest structural family match via <span class="mono">${esc(nearest.via_uniprot)}</span> · TM ${phyloNumber(nearest.tm_q)}.</div>` : ''}
-      ${deep ? renderDeepDomainMap(f) : (architecture?.html || '')}
+      ${!deep ? (architecture?.html || '') : ''}
       ${f.discovery_notes?.length ? `<section class="phylo-notes">
         <h3>Evolutionary discoveries</h3><div>${f.discovery_notes.map((note) =>
           `<article><h4>${esc(note.title)}</h4><p>${esc(note.detail)}</p></article>`).join('')}</div></section>` : ''}
     </header>
     ${deepEmpty ? '' : `<section id="phylo-tree-sec" class="phylo-panel" aria-labelledby="phylo-tree-title">
-      <div class="phylo-panel-head"><h2 id="phylo-tree-title">${deep ? 'Domain structural similarity trees' : 'Phylogenetic tree'}</h2></div>
+      <div class="phylo-panel-head"><h2 id="phylo-tree-title">Phylogenetic tree</h2></div>
       <div id="phylo-tree-panel"></div>
     </section>
+    ${deep ? renderDeepDomainMap(f) : ''}
     <section id="phylo-msa-sec" class="phylo-panel" aria-labelledby="phylo-msa-title">
       <div class="phylo-panel-head"><h2 id="phylo-msa-title">Structural MSA &amp; sequence logo</h2></div>
       <div id="phylo-msa-panel"></div>
