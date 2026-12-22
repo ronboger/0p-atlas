@@ -99,6 +99,35 @@ try {
     await contains('#site-tip', 'full-chain fits.');
   }
   await click('#pair-back');
+
+  // Scrolling looks around without changing the pin. Arrow keys move the pin.
+  await el('#search').fill('Q99ZW2');
+  await el('#search').press('Enter');
+  await contains('#open-record .identity', 'Q99ZW2');
+  await click('#inspect-family');
+  await shown('#family-seqs');
+  await el('#residue-search').fill('T404');
+  await el('#residue-search').press('Enter');
+  await contains('#family-site', 'T404');
+  const scroll = el('#family-scroll');
+  const originalLeft = await scroll.evaluate(s => s.scrollLeft);
+  assert.ok(originalLeft > 0);
+  const labelLeft = (await el('#family-rail').boundingBox()).x;
+  await scroll.evaluate(s => { s.scrollLeft += 420; });
+  assert.ok(Math.abs((await el('#family-rail').boundingBox()).x - labelLeft) < 1);
+  assert.equal(await el('#family-site').textContent(), 'T404');
+  await click('#family-site');
+  await el('#family-seqs').press('ArrowRight');
+  assert.match(page.url(), /\/405$/);
+  await el('#family-seqs').press('ArrowLeft');
+  await click('[data-analysis="profile"]');
+  await shown('#family-extra .phylo-hero');
+  await page.keyboard.press('Escape');
+  assert.equal(await el('#family-extra').isVisible(), false);
+  assert.match(page.url(), /\/404$/);
+  await click('#back-match');
+  await shown('#pair-evidence');
+  await contains('#a-val', 'T404');
   assert.deepEqual(errors, []);
   console.log('Atlas inspection checks passed');
 } finally {
