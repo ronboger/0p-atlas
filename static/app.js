@@ -1416,7 +1416,7 @@ self.onmessage = async (e) => {
     const [id, panel, target, position, method] = hash.split('/');
     let protein = id;
     try { protein = decodeURIComponent(id); } catch { /* Use the literal hash. */ }
-    const route = panel === 'pair' ? { panel, target, position, method } : null;
+    const route = panel === 'pair' || panel === 'family' ? { panel, target, position, method } : null;
     if (S.sel?.uniprot === protein) { selectionSeq++; inspection.restore(route); return; }
     selectProtein(protein, true, true, route);
   }
@@ -1590,7 +1590,7 @@ self.onmessage = async (e) => {
     $('detail-body').querySelector('.galaxy-pill').onclick = () => spotlightContinent(p.cluster);
     $('btn-struct').onclick = () => openStructure(p.uniprot);
     $('btn-ego').onclick = () => openEgo(p);
-    if ($('btn-phylo')) $('btn-phylo').onclick = () => openProteinPhylo(p.uniprot, S.toView === 0 ? p : null);
+    if ($('btn-phylo')) $('btn-phylo').onclick = () => inspection.family();
     const rows = new Map();
     const bindRow = (row, n) => {
       const description = row.querySelector('.neighbor-description');
@@ -1738,7 +1738,10 @@ self.onmessage = async (e) => {
     if (u) {
       sIn.value = '';
       if (S.toView === 3) openProteinPhylo(u);
-      else selectProtein(u, true);
+      else {
+        const route = S.inspectionPage === 'family' ? { panel: 'family' } : null;
+        selectProtein(u, true, false, route);
+      }
     }
   }
   sIn.addEventListener('keydown', (e) => {
@@ -1769,6 +1772,7 @@ self.onmessage = async (e) => {
   // ---------------------------------------------------------------- drawer controls
   let wantView = 0, mapView = 0;
   async function setView(v, native = false) {
+    if (v === 3 && S.sel && !native && !S.phyloOpen) { inspection.family(); return; }
     if (S.inspectionPage) inspection.map(!native);
     if (v === 0 && S.phyloOpen && S.sel) inspection.map(!native);
     if (v !== 0 && v !== 3) v = 0;
@@ -2061,7 +2065,7 @@ self.onmessage = async (e) => {
     $('phylo-theme').setAttribute('aria-label', S.light ? 'Switch to dark theme' : 'Switch to light theme');
     S.dirty = true; S.ovDirty = true; molDirty = true;
     drawEgo();
-    if (S.phyloOpen) phylo.resizeCharts?.();
+    if (S.phyloOpen || !$('family-extra').hidden) phylo.resizeCharts?.();
     if (molOpen && mol.chains.length) recolor();
     try { localStorage.setItem('atlas-theme', S.light ? 'light' : 'dark'); } catch (e) { /* ignore */ }
   }
@@ -2299,7 +2303,7 @@ self.onmessage = async (e) => {
       if (append) $('phylo-families').insertAdjacentHTML('beforeend', cards);
       else $('phylo-families').innerHTML = cards;
       syncPhyloCards();
-      if (items.length && !query && !phylo.family && !phylo.familyRequest && !phylo.context) loadPhyloFamily(items[0].family_id);
+      if (items.length && !query && (S.phyloOpen || (!$('family-extra').hidden && $('family-extra').dataset.kind === 'browse')) && !phylo.family && !phylo.familyRequest && !phylo.context) loadPhyloFamily(items[0].family_id);
       if (!items.length && !phylo.family && !phylo.familyRequest && !phylo.context) phyloMessage('Choose a discovery feed or search for a family.');
     } catch {
       if (request.signal.aborted) return;
@@ -2362,8 +2366,48 @@ self.onmessage = async (e) => {
     chip.textContent = `Opened from Fold Map: ${protein.uniprot}${name ? ' · ' + name : ''}`;
     head.insertBefore(chip, $('phylo-search'));
   }
+
+  // Reuse the existing domain, family and discovery panels in place. Keep the
+  // current neighborhood and scroll position mounted above them throughout.
+  function showFamilyAnalysis(kind, protein, neighborhood) {
+    const panel = $('phylo-workspace');
+    phylo.familyRequest?.abort();
+    phylo.familyRequest = null;
+    hideTip();
+    if (!kind) {
+      panel.classList.add('hidden');
+      $('viewer').before(panel);
+      // An interrupted load or another protein's analysis must not be shown
+      // in place of the discovery list when it is opened again.
+      phylo.family = phylo.context = null;
+      setPhyloMapChip(null);
+      syncPhyloCards();
+      phyloMessage('Choose a family to explore its tree and alignment.');
+      return;
+    }
+    $('family-extra').append(panel);
+    panel.classList.remove('hidden');
+    if (kind === 'browse') {
+      initPhyloWorkspace();
+      return;
+    }
+    const context = { protein, summary: protein.phylo || {}, neighborhood };
+    const id = encodeURIComponent(protein.uniprot);
+    if (kind === 'deep') {
+      loadPhyloSelection('deep/' + id, false, context);
+    } else if (context.summary.family_id != null) {
+      loadPhyloFamily(context.summary.family_id, context, protein.dom_id);
+    } else if (neighborhood) {
+      phylo.family = neighborhood;
+      phylo.context = context;
+      renderPhyloFamily();
+    } else {
+      loadPhyloSelection('protein/' + id, true);
+    }
+  }
+
   function openProteinPhylo(query, fromMap = null, preferMode = null) {
-    setView(3, true);
+    if (S.inspectionPage !== 'family') setView(3, true);
     phylo.feedActive = false;
     renderPhyloFeeds();
     setPhyloMapChip(fromMap);
@@ -2389,7 +2433,7 @@ self.onmessage = async (e) => {
     phylo.familyRequest?.abort();
     const request = new AbortController();
     phylo.familyRequest = request;
-    phyloMessage(protein ? (preferMode === 'deep' ? 'Computing deep Shared Domains MSA & trees…' : 'Finding structural families for this protein…') : 'Loading tree and alignment…');
+    phyloMessage(path.startsWith('deep/') ? 'Looking for shared domains…' : protein ? (preferMode === 'deep' ? 'Computing deep Shared Domains MSA & trees…' : 'Finding structural families for this protein…') : 'Loading tree and alignment…');
     try {
       const deepPromise = (protein && preferMode === 'deep' && path.startsWith('protein/'))
         ? phyloFetch(`deep/${path.slice('protein/'.length)}`, request.signal).catch(() => null)
@@ -2407,7 +2451,7 @@ self.onmessage = async (e) => {
       } else {
         phylo.context = context;
         phylo.family = response;
-        if (context) context.family = response;
+        if (context) context[response.source === 'deep_3d' ? 'deep' : 'family'] = response;
       }
       syncPhyloCards();
       renderPhyloFamily();
@@ -2415,7 +2459,7 @@ self.onmessage = async (e) => {
       if (request.signal.aborted) return;
       phylo.family = phylo.context = null;
       syncPhyloCards();
-      phyloMessage(e.message === '404' ? (protein ? 'Protein not found in the Atlas.' : 'Family not found.')
+      phyloMessage(path.startsWith('deep/') ? 'Shared domains are unavailable for this protein.' : e.message === '404' ? (protein ? 'Protein not found in the Atlas.' : 'Family not found.')
         : 'Phylogeny data could not be loaded. Try selecting a family again.');
     } finally {
       if (phylo.familyRequest === request) phylo.familyRequest = null;
@@ -2680,7 +2724,7 @@ self.onmessage = async (e) => {
         </nav>`}
       </div>
       ${deepSubtitle}
-      ${deepEmpty ? '<p class="phylo-empty deep-empty">No cross-architecture or twilight-zone domain relatives passed structural quality gates for this protein.</p>' : ''}
+      ${deepEmpty ? '<p class="phylo-empty deep-empty">' + esc(f.discovery_notes?.[0]?.detail || (f.retrieval?.truncated ? 'The search reached its compute limit.' : 'No shared domains met the alignment criteria.')) + '</p>' : ''}
       ${annotations.length || (f.badges || []).length ? `<div class="phylo-badges">${phyloBadges([...annotations, ...(f.badges || [])])}</div>` : ''}
       ${phyloComposition(f.superkingdom_counts, true, f.n_human)}
       ${nearest ? `<div class="phylo-context"><strong>${esc(ctx.protein.uniprot)} · ${esc(ctx.summary.status_label || 'Structural singleton')}.</strong>
@@ -2725,6 +2769,16 @@ self.onmessage = async (e) => {
       container.parentElement.ontoggle = (e) => {
         if (e.currentTarget.open && !container.childElementCount) renderPhyloMembers(f, container, rows);
       };
+    }
+  }
+
+  function leadWithQuery(tree, query, members) {
+    // Rotate sibling clades without changing topology or branch lengths.
+    let node = tree.nodes.find(n => !n.children.length && (members?.get(n.label)?.uniprot || n.label) === query);
+    for (; node?.parent; node = node.parent) {
+      const siblings = node.parent.children;
+      siblings.splice(siblings.indexOf(node), 1);
+      siblings.unshift(node);
     }
   }
 
@@ -2935,16 +2989,7 @@ self.onmessage = async (e) => {
       try {
         if (!cache.has(source)) {
           const parsed = parseNewick(newickBySource.get(source), !neighborhood && !deep);
-          if (neighborhood && highlight) {
-            // Rotate the clades along the query's lineage so it leads both the tree and alignment.
-            let node = parsed.nodes.find((n) => !n.children.length &&
-              (memberByLabel.get(n.label)?.uniprot || n.label) === highlight);
-            for (; node?.parent; node = node.parent) {
-              const siblings = node.parent.children;
-              siblings.splice(siblings.indexOf(node), 1);
-              siblings.unshift(node);
-            }
-          }
+          if (neighborhood && highlight) leadWithQuery(parsed, highlight, memberByLabel);
           cache.set(source, parsed);
         }
         tree = cache.get(source);
@@ -3483,7 +3528,7 @@ self.onmessage = async (e) => {
     drawLogo();
     return () => { drawProfile(); drawLogo(); };
   }
-  new ResizeObserver(() => { if (S.phyloOpen) phylo.resizeCharts?.(); }).observe($('phylo-main'));
+  new ResizeObserver(() => { if (S.phyloOpen || !$('family-extra').hidden) phylo.resizeCharts?.(); }).observe($('phylo-main'));
 
   // ---------------------------------------------------------------- neighborhood graph
   const egoCanvas = $('ego-canvas'), egoCtx = egoCanvas.getContext('2d');
@@ -4224,7 +4269,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     }, 60000);
   }
   const inspection = createAtlasInspector({
-    $, S, api, fmt, openProteinPhylo, openSuperpose,
+    $, S, api, fmt, parseNewick, leadWithQuery, showFamilyAnalysis, openSuperpose,
     esc, workbenchLink, selectProtein, syncButtons, syncPlotLayout, clearHover,
   });
   window.__atlas = S;          // read-only debugging / perf probes

@@ -1,7 +1,7 @@
 /* Selected protein and structural neighbors. Coordinates are zero-based internally.
  * Convert to one-based positions only for display and shareable URLs. */
 'use strict';
-function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
+function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, showFamilyAnalysis, openSuperpose,
   esc, workbenchLink, selectProtein, syncButtons, syncPlotLayout, clearHover }) {
   const text = (id, s) => { $(id).textContent = s; };
   const press = (id, on) => $(id).setAttribute('aria-pressed', String(on));
@@ -47,6 +47,11 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     if (hash!==location.hash) history[push?'pushState':'replaceState'](null,'',location.pathname+location.search+hash);
   }
   function page(name) {
+    if (S.inspectionPage==='family') {
+      $('family-help').open=false;
+      closeAnalysis();
+      alignment.close();
+    }
     revision++;
     if (picker.open) picker.close();
     clearHover(); S.previewHit=null; S.inspectionPage=name;
@@ -55,12 +60,13 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     document.body.classList.toggle('in-inspector',!!name);
     document.body.classList.add('drawer-closed');
     $('pair-view').hidden=name!=='pair';
+    $('family-view').hidden=name!=='family';
     $('detail').inert=!!name;
-    syncButtons('#views','view',0);
+    syncButtons('#views','view',name==='family'?3:0);
     record(false);
-    stage.hidden=!q;
+    stage.hidden=!q || name==='family';
     $('model-site').hidden=true;
-    if (q) {
+    if (q && name!=='family') {
       $(name==='pair'?'large-model':'small-model').append(stage);
       scene?.overlay(null); scene?.show(name==='pair'?q.showA:true,false); scene?.point(-1,-1); scene?.resize();
       message();
@@ -132,7 +138,10 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     q.rank=i>=0?i:0;
     q.pin=Number.isInteger(pos) && pos>0 && pos<=q.p.L ? pos-1 : null;
     q.mode=route.method==='graph' && q.p.graph_paths?'graph':'full';
-    if (q.hits.length) compare(q.hits[q.rank].uniprot,false);
+    if (route.panel==='family') {
+      q.viewed=i>=0;
+      family(false);
+    } else if (q.hits.length) compare(q.hits[q.rank].uniprot,false);
     else map();
   }
 
@@ -215,7 +224,7 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
   picker.onclose=()=>{ S.previewHit=null; S.ovDirty=true; };
   $('all-hits').onclick=$('browse-hits').onclick=()=>choose();
   $('inspect-pairs').onclick=()=>compare(q.hits[q.rank].uniprot);
-  $('inspect-family').onclick=()=>openProteinPhylo(q.p.uniprot,q.p);
+  $('inspect-family').onclick=()=>family();
   $('pair-back').onclick=()=>map();
   $('prev-hit').onclick=()=>compare(q.hits[q.rank-1].uniprot);
   $('next-hit').onclick=()=>compare(q.hits[q.rank+1].uniprot);
@@ -468,7 +477,7 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
     scene?.point(i,k); updateTip();
   }
   function trace(pos,side,commit) {
-    if (!q?.ca) return;
+    if (!q?.ca || S.inspectionPage==='family') return;
     if (!S.inspectionPage) {
       if (side) return;
       $('model-site').hidden=pos<0; text('model-site',aa(q.ca.seq,pos)); scene?.point(pos,-1);
@@ -491,10 +500,96 @@ function createAtlasInspector({ $, S, api, fmt, openProteinPhylo, openSuperpose,
   $('clear-pin').onclick=dropPin;
   $('jump-site').onsubmit=e=>{e.preventDefault();trace(+$('query-site').value-1,0,true);};
   $('try-site').onclick=()=>trace(exampleSite(),0,true);
+
+  const alignment = createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa, fmt });
+  const tools = $('family-tools'), extra = $('family-extra');
+  function closeAnalysis(returnFocus = false) {
+    if (extra.hidden) return false;
+    const button = tools.querySelector('[aria-expanded=true]');
+    button.setAttribute('aria-expanded', 'false');
+    extra.hidden = true;
+    showFamilyAnalysis(null);
+    if (returnFocus) {
+      $('family-view').scrollTop = 0;
+      button.focus({preventScroll:true});
+    }
+    return true;
+  }
+  tools.querySelectorAll('button[data-analysis]').forEach(button => {
+    button.onclick = () => {
+      const open = button.getAttribute('aria-expanded') === 'true';
+      closeAnalysis(open);
+      if (open) return;
+      $('family-help').open = false;
+      button.setAttribute('aria-expanded', 'true');
+      extra.hidden = false;
+      extra.dataset.kind = button.dataset.analysis;
+      showFamilyAnalysis(button.dataset.analysis, q.p, q.neighborhood);
+      $('family-view').scrollTo({top: $('family-view').scrollHeight,
+        behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+    };
+  });
+  $('family-help').ontoggle = () => {
+    if ($('family-help').open) closeAnalysis(false);
+  };
+  $('back-match').onclick = () => compare(q.hits[q.rank].uniprot);
+
+  async function family(push = true) {
+    if (!q || (S.inspectionPage === 'family' && push)) return;
+    const ctx = q;
+    page('family');
+    const version = revision, query = ctx.p;
+    const hit = ctx.viewed ? ctx.hits[ctx.rank]?.uniprot : null;
+    text('family-title', query.uniprot === 'Q99ZW2' ? 'SpCas9' : query.title || query.uniprot);
+    const caption = [query.uniprot, query.organism, fmt(query.L) + ' aa'].filter(Boolean);
+    text('family-caption', caption.join(' · '));
+    text('back-match', hit ? 'Back to comparison' : 'Compare structures');
+    $('back-match').title = hit || 'Compare with the first structural neighbor';
+    tools.querySelector('[data-analysis=profile]').textContent =
+      query.phylo?.family_id != null ? 'Family details' : 'Profile & members';
+    $('back-match').hidden = !ctx.hits.length;
+    $('family-view').scrollTop = 0;
+    $('family-content').hidden = true;
+    $('family-loading').hidden = false;
+    text('family-loading', 'Loading tree and alignment…');
+    $('family-title').focus({preventScroll:true});
+    writeRoute(push);
+    try {
+      const [data, chain] = await Promise.all([
+        ctx.neighborhood || api('/api/phylo/neighborhood/' + encodeURIComponent(query.uniprot) + '?limit=14',
+          {signal:ctx.request.signal}), ctx.chain
+      ]);
+      if (q !== ctx || revision !== version) return;
+      $('family-loading').hidden = true;
+      $('family-content').hidden = false;
+      ctx.viewport ||= {};
+      const n = alignment.open({
+        data, query, chain, hit, state:ctx.viewport, pin:ctx.pin,
+        pinSite(pos) { ctx.pin = pos; ctx.targetOnly = -1; writeRoute(); },
+        compare(row) { compare(row.uniprot); },
+      });
+      ctx.neighborhood = data;
+      caption.push(fmt(n - 1) + ' neighbors');
+      if (hit && !data.aligned_seqs.some(row => row.uniprot === hit)) caption.push(hit + ' is outside this tree');
+      text('family-caption', caption.join(' · '));
+    } catch {
+      if (q !== ctx || revision !== version) return;
+      $('family-content').hidden = true;
+      ctx.neighborhood = null;
+      failure('family-loading', 'A neighborhood alignment is unavailable for this protein.', () => family(false));
+    }
+  }
+
   function escape() {
+    if ($('family-help').open) {
+      $('family-help').open=false;
+      $('family-help').querySelector('summary').focus();
+      return true;
+    }
+    if (closeAnalysis(true)) return true;
     if (S.inspectionPage) { map();return true; }
     if ($('detail').classList.contains('record-open')) { $('record-back').click();return true; }
     return false;
   }
-  return {select,clear,metadata,escape,restore,map,compare};
+  return {select,clear,metadata,escape,restore,map,compare,family};
 }

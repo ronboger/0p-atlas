@@ -1,0 +1,409 @@
+/* Query-projected neighborhood alignment. One scroller owns the tree and all
+ * rows. The tree stays on the left while the browser pans a strip of letters. */
+'use strict';
+function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa, fmt }) {
+  const scroller = $('family-scroll'), grid = $('family-seqs'), rail = $('family-rail');
+  const ruler = $('query-ruler'), overview = $('family-overview'), site = $('family-site');
+  const search = $('residue-search'), note = $('find-note');
+  let view, frame, drag;
+  const clamp = (i, n) => Math.max(0, Math.min(n - 1, i));
+  const cellId = (row, col) => 'res-' + row + '-' + col;
+
+  function layout(data, query) {
+    if (data.query_uniprot !== query.uniprot) throw Error('Unexpected neighborhood');
+    const byId = new Map(data.aligned_seqs.map(row => [row.uniprot, row]));
+    const tree = parseNewick(data.trees.struct_dist, false);
+    leadWithQuery(tree, query.uniprot);
+    const lines = [], rows = [], ends = [];
+    function walk(node, start) {
+      const x = start + (node.length ?? 0);
+      let y;
+      if (node.children.length) {
+        const ys = node.children.map(child => walk(child, x));
+        y = (Math.min(...ys) + Math.max(...ys)) / 2;
+        lines.push([x, Math.min(...ys), x, Math.max(...ys)]);
+      } else {
+        const row = byId.get(node.label);
+        if (row?.seq?.length !== query.L) throw Error('Invalid alignment row');
+        y = rows.length + .5;
+        rows.push(row);
+        ends.push(x);
+      }
+      lines.push([start, y, x, y]);
+      return y;
+    }
+    walk(tree.root, 0);
+    if (rows[0]?.uniprot !== query.uniprot || rows.length !== data.aligned_seqs.length ||
+        new Set(rows).size !== rows.length) throw Error('Mismatch between tree and alignment');
+    const xs = lines.flatMap(([x, , z]) => [x, z]), min = Math.min(...xs), max = Math.max(...xs);
+    const sx = x => 2 + 192 * (x - min) / (max - min || 1);
+    const path = lines.map(([x, y, a, b]) => 'M' + sx(x) + ' ' + y + 'L' + sx(a) + ' ' + b).join('');
+    const tips = ends.map((x, i) => 'M' + sx(x) + ' ' + (i + .5) + 'H200').join('');
+    $('family-tree').innerHTML = '<svg role="img" aria-label="Structural distance tree" viewBox="0 0 200 ' +
+      rows.length + '" preserveAspectRatio="none"><path d="' + path + '"/><path d="' + tips +
+      '" stroke-dasharray="2 3" opacity=".5"/></svg>';
+    return rows;
+  }
+
+  function rowClass(row) {
+    return row === view.rows[0] ? 'ref' : row.uniprot === view.hit ? 'current-hit' : '';
+  }
+  function names() {
+    $('family-names').replaceChildren(...view.rows.map((row, r) => {
+      const el = document.createElement(r ? 'button' : 'div');
+      el.className = 'family-row ' + rowClass(row);
+      el.innerHTML = '<b class="mono"></b><small></small>';
+      el.firstChild.textContent = label(row);
+      el.lastChild.textContent = row.organism || row.title || '';
+      el.title = [row.uniprot, row.title, row.organism].filter(Boolean).join(' · ');
+      const identify = () => {
+        $('family-cell').textContent = [row.uniprot, row.organism || row.title].filter(Boolean).join(' · ');
+      };
+      el.onpointerenter = el.onfocus = identify;
+      el.onpointerleave = el.onblur = () => {
+        if (view?.pin != null && view.row) showCell(view.row, view.pin);
+        else $('family-cell').textContent = '';
+      };
+      if (r) {
+        el.setAttribute('aria-label', 'Compare ' + label(view.rows[0]) + ' with ' + row.uniprot);
+        el.onclick = () => view.compare(row);
+      }
+      return el;
+    }));
+  }
+
+  // A hit can skip arbitrary target residues. Only the server's original mapping
+  // establishes the target position. Older snapshots still show the aligned letter.
+  function describe(row, pos) {
+    const letter = row.seq[pos];
+    if (letter === '-') return 'gap';
+    if (row === view.rows[0]) return aa(row.seq, pos);
+    const i = row.target_index?.[pos];
+    return Number.isInteger(i) && i >= 0 && i < row.L ? letter + (i + 1) : letter;
+  }
+  function summary(col) {
+    const counts = new Map();
+    let n = 0;
+    for (const row of view.rows.slice(1)) {
+      const letter = row.seq[col];
+      if (letter === '-') continue;
+      counts.set(letter, (counts.get(letter) || 0) + 1);
+      n++;
+    }
+    const distribution = [...counts].sort((a, b) => b[1] - a[1])
+      .map(([letter, count]) => count + ' ' + letter);
+    const more = distribution.length > 4 ? ' +' + (distribution.length - 4) + ' more' : '';
+    const output = $('family-summary');
+    output.title = distribution.join(', ');
+    output.textContent = n + ' of ' + (view.rows.length - 1) + ' neighbors aligned' +
+      (n ? ' · ' + distribution.slice(0, 4).join(', ') + more : '');
+  }
+  function showCell(row, col) {
+    const item = view.rows[row];
+    const lead = aa(view.rows[0].seq, col);
+    $('family-cell').textContent = row ? lead + ' · ' + item.uniprot + ' ' + describe(item, col) : lead;
+  }
+  function markRuler() {
+    const pin = view.pin;
+    ruler.querySelector('.site-tick')?.remove();
+    for (const tick of ruler.children) {
+      tick.hidden = pin != null && Math.abs(pin - Number(tick.textContent) + 1) < 4;
+    }
+    if (pin == null) return;
+    const tick = document.createElement('b');
+    tick.className = 'site-tick';
+    tick.style.left = (pin + .5) * view.cw + 'px';
+    tick.textContent = aa(view.rows[0].seq, pin);
+    if (pin < 2) tick.classList.add('first');
+    if (pin >= view.length - 2) tick.classList.add('last');
+    ruler.append(tick);
+  }
+  function mark() {
+    const { cursor, pin, row, rows } = view;
+    markRuler();
+    const cell = $(cellId(row, cursor));
+    if (cell) grid.setAttribute('aria-activedescendant', cell.id);
+    else grid.removeAttribute('aria-activedescendant');
+    grid.querySelector('[aria-selected=true]')?.removeAttribute('aria-selected');
+    if (pin != null) $(cellId(row, pin))?.setAttribute('aria-selected', 'true');
+    $('family-names').querySelector('.active-row')?.classList.remove('active-row');
+    $('family-names').children[row]?.classList.toggle('active-row', row > 0);
+    site.hidden = $('overview-pin').hidden = pin == null;
+    if (pin == null) {
+      $('family-summary').textContent = 'Click a residue to pin it. Choose a protein to compare in 3D.';
+      $('family-cell').textContent = '';
+    } else {
+      site.textContent = aa(rows[0].seq, pin);
+      $('overview-pin').style.left = 100 * (pin + .5) / view.length + '%';
+      summary(pin);
+      if (row) showCell(row, pin);
+      else $('family-cell').textContent = '';
+    }
+    for (const col of grid.querySelectorAll('.pinned')) col.classList.remove('pinned');
+    if (pin != null) {
+      for (let r = 0; r < rows.length; r++) $(cellId(r, pin))?.classList.add('pinned');
+    }
+  }
+
+  // Only replace offscreen columns as the viewport approaches a buffer edge.
+  // The grid owns focus, so resizing and scrolling never replace the focused node.
+  function paint(force = false) {
+    if (!view || !scroller.clientWidth) return;
+    const { length, rows, cw, state } = view;
+    const width = scroller.clientWidth - rail.offsetWidth;
+    // Keep a visible pin in frame on resize. If the user panned away, respect that.
+    if (view.width && width !== view.width && view.pin != null) {
+      const x = (view.pin + .5) * cw - scroller.scrollLeft;
+      if (x >= 0 && x < view.width && x >= width - cw) {
+        scroller.scrollLeft = (view.pin + .5) * cw - width / 2;
+      }
+    }
+    view.width = width;
+    const first = scroller.scrollLeft / cw;
+    const visible = Math.max(1, width / cw);
+    state.left = first;
+    state.top = scroller.scrollTop;
+    const windowBox = $('family-window');
+    windowBox.style.left = 100 * first / length + '%';
+    windowBox.style.width = 100 * Math.min(length - first, visible) / length + '%';
+    overview.setAttribute('aria-label', 'Pan alignment. Query positions ' + (Math.floor(first) + 1) +
+      ' to ' + Math.min(length, Math.ceil(first + visible)) + ' of ' + fmt(length));
+    if (!force && (view.start === 0 || first > view.start + 8) &&
+        (view.end === length || first + visible < view.end - 8)) return;
+    const pad = Math.max(24, Math.ceil(visible * .7));
+    const start = view.start = Math.max(0, Math.floor(first) - pad);
+    const end = view.end = Math.min(length, Math.ceil(first + visible) + pad);
+    const ticks = document.createDocumentFragment();
+    for (let col = start; col < end; col++) {
+      if (col && (col + 1) % 10 && col !== length - 1) continue;
+      if (col > 0 && col < length - 1 && length - col < 5) continue;
+      const t = document.createElement('span');
+      t.textContent = col + 1;
+      if (col === length - 1) t.className = 'terminal';
+      t.style.left = (col + .5) * cw + 'px';
+      ticks.append(t);
+    }
+    ruler.replaceChildren(ticks);
+    grid.replaceChildren(...rows.map((row, r) => {
+      const line = document.createElement('div');
+      line.className = 'msa-line ' + rowClass(row);
+      line.setAttribute('role', 'row');
+      line.setAttribute('aria-rowindex', r + 1);
+      line.setAttribute('aria-label', row.uniprot);
+      line.style.marginLeft = start * cw + 'px';
+      for (let i = start; i < end; i++) {
+        const cell = document.createElement('span');
+        cell.id = cellId(r, i);
+        cell.setAttribute('role', 'gridcell');
+        cell.setAttribute('aria-colindex', i + 1);
+        cell.setAttribute('aria-label', row.uniprot + ' ' + describe(row, i) +
+          (r ? ', query ' + aa(rows[0].seq, i) : ''));
+        cell.textContent = row.seq[i];
+        if (r === 0 && view.motif && i >= view.motif[0] && i < view.motif[1]) cell.classList.add('motif');
+        if (row.seq[i] === '-') cell.className = 'gap';
+        else if (r && row.seq[i] === rows[0].seq[i]) cell.className = 'same';
+        line.append(cell);
+      }
+      return line;
+    }));
+    mark();
+  }
+  function repaint() {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; paint(); });
+  }
+  function reveal(col, center = false) {
+    const width = scroller.clientWidth - rail.offsetWidth;
+    const x = col * view.cw, left = scroller.scrollLeft;
+    if (center) scroller.scrollLeft = x + view.cw / 2 - width / 2;
+    else if (x < left) scroller.scrollLeft = x;
+    else if (x + view.cw > left + width) scroller.scrollLeft = x + view.cw - width;
+    paint();
+  }
+  function select(row, col, jump = false) {
+    if (!jump && view.motif) {
+      view.motif = null;
+      grid.querySelectorAll('.motif').forEach(cell => cell.classList.remove('motif'));
+      $('motif-count').textContent = '';
+    }
+    view.row = view.state.row = clamp(row, view.rows.length);
+    view.pin = view.cursor = clamp(col, view.length);
+    view.state.last = view.pin;
+    view.pinSite(view.pin);
+    reveal(view.pin, jump);
+    const cell = $(cellId(view.row, view.pin));
+    if (cell) {
+      const box = cell.getBoundingClientRect(), panel = scroller.getBoundingClientRect();
+      if (box.top < panel.top + ruler.offsetHeight) scroller.scrollTop -= panel.top + ruler.offsetHeight - box.top;
+      if (box.bottom > panel.top + scroller.clientHeight) scroller.scrollTop += box.bottom - panel.top - scroller.clientHeight;
+    }
+    mark();
+  }
+
+  grid.onkeydown = e => {
+    if (!view) return;
+    let col = view.cursor, row = view.row;
+    const step = e.shiftKey ? 10 : 1;
+    if (e.key === 'ArrowLeft') col -= step;
+    else if (e.key === 'ArrowRight') col += step;
+    else if (e.key === 'ArrowDown') row++;
+    else if (e.key === 'ArrowUp') row--;
+    else if (e.key === 'Home') col = 0;
+    else if (e.key === 'End') col = view.length - 1;
+    else if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    select(row, col);
+  };
+  grid.onpointerdown = e => {
+    if (!view || e.button !== 0 || e.pointerType !== 'mouse') return;
+    drag = { id:e.pointerId, x:e.clientX, left:scroller.scrollLeft };
+  };
+  function hover(row, col) {
+    if (view.hoverRow === row && view.hoverCol === col) return;
+    $('family-names').children[view.hoverRow]?.classList.remove('over');
+    $(cellId(0, view.hoverCol))?.classList.remove('over');
+    view.hoverRow = row;
+    view.hoverCol = col;
+    $('family-names').children[row]?.classList.add('over');
+    $(cellId(0, col))?.classList.add('over');
+    if (row != null) showCell(row, col);
+    else if (view.pin != null && view.row) showCell(view.row, view.pin);
+    else $('family-cell').textContent = '';
+  }
+  grid.onpointermove = e => {
+    if (!view) return;
+    if (drag && e.buttons === 1 && (drag.moved || Math.abs(e.clientX - drag.x) > 4)) {
+      drag.moved = true;
+      grid.setPointerCapture(e.pointerId);
+      scroller.scrollLeft = drag.left + drag.x - e.clientX;
+      return;
+    }
+    const cell = e.target.closest('[role=gridcell]');
+    if (cell) hover(cell.parentElement.getAttribute('aria-rowindex') - 1, cell.getAttribute('aria-colindex') - 1);
+  };
+  grid.onpointerup = grid.onpointercancel = () => { drag = null; };
+  grid.onpointerleave = () => {
+    if (view) hover(null, null);
+  };
+  grid.onclick = e => {
+    const cell = e.target.closest('[role=gridcell]');
+    if (!view || !cell) return;
+    grid.focus({preventScroll:true});
+    select(cell.parentElement.getAttribute('aria-rowindex') - 1, cell.getAttribute('aria-colindex') - 1);
+  };
+  scroller.addEventListener('scroll', repaint, {passive:true});
+  new ResizeObserver(() => { if (view) paint(true); }).observe(scroller);
+
+  overview.onpointerdown = e => {
+    if (!view || e.button !== 0) return;
+    overview.setPointerCapture(e.pointerId);
+    const width = scroller.clientWidth - rail.offsetWidth;
+    const box = overview.getBoundingClientRect();
+    const x = (e.clientX - box.left) / box.width * view.length * view.cw;
+    const dx = x - scroller.scrollLeft;
+    const anchor = dx >= 0 && dx < width ? dx : width / 2;
+    const pan = ev => {
+      scroller.scrollLeft = (ev.clientX - box.left) / box.width * view.length * view.cw - anchor;
+      paint();
+    };
+    pan(e);
+    const tooltip = overview.onpointermove;
+    overview.onpointermove = pan;
+    overview.onlostpointercapture = () => { overview.onpointermove = tooltip; };
+  };
+  overview.onkeydown = e => {
+    if (!view) return;
+    const width = scroller.clientWidth - rail.offsetWidth;
+    if (e.key === 'ArrowRight') scroller.scrollLeft += width * .8;
+    else if (e.key === 'ArrowLeft') scroller.scrollLeft -= width * .8;
+    else if (e.key === 'Home') scroller.scrollLeft = 0;
+    else if (e.key === 'End') scroller.scrollLeft = scroller.scrollWidth;
+    else return;
+    e.preventDefault();
+  };
+  overview.onclick = e => { if (view && e.detail === 0) reveal(view.cursor, true); };
+  site.onclick = () => { select(view.row, view.pin, true); grid.focus({preventScroll:true}); };
+
+  search.oninput = () => {
+    note.hidden = true;
+    $('motif-count').textContent = '';
+    if (view) view.lastTerm = '';
+  };
+  $('find-site').onsubmit = e => {
+    e.preventDefault();
+    if (!view) return;
+    const term = search.value.toUpperCase().replace(/\s+/g, '');
+    const sequence = view.rows[0].seq;
+    const numeric = /^([A-Z]?)(\d+)$/.exec(term);
+    let pos = -1, message = '';
+    if (numeric) {
+      pos = Number(numeric[2]) - 1;
+      if (pos < 0 || pos >= sequence.length) message = 'Enter a position from 1 to ' + fmt(sequence.length) + '.';
+      else if (numeric[1] && numeric[1] !== sequence[pos]) message = 'The query has ' + aa(sequence, pos) + ' here.';
+    } else if (/^[A-Z]+$/.test(term)) {
+      const start = term === view.lastTerm && view.pin != null ? view.pin + 1 : 0;
+      pos = sequence.indexOf(term, start);
+      if (pos < 0) pos = sequence.indexOf(term);
+      if (pos < 0) message = 'No match in the query sequence.';
+      else {
+        let n = 0, index = 0;
+        for (let i = sequence.indexOf(term); i >= 0; i = sequence.indexOf(term, i + 1)) {
+          n++;
+          if (i === pos) index = n;
+        }
+        $('motif-count').textContent = n > 1 ? index + '/' + n : '';
+      }
+    } else message = 'Enter a position, residue or sequence in the query.';
+    note.textContent = message;
+    note.hidden = !message;
+    if (pos < 0 || pos >= sequence.length || (numeric && message)) {
+      view.motif = null;
+      grid.querySelectorAll('.motif').forEach(cell => cell.classList.remove('motif'));
+      return;
+    }
+    view.lastTerm = term;
+    view.motif = numeric ? null : [pos, pos + term.length];
+    select(0, pos, true);
+    paint(true);
+    search.select();
+  };
+
+  function open({ data, query, chain, hit, state, pin, pinSite, compare }) {
+    const rows = layout(data, query);
+    if (chain && rows[0].seq !== chain.seq) throw Error('The query differs from the structure');
+    const length = query.L;
+    const cw = 15;
+    view = { rows, length, state, pin, pinSite, compare, hit, cw, cursor:pin ?? 0,
+      row:pin === state.last ? state.row ?? 0 : 0 };
+    grid.setAttribute('aria-rowcount', rows.length);
+    grid.setAttribute('aria-colcount', length);
+    scroller.style.setProperty('--members', rows.length);
+    scroller.style.setProperty('--track-w', length * cw + 'px');
+    scroller.style.setProperty('--cw', cw + 'px');
+    search.value = '';
+    $('motif-count').textContent = '';
+    note.hidden = true;
+    names();
+    const svg = overview.querySelector('svg');
+    svg.setAttribute('viewBox', '0 0 ' + length + ' ' + Math.max(1, rows.length - 1));
+    const coverage = Array.from({length}, (_, i) => rows.slice(1).reduce((n, row) => n + (row.seq[i] !== '-'), 0));
+    overview.onpointermove = e => {
+      const box = overview.getBoundingClientRect();
+      const col = clamp(Math.floor((e.clientX - box.left) / box.width * length), length);
+      overview.title = aa(rows[0].seq, col) + ' · ' + coverage[col] + ' of ' + (rows.length - 1) + ' neighbors aligned';
+    };
+    svg.querySelector('path').setAttribute('d', 'M0 0' + coverage.map((n, i) => 'V' + n + 'H' + (i + 1)).join('') + 'V0Z');
+    const left = pin === state.last ? state.left ?? 0 : 0;
+    scroller.scrollLeft = left * cw;
+    scroller.scrollTop = pin === state.last ? state.top ?? 0 : 0;
+    if (pin != null && (state.last !== pin || state.left == null)) reveal(pin, true);
+    state.last = pin;
+    paint(true);
+    return rows.length;
+  }
+  function close() {
+    view = null;
+    drag = null;
+    grid.replaceChildren();
+  }
+  return { open, close };
+}

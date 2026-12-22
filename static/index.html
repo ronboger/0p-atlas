@@ -45,7 +45,7 @@
 
 <nav id="views" class="glass seg" aria-label="Atlas view">
   <button data-view="0" class="active" aria-pressed="true">Fold Map</button>
-  <button data-view="3" aria-pressed="false" aria-controls="phylo-workspace">Phylogeny &amp; MSAs</button>
+  <button data-view="3" aria-pressed="false" aria-controls="family-view phylo-workspace">Phylogeny &amp; MSAs</button>
 </nav>
 
 <div id="legend" class="glass"></div>
@@ -60,7 +60,7 @@
       <ul>
         <li><b>Fold Map.</b> Each luminous point is one AlphaFold DB protein structure. Click any star to inspect its 3D structural neighbors and phylogeny.</li>
         <li><b>Galaxies</b> are groups of proteins with similar sets of structural neighbors. Each group can contain several folds and functions. Select a group to highlight it.</li>
-        <li><b>Phylogeny &amp; MSAs</b> shows how proteins in a family are related. Compare which parts of their shapes and amino-acid sequences stay similar across the family.</li>
+        <li><b>Phylogeny &amp; MSAs</b> pairs a structural distance tree with a scrollable alignment. Click a residue to follow it across proteins.</li>
         <li><b>Neighborhood graph</b> in the protein inspector shows how a protein’s closest matches relate to one another.</li>
         <li>Click a structure or an alignment track to pin a residue. Change hits to follow the same query site.</li>
         <li>TM-score compares overall fold shape. lDDT compares how well distant parts of the structures line up. Both run from 0 to 1.</li>
@@ -330,6 +330,59 @@
     </div>
   </div>
 </section>
+<section class="inspect-ui inspect-page" id="family-view" aria-label="Phylogeny and multiple sequence alignment" hidden>
+  <header class="family-top">
+    <div>
+      <h2 id="family-title" tabindex="-1"></h2>
+      <p id="family-caption"></p>
+    </div>
+    <button id="back-match">Compare structures</button>
+  </header>
+  <div class="loading" id="family-loading" role="status"></div>
+  <div id="family-content" hidden>
+    <div class="family-nav">
+      <div class="query-tools"><form id="find-site" role="search">
+        <input id="residue-search" type="text" autocomplete="off" spellcheck="false" placeholder="Residue or motif" aria-label="Find a query residue or sequence motif" aria-describedby="find-note" title="Enter a query position, residue or amino acid sequence">
+        <span id="motif-count" role="status"></span>
+        <button type="submit" title="Find in query. Press Enter again for the next match." aria-label="Find next in query">→</button>
+      </form><span class="coverage-label">Neighbor coverage</span></div>
+      <div class="overview-wrap">
+        <button id="family-overview" type="button" aria-label="Move the visible alignment window" aria-describedby="coverage-help">
+          <svg aria-hidden="true" preserveAspectRatio="none"><path/></svg>
+          <i id="family-window"></i><i id="overview-pin" hidden></i>
+        </button>
+      </div>
+    </div>
+    <p id="find-note" role="status" hidden></p>
+    <div id="family-scroll">
+      <div id="family-corner">Structural distance</div>
+      <div id="query-ruler" aria-hidden="true"></div>
+      <div id="family-rail">
+        <div id="family-tree"></div><div id="family-names"></div>
+      </div>
+      <div id="family-seqs" role="grid" tabindex="0" aria-label="Alignment by query position" aria-describedby="grid-help"></div>
+    </div>
+    <div class="family-focus">
+      <button id="family-site" hidden title="Return to the pinned query residue"></button>
+      <span id="family-summary" aria-live="polite"></span>
+      <span id="family-cell" class="mono"></span>
+    </div>
+  </div>
+  <nav id="family-tools" aria-label="Explore this alignment">
+    <button data-analysis="deep" aria-expanded="false" aria-controls="family-extra">Shared domains</button>
+    <button data-analysis="profile" aria-expanded="false" aria-controls="family-extra">Family details</button>
+    <button data-analysis="browse" aria-expanded="false" aria-controls="family-extra">Browse families</button>
+    <details id="family-help">
+      <summary>How to read</summary>
+      <div>
+        <p id="grid-help">Rows follow the structural distance tree. Each column is a query residue. Scroll sideways, drag the letters, or use the arrow keys. Click a cell to pin it. Choose a protein name to compare in 3D.</p>
+        <p id="coverage-help">The blue profile counts neighbors with a residue at each query position. Drag the outlined window to pan. Search for a number, a residue like T404, or a sequence in the query. Press Enter again for the next match.</p>
+        <p>Gaps have no projected residue. Insertions in a neighbor are omitted. A separate pairwise fit can assign a different partner. The tree summarizes structural similarity and can include estimated distances.</p>
+      </div>
+    </details>
+  </nav>
+  <div id="family-extra" hidden></div>
+</section>
 <div class="inspect-ui" id="model-stage" hidden>
   <canvas tabindex="0" aria-label="Protein ribbon. Drag to rotate, scroll to zoom, click to pin a residue. Arrow keys rotate. Home resets."></canvas>
   <svg aria-hidden="true" id="site-marks"><line/><circle r="8"/><circle r="6"/></svg>
@@ -346,6 +399,7 @@
 
 <div id="tooltip" class="glass mono hidden"></div>
 <script src="/static/ribbon.js"></script>
+<script src="/static/alignment.js"></script>
 <script src="/static/inspector.js"></script>
 <script src="/static/app.js"></script>
 </body>

@@ -2439,7 +2439,7 @@ def index():
     if url := workbench_url():
         html = html.replace("</head>", f'<meta name="atlas-workbench" content="{escape(url)}">\n</head>', 1)
     sig = STATE.content_sig if STATE is not None else ""
-    for asset in ("style.css", "app.js", "inspector.css", "ribbon.js", "inspector.js"):
+    for asset in ("style.css", "app.js", "inspector.css", "ribbon.js", "alignment.js", "inspector.js"):
         html = html.replace(f'"/static/{asset}"', f'"/static/{asset}?v={asset_hash(asset)}"')
     pre = f'/api/points/preview_v2?v={sig}' if sig else '/api/points/preview_v2'
     html = html.replace("</head>", f'<meta name="atlas-sig" content="{sig}">\n'
