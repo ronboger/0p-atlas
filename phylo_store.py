@@ -495,7 +495,7 @@ def _top32_deep_edges(s, dom_id):
     return row
 
 
-def _eligible_deep_edges(row, dom_id, lengths):
+def _eligible_deep_edges(row, dom_id, lengths, *, quantized=False):
     """Yield coherent, gated edge metrics in displayed-query orientation."""
     ids = row["tids"]
     idx = np.flatnonzero((ids != dom_id) & (ids >= 0) & (ids < len(lengths)))
@@ -510,15 +510,24 @@ def _eligible_deep_edges(row, dom_id, lengths):
     min_tm, min_lr = np.minimum(tm_q, tm_t), np.minimum(lr_q, lr_t)
     embedded = short < 0.75 * long
     cov, conf = k / np.maximum(1, short), kh / np.maximum(1, k)
-    common = ((short > 0) & (k >= np.minimum(60, (4 * short.astype(np.int64) + 4) // 5))
+    # Incoming CSR records store lround(255 * score); allow the exact half-ULP tolerance
+    # on lower thresholds so boundary-quantized records retained by C++ are not dropped.
+    eps = (0.5 / 255.0 + 1e-6) if quantized else 0.0
+    common = ((short > 0) & (kh <= k)
+              & (k >= np.minimum(60, (4 * short.astype(np.int64) + 4) // 5))
               & (kh >= np.minimum(36, (3 * short.astype(np.int64) + 4) // 5)) & (conf >= 0.50)
               & np.isfinite(tm_q) & np.isfinite(tm_t) & np.isfinite(lr_q) & np.isfinite(lr_t))
-    strong = embedded & (short_tm >= 0.36) & (short_lr >= 0.25) & (cov >= 0.35)
-    rescue = embedded & (short_tm >= 0.28) & (short_lr >= 0.42) & (cov >= 0.30)
-    peer = ~embedded & (min_tm >= 0.26) & (min_tm < 0.55) & (min_lr >= 0.28) & (cov >= 0.40)
-    ranking = (0.42 * np.where(embedded, short_tm, min_tm)
+    strong = embedded & (short_tm >= 0.36 - eps) & (short_lr >= 0.25 - eps) & (cov >= 0.35)
+    rescue = embedded & (short_tm >= 0.28 - eps) & (short_lr >= 0.38 - eps) & (cov >= 0.30)
+    multidomain = (embedded & (k >= 220) & (cov >= 0.60) & (conf >= 0.60)
+                   & (short_tm >= 0.26 - eps) & (short_lr >= 0.23 - eps)
+                   & ((short_tm + short_lr) >= 0.54 - 2.0 * eps))
+    peer = ~embedded & (min_tm >= 0.26 - eps) & (min_tm < 0.55) & (min_lr >= 0.28 - eps) & (cov >= 0.40)
+    quality = (0.42 * np.where(embedded, short_tm, min_tm)
                + 0.30 * np.where(embedded, short_lr, min_lr) + 0.16 * cov + 0.12 * conf)
-    for i in np.flatnonzero(common & (strong | rescue | peer)):
+    extent = np.where((lt < 0.75 * lq) & (lq >= 300), np.minimum(1.0, k / 100.0), 1.0)
+    ranking = quality * extent
+    for i in np.flatnonzero(common & (strong | rescue | multidomain | peer)):
         j = idx[i]
         q_span = t_span = None
         if "q_start" in row:
@@ -557,33 +566,55 @@ def _deep_span_clusters(spans_by_row):
 
 def _diverse_deep_hits(hits, spans, limit):
     groups = _deep_span_clusters(spans)
-    buckets = defaultdict(lambda: defaultdict(list))
+    # Balance across architectural roles first (larger_host, compact_domain, distant_homolog),
+    # then alternate between outgoing/reciprocal and incoming-only sub-queues inside each
+    # role so abundant same-role outgoing fragments cannot starve incoming ancestral domains
+    # sharing the same span cluster.
+    role_buckets = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for i, (hit, clusters) in enumerate(zip(hits, groups, strict=True)):
+        is_incoming = hit.direction == "in"
         for cluster in clusters or [None]:
-            buckets[cluster][hit.role].append(i)
+            role_buckets[hit.role][is_incoming][cluster].append(i)
     selected = {}
     family_counts, span_counts = defaultdict(int), defaultdict(int)
-    for family_cap, span_cap in ((2, 4), (4, 8), (math.inf, math.inf)):
-        cluster_queues = deque(deque(deque(rows) for rows in roles.values()) for roles in buckets.values())
-        while cluster_queues and len(selected) < limit:
-            roles = cluster_queues.popleft()
-            rows = roles.popleft()
-            while rows:
-                i = rows.popleft()
-                family = hits[i].family_id
-                if (i in selected or (family is not None and family_counts[family] >= family_cap)
-                        or any(span_counts[cluster] >= span_cap for cluster in groups[i])):
-                    continue
-                selected[i] = None
-                if family is not None:
-                    family_counts[family] += 1
-                for cluster in groups[i]:
-                    span_counts[cluster] += 1
-                break
-            if rows:
-                roles.append(rows)
-            if roles:
-                cluster_queues.append(roles)
+    full_span_cap = max(2, limit // 3)
+    for family_cap, compact_cap, full_cap in ((2, 3, full_span_cap), (4, 6, math.inf), (math.inf, math.inf, math.inf)):
+        role_queues = deque(
+            deque(
+                deque(deque(rows) for rows in clusters.values())
+                for clusters in source_buckets.values()
+            )
+            for source_buckets in role_buckets.values()
+        )
+        while role_queues and len(selected) < limit:
+            source_queues = role_queues.popleft()
+            picked = False
+            while source_queues and not picked:
+                cluster_queues = source_queues.popleft()
+                while cluster_queues and not picked:
+                    rows = cluster_queues.popleft()
+                    while rows:
+                        i = rows.popleft()
+                        hit = hits[i]
+                        family = hit.family_id
+                        is_incoming = hit.direction == "in"
+                        cap = compact_cap if hit.role == "compact_domain" else full_cap
+                        if (i in selected or (family is not None and family_counts[family] >= family_cap)
+                                or any(span_counts[(hit.role, is_incoming, cluster)] >= cap for cluster in groups[i])):
+                            continue
+                        selected[i] = None
+                        if family is not None:
+                            family_counts[family] += 1
+                        for cluster in groups[i]:
+                            span_counts[(hit.role, is_incoming, cluster)] += 1
+                        picked = True
+                        break
+                    if rows:
+                        cluster_queues.append(rows)
+                if cluster_queues:
+                    source_queues.append(cluster_queues)
+            if source_queues:
+                role_queues.append(source_queues)
         if len(selected) >= min(limit, len(hits)):
             break
     return list(selected)
@@ -1538,17 +1569,27 @@ class PhyloStore:
         top32 = _top32_deep_edges(s, dom_id)
         reverse = None if incoming is None else incoming.incoming_edges(dom_id)
         shard_ids = set() if outgoing is None else set(outgoing["tids"].tolist())
-        outgoing_ids = shard_ids if top32 is None else shard_ids.union(top32["tids"].tolist())
-        reciprocal = set() if reverse is None else outgoing_ids.intersection(reverse["tids"].tolist())
-        for direction, row in (("out", outgoing), ("out", top32), ("in", reverse)):
+        # Track reciprocity strictly among edges that pass eligibility in each direction,
+        # so an ineligible outgoing row cannot relabel a valid incoming hit as "both"
+        # and move it out of the incoming diversity sub-queue.
+        eligible_out = set()
+        for row in (outgoing, top32):
             if row is None:
                 continue
-            for tid, q_span, t_span, metrics in _eligible_deep_edges(row, dom_id, lengths):
+            for tid, q_span, t_span, metrics in _eligible_deep_edges(row, dom_id, lengths, quantized=False):
                 # A measured shard edge takes precedence over top32's proxy, even if it fails eligibility.
                 if row is top32 and tid in shard_ids:
                     continue
+                eligible_out.add(tid)
                 if tid not in hits or metrics["rank_score"] > hits[tid].metrics["rank_score"]:
-                    add(tid, "both" if tid in reciprocal else direction, q_span, t_span, metrics)
+                    add(tid, "out", q_span, t_span, metrics)
+        if reverse is not None:
+            for tid, q_span, t_span, metrics in _eligible_deep_edges(reverse, dom_id, lengths, quantized=True):
+                direction = "both" if tid in eligible_out else "in"
+                if tid not in hits or metrics["rank_score"] > hits[tid].metrics["rank_score"]:
+                    add(tid, direction, q_span, t_span, metrics)
+                elif direction == "both":
+                    hits[tid].direction = "both"
         for tid, q_span, t_span in self._deep_placements(dom_id, s):
             if tid not in hits:
                 add(tid, "placement", q_span, t_span, dict.fromkeys(

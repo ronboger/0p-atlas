@@ -55,12 +55,12 @@ struct Candidate {
 
 struct Options {
     fs::path shards, meta, out, scratch, family_map;
-    unsigned threads = 6, top_k = 24, max_shards = 32, max_per_family = 2;
+    unsigned threads = 6, top_k = 24, max_shards = 32, max_per_family = 4;
 };
 
 constexpr char usage[] =
     "Usage: build_incoming_domain_edges --shards DIR --meta PATH --out DIR\n"
-    "       [--threads 6] [--top-k 24] [--family-map PATH] [--max-per-family 2]\n"
+    "       [--threads 6] [--top-k 24] [--family-map PATH] [--max-per-family 4]\n"
     "       [--max-shards 32] [--scratch DIR]\n";
 
 unsigned positive_number(const std::string& arg, const std::string& name)
@@ -318,7 +318,7 @@ private:
 };
 
 struct ScanStats {
-    uint64_t eligible = 0, strong = 0, rescue = 0, peer = 0;
+    uint64_t eligible = 0, strong = 0, rescue = 0, multidomain = 0, peer = 0;
 };
 
 uint8_t quantize(float score)
@@ -340,21 +340,24 @@ bool eligible(const std::vector<uint16_t>& lengths, uint32_t q, uint32_t t,
         !std::isfinite(lr_q) || !std::isfinite(lr_t))
         return false;
 
-    int shorter = std::min(lq, lt);
+    int shorter = std::min(lq, lt), longer = std::max(lq, lt);
     if (k < std::min(60, (4 * shorter + 4) / 5) ||
         kh < std::min(36, (3 * shorter + 4) / 5))
         return false;
 
-    bool cross = 4 * shorter < 3 * std::max(lq, lt);
+    bool cross = 4 * shorter < 3 * longer;
     float tm = cross ? (lq <= lt ? tm_q : tm_t) : std::min(tm_q, tm_t);
     float lr = cross ? (lq <= lt ? lr_q : lr_t) : std::min(lr_q, lr_t);
     if (cross) {
         bool strong = tm >= 0.45f && lr >= 0.35f && 2 * k >= shorter;
         bool rescue = tm >= 0.32f && lr >= 0.50f && 5 * k >= 2 * shorter;
-        if (!strong && !rescue)
+        bool multi = k >= 220 && 5 * k >= 3 * shorter && 5 * kh >= 3 * k
+                  && tm >= 0.26f && lr >= 0.23f && (tm + lr) >= 0.54f;
+        if (!strong && !rescue && !multi)
             return false;
         stats.strong += strong;
         stats.rescue += rescue;
+        stats.multidomain += multi;
     } else {
         if (tm < 0.30f || tm >= 0.55f || lr < 0.35f || 2 * k < shorter)
             return false;
@@ -362,11 +365,13 @@ bool eligible(const std::vector<uint16_t>& lengths, uint32_t q, uint32_t t,
     }
 
     double coverage = double(k) / shorter, confidence = double(kh) / k;
+    double quality = 0.42 * tm + 0.30 * lr + 0.16 * coverage + 0.12 * confidence;
+    double extent = (4 * lq < 3 * lt && lt >= 300) ? std::min(1.0, double(k) / 100.0) : 1.0;
     edge.tm_q = quantize(tm_q);
     edge.tm_t = quantize(tm_t);
     edge.lr_q = quantize(lr_q);
     edge.lr_t = quantize(lr_t);
-    row = {0.42 * tm + 0.30 * lr + 0.16 * coverage + 0.12 * confidence, t, edge, false};
+    row = {quality * extent, t, edge, false};
     ++stats.eligible;
     return true;
 }
@@ -599,8 +604,20 @@ struct TargetStats {
 };
 
 constexpr uint32_t unplaced_family = 0xffffffffu;
+constexpr unsigned unplaced_bucket_cap = 6;
+constexpr unsigned unplaced_tiny_cap = 2;
 
-std::vector<uint32_t> read_family_map(const fs::path& path, size_t n_proteins)
+uint64_t fnv1a64_update(uint64_t hash, const void* data, size_t size)
+{
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+std::vector<uint32_t> read_family_map(const fs::path& path, size_t n_proteins, uint64_t* hash_out = nullptr)
 {
     if (path.empty())
         return {};
@@ -614,6 +631,8 @@ std::vector<uint32_t> read_family_map(const fs::path& path, size_t n_proteins)
     in.read(reinterpret_cast<char*>(fam.data()), static_cast<std::streamsize>(expected));
     if (!in)
         throw std::runtime_error("truncated read in " + path.string());
+    if (hash_out)
+        *hash_out = fnv1a64_update(UINT64_C(14695981039346656037), fam.data(), expected);
     return fam;
 }
 
@@ -632,18 +651,31 @@ public:
         target = row.target;
         ++seen;
 
-        // Enforce per-source-family cap on placed families so truncated fragments of
-        // one family cannot crowd out distant superfamily/ancestral relatives.
+        int source_len = lengths[row.edge.source_id], target_len = lengths[target];
+        int span_bin = std::min(5, 3 * (row.edge.t_start + row.edge.t_end) / std::max(1, target_len));
+        int role_bin = (4 * source_len < 3 * target_len) ? 0
+                     : (100 * source_len > 135 * target_len) ? 1 : 2;
+        int len_band = (row.edge.k < 80) ? 0 : (row.edge.k < 160) ? 1 : (row.edge.k < 320) ? 2 : 3;
+
+        // Enforce per-source-family cap on placed families and a coarse span/extent
+        // cap on unplaced sources so redundant fragments of one architecture cannot
+        // crowd out distant superfamily or ancestral relatives.
         bool capped = false;
-        if (!family_of.empty()) {
-            const uint32_t fam = family_of[row.edge.source_id];
-            if (fam != unplaced_family) {
-                unsigned& cnt = fam_seen[fam];
-                if (cnt >= max_per_family)
-                    capped = true;
-                else
-                    ++cnt;
-            }
+        uint32_t fam = family_of.empty() ? unplaced_family : family_of[row.edge.source_id];
+        if (fam != unplaced_family) {
+            unsigned& cnt = fam_seen[fam];
+            if (cnt >= max_per_family)
+                capped = true;
+            else
+                ++cnt;
+        } else {
+            uint32_t bucket = uint32_t((role_bin << 5) | (span_bin << 2) | len_band);
+            unsigned& cnt = unplaced_seen[bucket];
+            unsigned cap = (row.edge.k < 80) ? unplaced_tiny_cap : unplaced_bucket_cap;
+            if (cnt >= cap)
+                capped = true;
+            else
+                ++cnt;
         }
         if (capped) {
             if (relaxed_fallback.size() < top_k)
@@ -653,11 +685,13 @@ public:
         if (fallback.size() < top_k)
             fallback.push_back(row);
 
-        int source_len = lengths[row.edge.source_id], target_len = lengths[target];
-        if (4 * source_len < 3 * target_len) {
-            int bin = std::min(5, 3 * (row.edge.t_start + row.edge.t_end) / target_len);
-            reserve(bin, row);
-        } else if (100 * source_len > 135 * target_len) {
+        if (role_bin == 0) {
+            reserve(span_bin, row);
+            if (row.edge.k >= 220 && 5 * int(row.edge.k) >= 3 * source_len) {
+                int half = (row.edge.t_start + row.edge.t_end >= target_len) ? 1 : 0;
+                reserve(10 + half, row);
+            }
+        } else if (role_bin == 1) {
             reserve(6 + (2 * source_len > 5 * target_len), row);
         } else if (1000 * source_len <= 1333 * target_len) {
             if (!occupied[8]) reserve(8, row);
@@ -682,13 +716,21 @@ public:
             fallback.push_back(row);
         }
 
-        std::array<Candidate, 10> selected;
+        std::array<Candidate, 12> selected;
         auto end = selected.begin();
         for (size_t i = 0; i < slots.size(); ++i)
             if (occupied[i])
                 *end++ = slots[i];
         std::sort(selected.begin(), end, better);
-        end = selected.begin() + std::min<size_t>(end - selected.begin(), count);
+        // Deduplicate slots that reserved the same source_id (e.g. span bin + substantial-domain slot).
+        auto uniq_end = selected.begin();
+        for (auto it = selected.begin(); it != end; ++it) {
+            if (std::none_of(selected.begin(), uniq_end, [&](const Candidate& s) {
+                return s.edge.source_id == it->edge.source_id;
+            }))
+                *uniq_end++ = *it;
+        }
+        end = selected.begin() + std::min<size_t>(uniq_end - selected.begin(), count);
 
         auto reserved = selected.begin();
         auto next = fallback.begin();
@@ -715,6 +757,7 @@ public:
         fallback.clear();
         relaxed_fallback.clear();
         fam_seen.clear();
+        unplaced_seen.clear();
     }
 
 private:
@@ -734,11 +777,12 @@ private:
     TargetStats& stats;
     uint32_t target = 0;
     size_t seen = 0;
-    std::array<Candidate, 10> slots;
-    std::array<bool, 10> occupied{};
+    std::array<Candidate, 12> slots;
+    std::array<bool, 12> occupied{};
     std::deque<Candidate> fallback;
     std::deque<Candidate> relaxed_fallback;
     std::unordered_map<uint32_t, unsigned> fam_seen;
+    std::unordered_map<uint32_t, unsigned> unplaced_seen;
 };
 
 class HashedOutput {
@@ -748,11 +792,7 @@ public:
     void write(const void* data, size_t size)
     {
         stream.write(static_cast<const char*>(data), size);
-        const auto* bytes = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < size; ++i) {
-            hash ^= bytes[i];
-            hash *= UINT64_C(1099511628211);
-        }
+        hash = fnv1a64_update(hash, data, size);
         length += size;
     }
 
@@ -831,6 +871,7 @@ void file_entry(std::ostream& json, const char* name, const HashedOutput& file)
 }
 
 void write_manifest(const fs::path& path, const Options& opts, size_t n, uint32_t count,
+                    bool family_map_used, uint64_t family_map_hash,
                     const ScanStats& scan, const PairStats& pairs, const TargetStats& selected,
                     double elapsed, const HashedOutput& offsets, const HashedOutput& edges)
 {
@@ -844,19 +885,40 @@ void write_manifest(const fs::path& path, const Options& opts, size_t n, uint32_
          << "  \"record_bytes\": " << sizeof(IncomingDomainEdge) << ",\n"
          << "  \"coord_convention\": \"0based_inclusive_source_to_target\",\n"
          << "  \"score_scale\": 255,\n"
+         << "  \"selection\": {\n"
+         << "    \"max_shards\": " << opts.max_shards << ",\n"
+         << "    \"top_k\": " << opts.top_k << ",\n"
+         << "    \"max_per_family\": " << opts.max_per_family << ",\n"
+         << "    \"unplaced_bucket_cap\": " << unplaced_bucket_cap << ",\n"
+         << "    \"unplaced_tiny_cap\": " << unplaced_tiny_cap << ",\n"
+         << "    \"reserved_slots\": 12,\n"
+         << "    \"family_map_used\": " << (family_map_used ? "true" : "false") << ",\n"
+         << "    \"family_map_fnv1a64\": ";
+    if (family_map_used) {
+        json << '"' << std::hex << std::setw(16) << std::setfill('0') << family_map_hash
+             << std::dec << '"';
+    } else {
+        json << "null";
+    }
+    json << "\n  },\n"
          << R"(  "thresholds": {
     "common": {"k_cap": 60, "k_fraction": 0.80, "kh_cap": 36, "kh_fraction": 0.60, "confidence_min": 0.50},
     "cross_architecture_length_ratio_max_exclusive": 0.75,
     "strong_embedded_domain": {"tm_min": 0.45, "lr_min": 0.35, "coverage_min": 0.50},
     "remote_domain_rescue": {"tm_min": 0.32, "lr_min": 0.50, "coverage_min": 0.40},
-    "twilight_zone_peer": {"tm_min": 0.30, "tm_max_exclusive": 0.55, "lr_min": 0.35, "coverage_min": 0.50}
+    "multidomain_remote": {"k_min": 220, "coverage_min": 0.60, "confidence_min": 0.60, "tm_min": 0.26, "lr_min": 0.23, "tm_plus_lr_min": 0.54},
+    "twilight_zone_peer": {"tm_min": 0.30, "tm_max_exclusive": 0.55, "lr_min": 0.35, "coverage_min": 0.50},
+    "rank_extent_cap_k": 100,
+    "rank_extent_min_target_len": 300
   },
   "stats": {
 )"
          << "    \"elapsed_s\": " << std::fixed << std::setprecision(6) << elapsed << ",\n"
          << "    \"eligible_edges\": " << scan.eligible << ",\n"
+         << "    \"eligible_by_class_overlapping\": true,\n"
          << "    \"eligible_by_class\": {\"strong_embedded_domain\": " << scan.strong
          << ", \"remote_domain_rescue\": " << scan.rescue
+         << ", \"multidomain_remote\": " << scan.multidomain
          << ", \"twilight_zone_peer\": " << scan.peer << "},\n"
          << "    \"unique_eligible_edges\": " << pairs.unique << ",\n"
          << "    \"reciprocal_frac\": " << (pairs.unique ? double(pairs.reciprocal) / pairs.unique : 0)
@@ -896,7 +958,8 @@ void build(const Options& opts)
 {
     const auto started = std::chrono::steady_clock::now();
     auto lengths = read_lengths(opts.meta);
-    auto family_of = read_family_map(opts.family_map, lengths.size());
+    uint64_t family_map_hash = 0;
+    auto family_of = read_family_map(opts.family_map, lengths.size(), &family_map_hash);
     TemporaryDirectory scratch(opts.scratch);
     TemporaryDirectory stage(opts.out);
     PartitionFiles pairs(scratch.path, "pair"), targets(scratch.path, "target");
@@ -933,6 +996,7 @@ void build(const Options& opts)
         scan.eligible += s.eligible;
         scan.strong += s.strong;
         scan.rescue += s.rescue;
+        scan.multidomain += s.multidomain;
         scan.peer += s.peer;
     }
     for (const auto& s : pair_stats) {
@@ -948,7 +1012,8 @@ void build(const Options& opts)
     HashedOutput offsets(staged(stage.path, offsets_name)), edges(staged(stage.path, edges_name));
     uint32_t count = assemble(selections, lengths.size(), offsets, edges);
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    write_manifest(staged(stage.path, manifest_name), opts, lengths.size(), count, scan, pair,
+    write_manifest(staged(stage.path, manifest_name), opts, lengths.size(), count,
+                   !family_of.empty(), family_map_hash, scan, pair,
                    selected, elapsed, offsets, edges);
     publish(stage.path, opts.out);
     std::cout << "Retained " << count << " incoming edges for " << selected.targets

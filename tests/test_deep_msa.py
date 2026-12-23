@@ -286,5 +286,258 @@ def test_distance_tree_bmel_and_nj_fallback(monkeypatch):
     assert phylo_store._distance_tree(D, names) == phylo_store._neighbor_joining(D, names)
 
 
+def test_multidomain_remote_eligibility_and_extent_ranking():
+    import phylo_store
+
+    # Query 0 (L=450) vs:
+    #  1: large multi-domain remote descendant (L=1200, k=300, tm_q=0.29, lr_q=0.26) -> passes multidomain_remote
+    #  2: tiny 40-aa sub-motif fragment (L=40, k=36, tm_t=0.82, lr_t=0.55) -> passes strong, lower extent rank
+    #  3: cross-fold noise (L=1200, k=300, tm_q=0.19, lr_q=0.18) -> rejected
+    #  4: corrupt kh > k (conf > 1.0) -> rejected to match C++ builder
+    lengths = np.array([450, 1200, 40, 1200, 1200], dtype=np.uint16)
+    row = {
+        'tids': np.array([1, 2, 3, 4], dtype=np.uint32),
+        'tm_q': np.array([0.29, 0.07, 0.19, 0.45], dtype=np.float32),
+        'tm_t': np.array([0.12, 0.82, 0.08, 0.20], dtype=np.float32),
+        'lr_q': np.array([0.26, 0.30, 0.18, 0.40], dtype=np.float32),
+        'lr_t': np.array([0.20, 0.55, 0.14, 0.25], dtype=np.float32),
+        'k': np.array([300, 36, 300, 80], dtype=np.uint16),
+        'kh': np.array([240, 34, 240, 81], dtype=np.uint16),
+    }
+    edges = {tid: metrics for tid, _, _, metrics in phylo_store._eligible_deep_edges(row, 0, lengths)}
+    assert set(edges) == {1, 2}
+    assert edges[1]['rank_score'] > edges[2]['rank_score']
+
+    # Short displayed query (L=100) matching a larger host (L=299 vs L=300) must NOT receive
+    # an extent penalty, whereas a large query (L=300) matching a 100-aa fragment (k=60) MUST.
+    short_lengths = np.array([100, 299, 300], dtype=np.uint16)
+    short_row = {
+        'tids': np.array([1, 2], dtype=np.uint32),
+        'tm_q': np.array([0.50, 0.50], dtype=np.float32),
+        'tm_t': np.array([0.20, 0.20], dtype=np.float32),
+        'lr_q': np.array([0.45, 0.45], dtype=np.float32),
+        'lr_t': np.array([0.20, 0.20], dtype=np.float32),
+        'k': np.array([60, 60], dtype=np.uint16),
+        'kh': np.array([50, 50], dtype=np.uint16),
+    }
+    short_edges = {tid: m['rank_score'] for tid, _, _, m in phylo_store._eligible_deep_edges(short_row, 0, short_lengths)}
+    assert short_edges[1] == pytest.approx(short_edges[2])
+
+    # Large displayed query (L=300) vs 100-aa fragment (k=60) gets 0.6x extent scaling,
+    # whereas L=299 vs the same 100-aa fragment gets full weight (1.0x), verifying the >=300 cutoff.
+    frag_row = {
+        'tids': np.array([1], dtype=np.uint32),
+        'tm_q': np.array([0.20], dtype=np.float32),
+        'tm_t': np.array([0.50], dtype=np.float32),
+        'lr_q': np.array([0.20], dtype=np.float32),
+        'lr_t': np.array([0.45], dtype=np.float32),
+        'k': np.array([60], dtype=np.uint16),
+        'kh': np.array([50], dtype=np.uint16),
+    }
+    score_299 = next(phylo_store._eligible_deep_edges(frag_row, 0, np.array([299, 100], dtype=np.uint16)))[3]['rank_score']
+    score_300 = next(phylo_store._eligible_deep_edges(frag_row, 0, np.array([300, 100], dtype=np.uint16)))[3]['rank_score']
+    assert score_299 == pytest.approx(short_edges[2])
+    assert score_300 == pytest.approx(0.6 * score_299)
+
+
+def test_quantized_incoming_threshold_roundtrip():
+    import phylo_store
+
+    # Test exact uint8 lround(255 * T) boundaries vs one byte below for every lower gate:
+    #   rescue: tm=0.28 -> 71/255, lr=0.38 -> 97/255
+    #   multidomain: tm=0.26 -> 66/255, lr=0.28 -> 71/255 (sum=137/255=0.5373 >= 0.54-2*eps=0.5361)
+    #   multidomain sum reject: tm=66/255 (>=0.26) & lr=59/255 (>=0.23), but sum=125/255=0.4902 < 0.54-2*eps
+    #   peer: tm=0.26 -> 66/255, lr=0.28 -> 71/255
+    lengths = np.array([400, 1200, 1200, 1200, 1200, 400, 400, 1200], dtype=np.uint16)
+    row = {
+        'tids': np.array([1, 2, 3, 4, 5, 6, 7], dtype=np.uint32),
+        'tm_q': np.array([71 / 255, 70 / 255, 66 / 255, 65 / 255, 66 / 255, 65 / 255, 66 / 255], dtype=np.float32),
+        'tm_t': np.array([0.10, 0.10, 0.10, 0.10, 66 / 255, 65 / 255, 0.10], dtype=np.float32),
+        'lr_q': np.array([97 / 255, 97 / 255, 71 / 255, 71 / 255, 71 / 255, 71 / 255, 59 / 255], dtype=np.float32),
+        'lr_t': np.array([0.10, 0.10, 0.10, 0.10, 71 / 255, 71 / 255, 0.10], dtype=np.float32),
+        'k': np.array([130, 130, 260, 260, 180, 180, 260], dtype=np.uint16),
+        'kh': np.array([100, 100, 200, 200, 140, 140, 200], dtype=np.uint16),
+    }
+    strict = {tid for tid, *_ in phylo_store._eligible_deep_edges(row, 0, lengths, quantized=False)}
+    quant = {tid for tid, *_ in phylo_store._eligible_deep_edges(row, 0, lengths, quantized=True)}
+    assert strict == set()
+    assert quant == {1, 3, 5}
+    assert 7 not in quant
+
+
+def test_diverse_deep_hits_role_balance_prevents_fragment_starvation():
+    import phylo_store
+
+    hits = []
+    spans = []
+    # 20 distinct compact-domain fragment span clusters
+    for i in range(20):
+        hits.append(phylo_store._DeepHit(i + 1, 70, None, 'compact_domain', 'out',
+                                         (i * 20, i * 20 + 60), (0, 60), {'rank_score': 0.50 - i * 0.005}))
+        spans.append([(i * 20, i * 20 + 60)])
+    # 6 larger-host full-spanning relatives (all sharing the full query span)
+    for j in range(6):
+        hits.append(phylo_store._DeepHit(100 + j, 1100, None, 'larger_host', 'out',
+                                         (10, 440), (50, 1050), {'rank_score': 0.45 - j * 0.01}))
+        spans.append([(10, 440)])
+    # 4 distant-homolog full-spanning relatives
+    for j in range(4):
+        hits.append(phylo_store._DeepHit(200 + j, 480, None, 'distant_homolog', 'out',
+                                         (10, 440), (10, 470), {'rank_score': 0.46 - j * 0.01}))
+        spans.append([(10, 440)])
+
+    chosen = phylo_store._diverse_deep_hits(hits, spans, limit=18)
+    roles = [hits[i].role for i in chosen]
+    assert len(chosen) == 18
+    assert roles.count('larger_host') == 6
+    assert roles.count('distant_homolog') == 4
+    assert roles.count('compact_domain') == 8
+
+
+def test_diverse_deep_hits_same_role_incoming_and_boundary_cases():
+    import phylo_store
+
+    # 1. Same-role outgoing vs incoming competition on identical span cluster (SpCas9 vs IscB):
+    # 4 higher-ranked outgoing compact_domain hits must not starve 1 incoming compact_domain hit.
+    hits = [
+        phylo_store._DeepHit(10 + i, 500, None, 'compact_domain', 'out',
+                             (700, 1150), (0, 450), {'rank_score': 0.60 - i * 0.01})
+        for i in range(4)
+    ]
+    hits.append(phylo_store._DeepHit(99, 402, None, 'compact_domain', 'in',
+                                     (710, 1140), (0, 390), {'rank_score': 0.30}))
+    hits.append(phylo_store._DeepHit(200, 1500, None, 'distant_homolog', 'out',
+                                     (10, 1300), (10, 1300), {'rank_score': 0.45}))
+    spans = [[h.q_span] for h in hits]
+    chosen = phylo_store._diverse_deep_hits(hits, spans, limit=4)
+    chosen_ids = {hits[i].dom_id for i in chosen}
+    assert 99 in chosen_ids
+    assert 200 in chosen_ids
+
+    # 2. Small limit=4 binds full_span_cap=2 (failing if full_span_cap=8) AND verifies
+    # multi-span deferral: hits 1 & 2 saturate c0 at cap=2, so on c1's 2nd turn multi-span
+    # hit 4 ([c0, c1]) is deferred and c1-only hit 5 is selected ([1, 3, 2, 5] vs [1, 3, 2, 4]).
+    lh_hits = [
+        phylo_store._DeepHit(1, 1200, None, 'larger_host', 'out', (10, 200), (10, 200), {'rank_score': 0.55}),
+        phylo_store._DeepHit(2, 1200, None, 'larger_host', 'out', (10, 200), (10, 200), {'rank_score': 0.54}),
+        phylo_store._DeepHit(3, 1200, None, 'larger_host', 'out', (300, 490), (300, 490), {'rank_score': 0.53}),
+        phylo_store._DeepHit(4, 1200, None, 'larger_host', 'out', (10, 200), (10, 200), {'rank_score': 0.52}),
+        phylo_store._DeepHit(5, 1200, None, 'larger_host', 'out', (300, 490), (300, 490), {'rank_score': 0.40}),
+    ]
+    lh_spans = [[(10, 200)], [(10, 200)], [(300, 490)], [(10, 200), (300, 490)], [(300, 490)]]
+    lh_chosen = phylo_store._diverse_deep_hits(lh_hits, lh_spans, limit=4)
+    assert [lh_hits[i].dom_id for i in lh_chosen] == [1, 3, 2, 5]
+
+    # 3. Unknown-span (top32) hits preserve FIFO order without consuming span quota.
+    unk_hits = [
+        phylo_store._DeepHit(i, 500, None, 'distant_homolog', 'out', None, None, {'rank_score': 0.5 - i * 0.01})
+        for i in range(5)
+    ]
+    assert phylo_store._diverse_deep_hits(unk_hits, [[] for _ in unk_hits], limit=3) == [0, 1, 2]
+
+    # 4. Ineligible outgoing row must NOT relabel a valid incoming hit as "both" or starve it.
+    lengths = np.array([1368, 500, 500, 500, 500, 402], dtype=np.uint16)
+    outgoing_row = {
+        'tids': np.array([1, 2, 3, 4, 5], dtype=np.uint32),
+        'tm_q': np.array([0.20, 0.20, 0.20, 0.20, 0.05], dtype=np.float32),
+        'tm_t': np.array([0.70, 0.68, 0.66, 0.64, 0.10], dtype=np.float32),
+        'lr_q': np.array([0.20, 0.20, 0.20, 0.20, 0.05], dtype=np.float32),
+        'lr_t': np.array([0.60, 0.58, 0.56, 0.54, 0.10], dtype=np.float32),
+        'k': np.array([400, 400, 400, 400, 100], dtype=np.uint16),
+        'kh': np.array([350, 350, 350, 350, 60], dtype=np.uint16),
+        'q_start': np.array([700, 700, 700, 700, 700], dtype=np.uint16),
+        'q_end': np.array([1150, 1150, 1150, 1150, 800], dtype=np.uint16),
+        't_start': np.array([0, 0, 0, 0, 0], dtype=np.uint16),
+        't_end': np.array([400, 400, 400, 400, 100], dtype=np.uint16),
+    }
+    incoming_row = {
+        'tids': np.array([5], dtype=np.uint32),
+        'tm_q': np.array([0.11], dtype=np.float32),
+        'tm_t': np.array([74 / 255], dtype=np.float32),
+        'lr_q': np.array([0.20], dtype=np.float32),
+        'lr_t': np.array([67 / 255], dtype=np.float32),
+        'k': np.array([255], dtype=np.uint16),
+        'kh': np.array([216], dtype=np.uint16),
+        'q_start': np.array([728], dtype=np.uint16),
+        'q_end': np.array([1200], dtype=np.uint16),
+        't_start': np.array([10], dtype=np.uint16),
+        't_end': np.array([380], dtype=np.uint16),
+    }
+    store = phylo_store.PhyloStore.__new__(phylo_store.PhyloStore)
+    store._atlas = SimpleNamespace(family_id_for_protein=lambda _: None)
+    store._deep_placements = lambda *_: ()
+    state = SimpleNamespace(base=SimpleNamespace(L=lengths))
+    shards = SimpleNamespace(domain_edges=lambda _: outgoing_row)
+    inc = SimpleNamespace(incoming_edges=lambda _: incoming_row)
+    cands, _ = store._deep_candidates(0, state, shards=shards, incoming=inc)
+    hit5 = next(h for h in cands if h.dom_id == 5)
+    assert hit5.direction == 'in'
+    picked = phylo_store._diverse_deep_hits(cands, [[h.q_span] for h in cands], limit=4)
+    assert 5 in {cands[i].dom_id for i in picked}
+
+
+def test_native_builder_reservation_dedup_and_manifest(tmp_path):
+    import json
+    import struct
+    import subprocess
+
+    builder = ROOT / 'bin' / 'build_incoming_domain_edges'
+    if not builder.exists():
+        pytest.skip('native incoming domain builder unavailable')
+
+    # Synthetic 4-protein dataset: target 0 (L=1200), sources 1,2,3 (L=450)
+    # Source 1 has k=220 (qualifies for BOTH span_bin slot AND substantial k>=160 reserved slot),
+    # verifying reservation deduplication emits source 1 only once.
+    n = 4
+    lengths = np.array([1200, 450, 450, 450], dtype='<u2')
+    meta_path = tmp_path / 'meta.bin'
+    hdr = bytearray(64)
+    hdr[0:6] = b'0PDBv4'
+    struct.pack_into('<I', hdr, 8, n)
+    recs = bytearray(n * 32)
+    for i, L in enumerate(lengths):
+        struct.pack_into('<H', recs, i * 32 + 14, int(L))
+    meta_path.write_bytes(bytes(hdr) + bytes(recs))
+
+    shards_dir = tmp_path / 'shards'
+    shards_dir.mkdir()
+    np.array([1, 2, 3], dtype='<u4').tofile(shards_dir / 'shard_00.qids.u32')
+    np.array([0, 1, 2, 3], dtype='<u8').tofile(shards_dir / 'shard_00.offsets.u64')
+    np.array([0, 0, 0], dtype='<u4').tofile(shards_dir / 'shard_00.tids.u32')
+    np.array([0.46, 0.46, 0.30], dtype='<f4').tofile(shards_dir / 'shard_00.tm.f32')
+    np.array([0.16, 0.14, 0.11], dtype='<f4').tofile(shards_dir / 'shard_00.tm_t.f32')
+    np.array([0.36, 0.36, 0.28], dtype='<f4').tofile(shards_dir / 'shard_00.lddt.f32')
+    np.array([0.14, 0.12, 0.10], dtype='<f4').tofile(shards_dir / 'shard_00.lrlddt_t.f32')
+    np.array([280, 230, 290], dtype='<u2').tofile(shards_dir / 'shard_00.k.u16')
+    np.array([220, 180, 230], dtype='<u2').tofile(shards_dir / 'shard_00.kh.u16')
+    np.array([10, 10, 10], dtype='<u2').tofile(shards_dir / 'shard_00.q_start.u16')
+    np.array([289, 239, 299], dtype='<u2').tofile(shards_dir / 'shard_00.q_end.u16')
+    np.array([100, 110, 800], dtype='<u2').tofile(shards_dir / 'shard_00.t_start.u16')
+    np.array([379, 339, 1089], dtype='<u2').tofile(shards_dir / 'shard_00.t_end.u16')
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    subprocess.run([
+        str(builder), '--shards', str(shards_dir), '--meta', str(meta_path),
+        '--out', str(out_dir), '--max-shards', '1', '--threads', '1', '--top-k', '4',
+    ], check=True)
+    manifest = json.loads((out_dir / 'incoming_domain.json').read_text())
+    assert manifest['n_edges'] == 3
+    assert manifest['selection']['max_shards'] == 1
+    assert manifest['selection']['unplaced_bucket_cap'] == 6
+    assert manifest['selection']['unplaced_tiny_cap'] == 2
+    assert manifest['selection']['family_map_used'] is False
+    assert manifest['stats']['eligible_by_class_overlapping'] is True
+
+    import phylo_store
+    store = phylo_store.IncomingDomainStore(out_dir, n)
+    try:
+        edges = store.incoming_edges(0)
+        assert edges is not None
+        assert len(edges['tids']) == len(set(edges['tids'].tolist())) == 3
+    finally:
+        store.close()
+
+
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
