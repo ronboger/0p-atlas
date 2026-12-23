@@ -273,7 +273,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (q!==ctx || ctx.rendered || !ctx.ca || sceneError) return;
     try {
       scene ||= createAtlasRibbon(stage,trace);
-      scene.query(points(ctx.ca)); ctx.rendered=true;
+      scene.query(points(ctx.ca),ctx.ca.breaks); ctx.rendered=true;
     } catch (err) { console.error(err); sceneError=true; }
     message();
   }
@@ -714,7 +714,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       if (isPlaceholderSeq(ca.seq) && !isPlaceholderSeq(fit.j.a.seq)) ca.seq = fit.j.a.seq;
       ctx.fit=fit;
       ctx.windowShown=null;
-      scene?.overlay(points(fit.j.b,fit.j.query_frame),fit.a,fit.b);
+      scene?.overlay(points(fit.j.b,fit.j.query_frame),fit.a,fit.b,fit.j.b.breaks);
       $('pair-loading').hidden=true;
       $('pair-evidence').hidden=false;
       renderPair(fit);
@@ -773,6 +773,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       ...(q.projected ? [] : [['Sequence identity · aligned pairs', f(100*j.seq_identity,1)+'%']])
     ];
     $('fit-metrics').innerHTML=rows.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('');
+    if (scene) $('fit-note').textContent+=' Helices and strands are estimated from the Cα trace.';
     if (q.domain) $('fit-note').textContent+=' The selected region filters the proteins. Every aligned pair contributes to the fit, including pairs outside the region.';
     if (q.projected || q.interval) $('fit-note').textContent+=' With no selected range, the window includes up to 15 query residues on each side. Counts use the displayed Cα distances in the same fit. Focusing hides residues outside the window.';
     $('chain-a').disabled=$('chain-b').disabled=sceneError;

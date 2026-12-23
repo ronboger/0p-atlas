@@ -1,6 +1,158 @@
-/* Small Cα ribbon renderer. Width follows local curvature, not assigned secondary structure.
- * A single WebGL context follows the selected protein between map and comparison. */
+/* Backbone cartoons. Preserve the input Cα coordinates and residue numbers for
+ * distance, fitting and picking. Smoothing affects the drawn surface only. */
 'use strict';
+
+function atlasCartoon(pts, breaks, assigned) {
+  const n=pts.length, cuts=new Set(breaks);
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+  const unit=a=>{const r=Math.sqrt(dot(a,a))||1; return [a[0]/r,a[1]/r,a[2]/r];};
+  const mix=(a,b,t)=>a.map((x,k)=>x+(b[k]-x)*t);
+  const same=(a,b)=>dot(a,b)<0?a.map(x=>-x):a;
+  const d2=(i,j)=>{
+    const a=pts[i],b=pts[j];
+    return (a[0]-b[0])**2+(a[1]-b[1])**2+(a[2]-b[2])**2;
+  };
+  const inside=(d,a,b)=>d>=a*a && d<=b*b;
+  const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+  for (let i=1;i<n;i++) if (!inside(d2(i,i-1),2.5,4.5)) cuts.add(i);
+  const starts=[0], runs=[];
+  for (let i=1;i<n;i++) if (cuts.has(i)) starts.push(i);
+  starts.push(n);
+  for (let k=1;k<starts.length;k++) runs.push([starts[k-1],starts[k]-1]);
+
+  // Same distance windows as tools/annotate_atlas_continents.py:ss_from_ca.
+  // Cα-only records cannot provide a hydrogen-bond assignment.
+  function estimate() {
+    const ss=Array(n).fill('C');
+    for (const [lo,hi] of runs) {
+      if (hi-lo<4) continue;
+      for (let i=lo;i+3<=hi;i++)
+        if (inside(d2(i,i+2),6,7.2) && inside(d2(i,i+3),9,10.8)) ss.fill('E',i,i+4);
+      for (let i=lo;i+4<=hi;i++)
+        if (inside(d2(i,i+3),4.5,5.8) && inside(d2(i,i+4),5.5,6.8)) ss.fill('H',i,i+5);
+    }
+    for (let i=0;i<n;i++) if (ss[i]==='E') {
+      let paired=false;
+      for (let j=0;j<n;j++) if (Math.abs(i-j)>=4 && d2(i,j)<=5.5*5.5) {paired=true; break;}
+      if (!paired) ss[i]='C';
+    }
+    for (const [lo,hi] of runs) for (let i=lo,j;i<=hi;i=j) {
+      for (j=i+1;j<=hi && ss[i]===ss[j];j++) {}
+      if (j-i<(ss[i]==='H'?5:3)) ss.fill('C',i,j);
+      // A five-Cα window includes both flanking residues. Move each end in
+      // one step except at a chain break or terminus, where evidence ends.
+      if (ss[i]==='H') {
+        if (i>lo) ss[i]='C';
+        if (j<=hi) ss[j-1]='C';
+      }
+    }
+    return ss.join('');
+  }
+  const known=typeof assigned==='string' && assigned.length===n && /^[HEC]+$/.test(assigned);
+  const ss=known?assigned:estimate();
+  const steps=n>1600?4:6, sides=12, rings=(n-1)*steps+1;
+  const vertices=new Float32Array(rings*sides*7);
+  const indices=new Uint32Array((n-runs.length)*steps*sides*6);
+  let count=0;
+  // Rounded rectangle profiles give sheets and helices a broad face and a
+  // softly bevelled edge. The turns have a circular section.
+  const profiles=[1,.56].map(power=>Array.from({length:sides},(_,j)=>{
+    const a=2*Math.PI*j/sides, c=Math.cos(a), s=Math.sin(a);
+    const raise=(v,e)=>Math.sign(v)*Math.abs(v)**e;
+    return [raise(c,power),raise(s,power),raise(c,2-power),raise(s,2-power)];
+  }));
+  const centers=pts.slice(), axes=[], slopes=[], arrows=new Map();
+  for (const [lo,hi] of runs) {
+    // No spline, derivative, normal or triangle may cross missing residues.
+    const at=(i)=>pts[clamp(i,lo,hi)];
+    for (let i=lo;i<=hi;i++) {
+      const a=at(i-1), b=pts[i], c=at(i+1);
+      const bend=sub(mix(a,c,.5),b);
+      // The binormal points along the helix or across a pleated strand.
+      axes[i]=unit(cross(sub(c,a),bend));
+      if (ss[i]==='E' && i>lo && i<hi) centers[i]=mix(b,mix(a,c,.5),.48);
+    }
+    for (let i=lo,j;i<=hi;i=j) {
+      for (j=i+1;j<=hi && ss[i]===ss[j];j++) {}
+      if (ss[i]==='C') continue;
+      if (ss[i]==='E' && j-i>=2)
+        for (let k=Math.max(i,j-3);k<j;k++) arrows.set(k,j-1);
+      // Align alternating pleats and smooth the helix axis within each element.
+      const raw=axes.slice(i,j);
+      for (let k=0;k<raw.length;k++) {
+        const sum=[0,0,0];
+        for (let r=Math.max(0,k-2);r<=Math.min(raw.length-1,k+2);r++) {
+          const p=same(raw[r],sum);
+          for (let a=0;a<3;a++) sum[a]+=p[a]*(3-Math.abs(k-r));
+        }
+        axes[i+k]=unit(sum);
+      }
+    }
+    for (let i=lo;i<=hi;i++) {
+      const left=centers[Math.max(lo,i-1)], right=centers[Math.min(hi,i+1)];
+      let slope=sub(right,left);
+      if (i!==lo && i!==hi) slope=slope.map(x=>x*.5);
+      if (ss[i]==='H' && i>lo && i<hi && ss[i-1]==='H' && ss[i+1]==='H') {
+        const axial=dot(slope,axes[i]);
+        slope=slope.map((x,l)=>x+.48*(x-axial*axes[i][l]));
+      }
+      slopes[i]=slope;
+      if (i!==lo) axes[i]=same(axes[i],axes[i-1]);
+    }
+    let last=null;
+    for (let k=lo*steps;k<=hi*steps;k++) {
+      const x=k/steps, i=Math.floor(x), j=Math.min(hi,i+1), t=x-i;
+      const a=centers[i], b=centers[j], center=[], tangent=[];
+      for (let l=0;l<3;l++) {
+        const p=slopes[i][l], q=3*(b[l]-a[l])-2*p-slopes[j][l], r=2*(a[l]-b[l])+p+slopes[j][l];
+        center.push(a[l]+t*(p+t*(q+t*r)));
+        tangent.push(p+t*(2*q+3*t*r));
+      }
+      const dir=dot(tangent,tangent)>1e-8 ? unit(tangent) : [0,0,1];
+      let axis=mix(axes[i],axes[j],t);
+      if (ss[i]==='C' && ss[j]==='C' && last) axis=last;
+      let v=cross(dir,axis);
+      if (dot(v,v)<.001) v=cross(dir,Math.abs(dir[0])<.8?[1,0,0]:[0,1,0]);
+      v=unit(v);
+      let u=unit(cross(v,dir));
+      if (last && dot(u,last)<0) {u=u.map(x=>-x); v=v.map(x=>-x);}
+      last=u;
+      const blend=t*t*(3-2*t);
+      const size=s=>s==='H'?1.85:s==='E'?1.54:.35;
+      let w=size(ss[i])*(1-blend)+size(ss[j])*blend;
+      let h=.35;
+      const end=arrows.get(i);
+      if (end!==undefined) {
+        const remaining=end-x;
+        // A directional arrow points toward the C terminus of each strand.
+        if (remaining>=1 && remaining<1.2) w=1.54+(1.2-remaining)*5.4;
+        if (remaining<1) {
+          w=.10+2.52*Math.max(0,remaining)+.25*Math.min(1,Math.max(0,-remaining)*2);
+          h=Math.min(.35,w);
+          if (remaining<-.5 && ss[j]!=='C') w+=2*(-remaining-.5)*(size(ss[j])-.35);
+        }
+      }
+      const profile=profiles[Number(w>.5)];
+      let ptr=k*sides*7;
+      for (let z=0;z<sides;z++) {
+        const [c,s,nc,ns]=profile[z];
+        for (let l=0;l<3;l++) vertices[ptr++]=center[l]+w*c*u[l]+h*s*v[l];
+        const nx=nc/w, ny=ns/h, inv=1/Math.sqrt(nx*nx+ny*ny);
+        for (let l=0;l<3;l++) vertices[ptr++]=(nx*u[l]+ny*v[l])*inv;
+        vertices[ptr++]=x;
+        if (k>lo*steps) {
+          const m=k*sides+z, l=k*sides+(z+1)%sides;
+          indices[count++]=m-sides; indices[count++]=l-sides; indices[count++]=m;
+          indices[count++]=l-sides; indices[count++]=l; indices[count++]=m;
+        }
+      }
+    }
+  }
+  return {vertices,indices,count,steps,sides,rings,ss,known};
+}
+
 function createAtlasRibbon(stage, trace) {
   const canvas = stage.querySelector('canvas');
   const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, powerPreference: 'low-power' });
@@ -83,50 +235,16 @@ function createAtlasRibbon(stage, trace) {
   const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
   const minus = (a,b) => a.map((v,i) => v-b[i]);
   const eye = () => [[1,0,0], [0,1,0], [0,0,1]];
-  const at = (v,i) => v[Math.max(0, Math.min(v.length-1, i))];
-  function mesh(pts, target) {
-    const n = pts.length, sides = 10, steps = n > 1400 ? 3 : 5;
-    const rings = (n-1)*steps + 1;
-    const vertices = new Float32Array(rings*sides*7);
-    const indices = new Uint32Array((rings-1)*sides*6);
-    const axes = [], widths = [], gaps = new Set();
-    const angles = Array.from({length:sides}, (_,i) => [Math.cos(2*Math.PI*i/sides),Math.sin(2*Math.PI*i/sides)]);
-    let prev = [1,0,0], ptr = 0, count = 0;
-    for (let i=0; i<n; i++) {
-      const d = minus(at(pts,i+2),at(pts,i-2)), span = Math.sqrt(dot(d,d));
-      let axis = unit(pts[i].map((x,j) => at(pts,i-1)[j] + at(pts,i+1)[j] - 2*x));
-      if (!i || i===n-1 || dot(axis,axis)<.01) axis=prev;
-      if (dot(prev,axis)<0) axis=axis.map(v => -v);
-      axes.push(axis); prev=axis;
-      widths.push(target ? .78 : span>4.6 && span<7.2 ? 1.48 : span>11.5 ? 1.09 : .60);
-      if (i && Math.hypot(...minus(pts[i],pts[i-1])) > 5.1) gaps.add(i);
-    }
-    for (let k=0; k<rings; k++) {
-      const i=Math.min(n-2,Math.floor(k/steps)), t=k/steps-i;
-      const a=at(pts,i-1), b=pts[i], c=pts[i+1], d=at(pts,i+2);
-      const center=[], tangent=[];
-      for (let j=0;j<3;j++) {
-        const p=c[j]-a[j], q=2*a[j]-5*b[j]+4*c[j]-d[j], r=3*(b[j]-c[j])+d[j]-a[j];
-        center.push(b[j]+.5*t*(p+t*(q+t*r)));
-        tangent.push(p+2*t*q+3*t*t*r);
-      }
-      const axis=axes[i].map((v,j) => v*(1-t)+axes[i+1][j]*t);
-      let v=unit(cross(tangent,axis));
-      if (dot(v,v)<.01) v=unit(cross(tangent,[0,1,1]));
-      const u=unit(cross(v,tangent));
-      const w=widths[i]*(1-t)+widths[i+1]*t, h=target ? .39 : .32;
-      for (let j=0;j<sides;j++) {
-        const [co,si] = angles[j];
-        for (let l=0;l<3;l++) vertices[ptr++]=center[l]+w*co*u[l]+h*si*v[l];
-        const normal = unit(u.map((x,l) => h*co*x+w*si*v[l]));
-        for (const x of normal) vertices[ptr++]=x;
-        vertices[ptr++]=k/steps;
-        if (k && !gaps.has(Math.ceil(k/steps))) {
-          const m=k*sides+j, l=k*sides+(j+1)%sides;
-          indices.set([m-sides,l-sides,m,l-sides,l,m],count); count+=6;
-        }
-      }
-    }
+  function describe() {
+    const names=chains.map((m,i)=>m && visible[i] ? m.source : '').filter(Boolean);
+    const detail=names.length===2 && names[0]!==names[1] ? 'Query · '+names[0]+' / Match · '+names[1] : names[0];
+    canvas.dataset.secondary=names.join('|');
+    if (detail) canvas.setAttribute('aria-description','Secondary structure · '+detail);
+    else canvas.removeAttribute('aria-description');
+  }
+  function mesh(pts, breaks, assignment) {
+    const {rings,sides,steps,vertices,indices,count,known}=atlasCartoon(pts,breaks,assignment?.states);
+    const source=known ? assignment.source || 'Supplied' : 'Estimated from Cα coordinates';
     const vao=gl.createVertexArray(), pos=gl.createBuffer(), id=gl.createBuffer(), tint=gl.createBuffer();
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER,pos); gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
@@ -137,7 +255,7 @@ function createAtlasRibbon(stage, trace) {
     gl.bindBuffer(gl.ARRAY_BUFFER,tint);
     gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3,1,gl.UNSIGNED_BYTE,true,0,0);
     gl.bindVertexArray(null);
-    return {pts, vao, count, tint(mates, mask) {
+    return {pts, breaks, assignment, vao, count, source, tint(mates, mask) {
       const a=new Uint8Array(rings*sides);
       if (!mates && !mask) a.fill(255);
       else for (let k=0;k<rings;k++) {
@@ -250,7 +368,7 @@ function createAtlasRibbon(stage, trace) {
   canvas.addEventListener('webglcontextrestored', () => {
     try {
       initGL();
-      chains = chains.map((m, k) => m ? mesh(m.pts, k > 0) : null);
+      chains = chains.map(m => m ? mesh(m.pts, m.breaks, m.assignment) : null);
       chains.forEach((m, k) => m?.tint(pairing?.[k], masks?.[k]));
       resize(); requestDraw();
     } catch (err) { console.error('Ribbon WebGL restore failed:', err); }
@@ -310,20 +428,20 @@ function createAtlasRibbon(stage, trace) {
   };
   return {
     focus,
-    query(pts) {
+    query(pts, breaks, assignment) {
       fullPose=masks=pairing=null;
       stopPick(); for (const m of chains) m?.dispose();
-      chains=[pts ? mesh(pts,false) : null,null]; visible=[true,true]; sites=[-1,-1];
-      chains[0]?.tint(null); resize(); if (pts) reset(false); else requestDraw();
+      chains=[pts ? mesh(pts,breaks,assignment) : null,null]; visible=[true,true]; sites=[-1,-1];
+      describe(); chains[0]?.tint(null); resize(); if (pts) reset(false); else requestDraw();
     },
-    overlay(pts, a, b) {
+    overlay(pts, a, b, breaks, assignment) {
       if (masks) focus(null);
       pairing=pts ? [a,b] : null;
-      stopPick(); chains[1]?.dispose(); chains[1]=pts ? mesh(pts,true) : null;
-      chains[0]?.tint(a); chains[1]?.tint(b); sites=[-1,-1]; if (zoom===1) pose(); requestDraw();
+      stopPick(); chains[1]?.dispose(); chains[1]=pts ? mesh(pts,breaks,assignment) : null;
+      describe(); chains[0]?.tint(a); chains[1]?.tint(b); sites=[-1,-1]; if (zoom===1) pose(); requestDraw();
     },
     point(i,j) { sites=[i,j]; marks(); },
-    show(a,b) { visible=[a,b]; requestDraw(); },
+    show(a,b) { visible=[a,b]; describe(); requestDraw(); },
     reset, resize,
   };
 }
