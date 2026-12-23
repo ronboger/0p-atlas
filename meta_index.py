@@ -81,8 +81,9 @@ COMMUNITY_ANNOTATIONS = Path(
 )
 
 # Authority breaks ties between equally specific titles.
-SOURCE_RANK = {"curated": 7, "uniprot": 6, "community": 6, "pgap": 5, "interpro": 4, "uniprot_search": 4,
-               "pdb": 3, "scan": 3, "annotation": 2, "profile": 2}
+SOURCE_RANK = {"curated": 7, "uniprot": 6, "community": 6, "pgap": 5, "uniprot_search": 4,
+               "pdb": 3, "scan": 3, "pgap_family": 3, "interpro": 3, "interpro_domain": 2,
+               "annotation": 2, "profile": 2}
 _ACC_RE = re.compile(r"^[A-Z0-9]{6,10}$")
 _AF_ID_RE = re.compile(r"^AF-(.+?)-F\d+(?:-model_v\d+)?$", re.I)
 
@@ -350,16 +351,21 @@ _PLACEHOLDER = re.compile(
     r"|(?:protein )?(?:duf|upf)[ -]?\d+(?: protein)?)",
 )
 _DOMAIN = re.compile(
-    r"(?:(?:.*\b)?(?:domain(?:[ -]containing)?|repeat(?:[ -]containing)?|family|motif|zinc[ -]finger)"
-    r"(?: protein)?|uncharacteri[sz]ed (?:domain|repeat|motif)(?: protein)?)",
+    r"(?:(?:.*\b)?(?:domain(?:[ -]containing)?|repeat(?:[ -]containing)?|motif|zinc[ -]finger)"
+    r"(?: protein)?|uncharacteri[sz]ed (?:domain|repeat|motif|family)(?: protein)?|"
+    r"(?:[a-z0-9\-]+ )?family protein)",
 )
 _BROAD_CLASS = (
     r"endonuclease|exonuclease|nuclease|ribonuclease|transposase|hydrolase|transferase|kinase|"
     r"peptidase|protease|oxidoreductase|methyltransferase|atpase|gtpase|helicase|ligase|"
-    r"isomerase|lyase|phosphatase|transporter|receptor|transcriptional regulator|membrane protein|secreted protein|"
+    r"isomerase|lyase|phosphatase|phosphoesterase|esterase|reductase|dehydrogenase|synthase|synthetase|"
+    r"transporter|receptor|transcriptional regulator|membrane protein|secreted protein|"
     r"binding protein|transport protein|regulatory protein|protein|enzyme"
 )
-_BARE_CLASS = re.compile(rf"(?:(?:hnh|ruvc|serine|cysteine|metallo|type [ivx]+) )?(?:{_BROAD_CLASS})")
+_BARE_CLASS = re.compile(
+    rf"(?:(?:hnh|ruvc|ab|sdr|serine|cysteine|metallo|type [ivx]+|[a-z0-9]+ family) )?(?:{_BROAD_CLASS})|"
+    rf"[a-z]+(?:ase|ases)"
+)
 _QUALIFIED_CLASS = re.compile(rf".+(?:-associated|-dependent|-guided|-specific) (?:{_BROAD_CLASS})")
 
 
@@ -374,7 +380,7 @@ def title_specificity(title: str | None) -> int:
         return 20
     if _BARE_CLASS.fullmatch(name):
         return 40
-    if re.search(r"\b(?:like|homolog(?:ue)?|family element)\b", name):
+    if re.search(r"\b(?:like|homolog(?:ue)?|family element|family protein)\b|\bfamily$", name):
         return 60
     if name != raw.lower():
         return 50 if len(name.split()) <= 3 else 60
@@ -385,13 +391,27 @@ def title_specificity(title: str | None) -> int:
 
 def choose_best_title(current_title: str | None, current_source: str | None,
                       new_title: str | None, new_source: str | None) -> tuple[str, str]:
-    """Prefer informative titles and use source authority only to break ties."""
+    """Prefer informative titles and use source authority (and length on same-source ties) to break ties."""
     old_score, new_score = title_specificity(current_title), title_specificity(new_title)
-    new_rank = SOURCE_RANK.get(new_source, 1)
-    if new_title and (not current_title or
-                      (new_score > old_score and new_source in SOURCE_RANK) or
-                      (new_score == old_score and new_rank >= SOURCE_RANK.get(current_source, 1))):
+    old_rank, new_rank = SOURCE_RANK.get(current_source, 1), SOURCE_RANK.get(new_source, 1)
+    if not new_title:
+        return current_title or "", current_source or ""
+    # A bare domain signature should only upgrade uncharacterized / domain-containing titles.
+    if new_source == "interpro_domain" and current_title and old_score > 20:
+        return current_title, current_source or ""
+    if not current_title or (new_score > old_score and new_source in SOURCE_RANK):
         return new_title, new_source or ""
+    if new_score == old_score:
+        if new_rank > old_rank:
+            return new_title, new_source or ""
+        if new_rank == old_rank:
+            # Keep an already-specific protein title over a broad family/InterPro label on score ties.
+            if current_source in ("scan", "pdb") and new_source in ("interpro", "pgap_family"):
+                return current_title, current_source
+            if new_source != current_source or (len(new_title.split()), len(new_title)) >= (
+                len(current_title.split()), len(current_title)
+            ):
+                return new_title, new_source or ""
     return current_title or "", current_source or ""
 
 
@@ -1116,6 +1136,9 @@ class MetaIndex:
                 for prop in xref.get("properties") or []:
                     if prop.get("key") in ("EntryName", "Description") and prop.get("value"):
                         name = " ".join(prop["value"].replace("_", " ").split())
+                        if name and name[0].islower() and (len(name) == 1 or not (name[1].isupper() or name[1].isdigit())):
+                            if not name.startswith(("dsRNA", "ssDNA", "ssRNA", "dsDNA")):
+                                name = name[0].upper() + name[1:]
                         candidates.append((name, source))
 
         title, source = "", ""

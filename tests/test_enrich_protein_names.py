@@ -131,7 +131,7 @@ def test_family_depth_then_span_with_interleaved_hits(run_enrichment):
     assert rows["D6XY15"]["gene"] == ""
     assert rows["D6XY15"]["aliases"].count("IPR000003") == 1
     assert rows["U2UMQ6"]["title"] == "Specific domain"
-    assert rows["U2UMQ6"]["source"] == "interpro"
+    assert rows["U2UMQ6"]["source"] == "interpro_domain"
     assert receipt["by_rank_tier"] == {"4": 1, "6": 1}
     assert receipt["n_ipr_matched"] == 2
 
@@ -199,9 +199,9 @@ def test_pgap_ranks_and_versioned_source_identifier(run_enrichment):
     assert [(row["title"], row["gene"], row["source"]) for row in rows.values()] == [
         ("Specific exception", "abc", "pgap"),
         ("Specific equivalog", "ghi", "pgap"),
-        ("Specific subfamily", "jkl", "pgap"),
+        ("Specific subfamily", "jkl", "pgap_family"),
         ("Curated InterPro family", "", "interpro"),
-        ("Specific superfamily", "", "pgap"),
+        ("Specific superfamily", "", "pgap_family"),
     ]
     assert "Informative excluded name" in rows["X00003"]["aliases"]
     assert "mno" in rows["X00004"]["aliases"].split(" | ")

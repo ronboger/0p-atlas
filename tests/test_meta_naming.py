@@ -78,6 +78,22 @@ def test_specific_title_wins_in_both_directions(title, source, generic):
 def test_authority_breaks_title_score_ties():
     assert meta.choose_best_title(ISCB, "curated", CAS9, "uniprot") == (ISCB, "curated")
     assert meta.choose_best_title(ISCB, "community", CAS9, "uniprot") == (CAS9, "uniprot")
+    assert meta.choose_best_title(ISCB, "pgap", "Guided IscB", "pgap") == (ISCB, "pgap")
+    assert meta.choose_best_title("3-oxoacyl-[acyl-carrier-protein] reductase", "scan",
+                                  "SDR family oxidoreductase", "pgap_family") == (
+        "3-oxoacyl-[acyl-carrier-protein] reductase", "scan")
+    assert meta.choose_best_title("Glucose-inducible SAM-dependent methyltransferase Rrg1", "scan",
+                                  "Lysine methyltransferase", "interpro") == (
+        "Glucose-inducible SAM-dependent methyltransferase Rrg1", "scan")
+    assert meta.choose_best_title("Target of nesh-SH3-like", "scan", "Fibronectin type III", "interpro_domain") == (
+        "Target of nesh-SH3-like", "scan")
+    assert meta.choose_best_title("Prolyl oligopeptidase family protein", "scan", "AB hydrolase", "interpro_domain") == (
+        "Prolyl oligopeptidase family protein", "scan")
+    assert meta.choose_best_title("Plexin-B1", "scan", "Plexin family", "interpro") == ("Plexin-B1", "scan")
+    assert meta.choose_best_title("Ets2 repressor factor like 3", "scan", "ETS family", "interpro") == (
+        "Ets2 repressor factor like 3", "scan")
+    assert meta.choose_best_title("Uncharacterized protein", "scan", "Fibronectin type III", "interpro_domain") == (
+        "Fibronectin type III", "interpro_domain")
     assert meta.choose_best_title("Kinase", "scan", ISCB, "unknown-source") == ("Kinase", "scan")
     assert meta._split_primary_and_aliases("Poly(ethylene terephthalate) hydrolase (PETase) (Other (long) name)") == (
         "Poly(ethylene terephthalate) hydrolase", ["PETase", "Other (long) name"])

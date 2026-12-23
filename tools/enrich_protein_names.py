@@ -295,9 +295,11 @@ def choose_names(ipr_spans, pgap_quality, member_ids):
     if ipr_hits and ipr_hits[0].rank < rank:
         entry = ipr_hits[0]
         title, rank = entry.name, entry.rank
+        source = "interpro" if rank == 4 else "interpro_domain"
     if pgap_hits and pgap_hits[0].rank < rank:
         entry = pgap_hits[0]
-        title, source, rank = entry.title, "pgap", entry.rank
+        title, rank = entry.title, entry.rank
+        source = "pgap" if rank <= 2 else "pgap_family"
         if rank <= 3 and entry.symbols:
             gene = entry.symbols[0]
 

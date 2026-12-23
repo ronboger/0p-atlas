@@ -117,17 +117,35 @@ def _search_name(name):
     return " ".join(re.sub(r"[_-]+", " ", name or "").casefold().split())
 
 
+_CRYPTIC_CODE_RE = re.compile(
+    r"^(?:(?:duf|upf)\d+[a-z]?|[a-z][a-z0-9]{1,8} [nc](?: \d+)?|zf [a-z0-9]+|"
+    r"[a-z]{2,4} (?:ribbon|finger|box|motif|repeat|fold|dom|domain))$",
+    re.I,
+)
+_GENERIC_QUAL_RE = re.compile(r"\b(?:domain containing|repeat containing|unknown function|uncharacteri[sz]ed|hypothetical)\b", re.I)
+_BARE_CLASS_RE = re.compile(
+    r"^(?:(?:putative|probable|predicted)\s+)*"
+    r"(?:(?:hnh|ruvc|serine|cysteine|metallo|type [ivx]+)\s+)?"
+    r"(?:endonuclease|exonuclease|nuclease|ribonuclease|transposase|hydrolase|transferase|"
+    r"kinase|peptidase|protease|oxidoreductase|methyltransferase|atpase|gtpase|helicase|"
+    r"ligase|isomerase|lyase|phosphatase|transporter|receptor|protein|enzyme)$",
+    re.I,
+)
+
+
 def _name_specificity(name):
     if not name or not name.strip():
         return 0
     text = _search_name(name)
-    if (not _informative_title(text) or text.startswith(("domain containing protein", "protein of unknown function"))):
+    if not _informative_title(text) or text.startswith(("domain containing protein", "protein of unknown function")):
         return 0
-    if re.match(r"^(duf|upf)\d+\b", text):
+    if _GENERIC_QUAL_RE.search(text) or _CRYPTIC_CODE_RE.match(text):
         return 1
     words = text.split()
-    if (len(words) == 1 or re.match(r"^(rrxrr|hnh|aaa|tpr|tnpb c|zn ribbon|dde tnp|zf c2h2)\b", text)):
+    if len(words) == 1:
         return 1
+    if _BARE_CLASS_RE.fullmatch(text):
+        return 2
     return 2 if len(words) <= 2 else 3
 
 

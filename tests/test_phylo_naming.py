@@ -28,9 +28,15 @@ def store(p):
     return s
 
 
-@pytest.mark.parametrize('pfam', ['DUF1234', 'RRXRR', 'HNH'])
+@pytest.mark.parametrize('pfam', ['DUF1234', 'RRXRR', 'HNH', 'TnpB_C'])
 def test_annotation_prefers_pgap(pfam):
     assert profile(pfam, 'guided_IscB').annotation_name == 'guided IscB'
+    assert profile(pfam, 'IS200_TnpB').annotation_name == 'IS200 TnpB'
+
+
+def test_domain_containing_loses_to_specific_title():
+    s = store(profile('Kinase domain-containing protein'))
+    assert s._display_name('1', 'RNA-guided endonuclease IscB') == 'RNA-guided endonuclease IscB'
 
 
 def test_annotation_preserves_specific_pfam_and_kinase():
