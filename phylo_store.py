@@ -1455,7 +1455,7 @@ class PhyloStore:
         tracks, logo, sequences, mappings = self._neighborhood_msa(ids, members, newick)
         aligned = [
             {**{key: members[i][key] for key in ("uniprot", "title", "organism", "superkingdom_name")},
-             "is_query": i == 0, "tm_q": tm_q[i], "seq": sequences[i], "L": members[i]["L"],
+             "is_query": i == 0, "tm_q": tm_q[i], "seq": sequences[i], "L": int(members[i]["L"]),
              **({"target_index": mappings[i].tolist()} if i else {})}
             for i in order
         ]

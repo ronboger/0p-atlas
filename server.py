@@ -1032,13 +1032,15 @@ class _CachedJsonResponse:
 
 
 _json_cache = _CachedJsonResponse()
+_superpose_cache = _CachedJsonResponse(max_bytes=32 << 20)
+_superpose_fixed_cache = _CachedJsonResponse(max_bytes=16 << 20)
 
 
-def _json_cached_response(request: Request, raw_bytes: bytes, gz_bytes: bytes) -> Response:
+def _json_cached_response(request: Request, raw_bytes: bytes, gz_bytes: bytes, *, allow_304: bool = True) -> Response:
     accepts_gzip = "gzip" in parse_accept_encoding(request.headers.get("accept-encoding"))
     etag = hashlib.sha1(raw_bytes).hexdigest()[:16]
     headers = {"Vary": "Accept-Encoding", "ETag": f'W/"{etag}"'}
-    if _etag_matches(request, etag):
+    if allow_304 and _etag_matches(request, etag):
         return Response(status_code=304, headers=headers)
     headers["Content-Encoding"] = "gzip" if accepts_gzip else "identity"
     return Response(content=gz_bytes if accepts_gzip else raw_bytes, media_type="application/json", headers=headers)
@@ -2003,7 +2005,8 @@ from contextlib import asynccontextmanager
 async def _lifespan(app):
     app.state.phylo_request_limiter = CapacityLimiter(6)
     app.state.phylo_build_sem = threading.Semaphore(6)
-    app.state.superpose_build_sem = threading.Semaphore(2)
+    app.state.superpose_request_limiter = CapacityLimiter(2)
+    app.state.superpose_fixed_limiter = CapacityLimiter(4)
     app.state.search_request_limiter = CapacityLimiter(2)
     _startup()
     yield
@@ -2853,11 +2856,16 @@ def ca_trace(uniprot: str, exact: bool = False):
 @app.get("/api/superpose/{u1}/{u2}")
 async def superpose_ep(request: Request, u1: str, u2: str, exact: bool = False):
     a1, a2 = safe_acc(u1), safe_acc(u2)
-    key = ("superpose", a1, a2, bool(exact))
-    bodies = _json_cache.get(key)
+    sig = STATE.content_sig if STATE is not None else None
+    if sig is None:
+        return await to_thread.run_sync(superpose, a1, a2, exact)
+    key = ("superpose", sig, a1, a2, bool(exact))
+    bodies = _superpose_cache.get(key)
     if bodies is None:
-        sem = getattr(request.app.state, "superpose_build_sem", None)
-        bodies = await to_thread.run_sync(_json_cache.get_or_build, key, lambda: superpose(a1, a2, exact), sem)
+        limiter = getattr(request.app.state, "superpose_request_limiter", None)
+        bodies = await to_thread.run_sync(
+            _superpose_cache.get_or_build, key, lambda: superpose(a1, a2, exact), limiter=limiter
+        )
     return _json_cached_response(request, *bodies)
 
 
@@ -2923,7 +2931,26 @@ async def superpose_fixed(request: Request, u1: str, u2: str):
         or type(target_length) is not int
     ):
         raise HTTPException(422, "Invalid alignment payload")
-    return await to_thread.run_sync(_compute_superpose_fixed, u1, u2, target_index, target_length)
+    a1, a2 = safe_acc(u1), safe_acc(u2)
+    limiter = getattr(request.app.state, "superpose_fixed_limiter", None)
+    sig = STATE.content_sig if STATE is not None else None
+    if sig is None:
+        return await to_thread.run_sync(
+            _compute_superpose_fixed, a1, a2, target_index, target_length, limiter=limiter
+        )
+    digest = hashlib.sha256(
+        f"{target_length}:".encode("ascii") + ",".join(map(str, target_index)).encode("ascii")
+    ).digest()
+    key = ("superpose_fixed", sig, a1, a2, digest)
+    bodies = _superpose_fixed_cache.get(key)
+    if bodies is None:
+        bodies = await to_thread.run_sync(
+            _superpose_fixed_cache.get_or_build,
+            key,
+            lambda: _compute_superpose_fixed(a1, a2, target_index, target_length),
+            limiter=limiter,
+        )
+    return _json_cached_response(request, *bodies, allow_304=False)
 
 
 def conf_progress() -> str | None:
@@ -3198,7 +3225,7 @@ class AtlasStatic(StaticFiles):
     async def get_response(self, path, scope):
         resp = await super().get_response(path, scope)
         request_headers = Headers(scope=scope)
-        if resp.status_code == 200 and path in ("app.js", "style.css") and "range" not in request_headers:
+        if resp.status_code == 200 and path.endswith((".js", ".css")) and "range" not in request_headers:
             accepted = parse_accept_encoding(request_headers.get("accept-encoding"))
             encoding = "br" if "br" in accepted and brotli is not None else "gzip" if "gzip" in accepted else None
             if encoding:

@@ -393,8 +393,8 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
           (r ? ', query ' + aa(rows[0].seq, i) : ''));
         cell.textContent = row.seq[i];
         if (r === 0 && view.motif && i >= view.motif[0] && i < view.motif[1]) cell.classList.add('motif');
-        if (row.seq[i] === '-') cell.className = 'gap';
-        else if (r && row.seq[i] !== 'X' && row.seq[i] === rows[0].seq[i]) cell.className = 'same';
+        if (row.seq[i] === '-') cell.classList.add('gap');
+        else if (r && row.seq[i] !== 'X' && row.seq[i] === rows[0].seq[i]) cell.classList.add('same');
         if (view.profile?.fits.get(row.uniprot)?.[i] < 5) cell.classList.add('close-pair');
         if ((r === 0 || view.profile) && view.interval && i >= view.interval[0] && i <= view.interval[1]) cell.classList.add('in-range');
         line.append(cell);
@@ -614,7 +614,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
 
   function open({ data, query, chain, hit, state, pin, interval, profile, pinSite, compare, inspect }) {
     const rows = layout(data, query);
-    if (chain && rows[0].seq !== chain.seq) throw Error('The query differs from the structure');
+    if (chain && !/^X+$/.test(chain.seq) && rows[0].seq !== chain.seq) throw Error('The query differs from the structure');
     const length = query.L;
     const cw = 15;
     const sites = profile ? [] : (data.msa_tracks?.invisible_sites || []).filter(s =>

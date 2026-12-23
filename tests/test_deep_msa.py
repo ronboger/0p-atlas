@@ -169,6 +169,9 @@ def test_pair_frame_keeps_query_stationary():
     np.testing.assert_allclose(restored('b'), expected, atol=.001)
     distances = np.linalg.norm(restored('a')[pairs[:, 0]] - restored('b')[pairs[:, 1]], axis=1)
     np.testing.assert_allclose(distances, fit['pair_dist'], atol=.006)
+    # /api/ca must center the query identically to query_frame.
+    ca_centered = np.round(query - query.mean(axis=0), 3)
+    np.testing.assert_allclose(restored('a'), ca_centered, atol=.002)
 
 
 def test_reverse_csr_wire_format(tmp_path):

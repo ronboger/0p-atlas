@@ -146,7 +146,7 @@ html, body { overflow: auto; height: auto; }
 
 <!-- §7 minimal HUD -->
 <header id="hud">
-  <button id="drawer-toggle" class="icon-btn" title="Map controls (F)" aria-label="Map controls" aria-controls="drawer" aria-expanded="false">☰</button>
+  <button id="drawer-toggle" class="icon-btn" title="Map controls (F)" aria-label="Map controls" aria-controls="drawer" aria-expanded="true">☰</button>
   <div class="brand">
     <div class="brand-row">
       <span class="title"><b>0p</b>-Atlas</span>
@@ -187,15 +187,15 @@ html, body { overflow: auto; height: auto; }
     </details>
   </section>
   <section>
-    <h3 class="galaxies-heading">Structural groups
-      <button id="toggle-labels" class="mini-toggle" type="button" aria-pressed="false" title="Show or hide galaxy labels on the map">Labels</button>
+    <h3 class="galaxies-heading">Galaxies <span class="muted">click to spotlight</span>
+      <button id="toggle-labels" class="mini-toggle active" type="button" aria-pressed="true" title="Show or hide galaxy labels on the map">Labels</button>
     </h3>
     <div id="clusters"></div>
   </section>
   <section>
     <h3>Color</h3>
     <div class="seg small" id="color-modes">
-      <button data-mode="0" class="active" aria-pressed="true">Group</button>
+      <button data-mode="0" class="active" aria-pressed="true">Galaxy</button>
       <button data-mode="5" aria-pressed="false" title="Color by macro fold architecture (All-α, Transmembrane, α/β, Disordered)">Fold type</button>
       <button data-mode="4" aria-pressed="false" title="Color by domain of life">Kingdom</button>
       <button data-mode="1" aria-pressed="false">Length</button>
@@ -324,7 +324,7 @@ html, body { overflow: auto; height: auto; }
   <div class="viewer-head">
     <h2 id="ego-title">Neighborhood graph</h2>
     <div class="seg small" id="ego-color" role="group" aria-label="Color graph nodes by">
-      <button data-mode="0" class="active" aria-pressed="true">Group</button>
+      <button data-mode="0" class="active" aria-pressed="true">Galaxy</button>
       <button data-mode="1" aria-pressed="false">Sub-cluster</button>
     </div>
     <button class="close icon-btn" id="ego-close" aria-label="Close neighborhood graph">×</button>
@@ -396,12 +396,12 @@ html, body { overflow: auto; height: auto; }
 
 <div id="map-intro" class="inspect-ui">
   <div id="map-reading">Nearby points tend to have similar structures.</div>
-  <span id="map-color-note">Color marks a structural group.</span>
+  <span id="map-color-note">Color marks a structural galaxy.</span>
   <div id="map-examples"><span>Try</span> <button data-example="Q99ZW2">SpCas9</button> <button data-example="A0A420E610">DUF2057</button></div>
 </div>
 <div id="map-tools" class="inspect-ui">
   <button id="map-info">About the map</button>
-  <button id="toggle-arcs" aria-pressed="false" hidden>Show connections</button>
+  <button id="toggle-arcs" aria-pressed="true" hidden>Hide connections</button>
   <button id="map-reset" hidden>Reset zoom</button>
 </div>
 <section class="inspect-ui inspect-page" id="pair-view" hidden aria-label="Pairwise alignment">

@@ -72,7 +72,9 @@
 #map-tools button { padding:8px 10px; border-radius:7px; color:var(--muted); }
 #map-tools button:hover, #map-tools button[aria-pressed=true] { background:var(--plate); color:var(--fg); }
 #map-info:before { content:'▸'; margin-right:5px; }
-body:not(.drawer-closed) :is(#map-intro,#map-tools), .phylo-view :is(#map-intro,#map-tools) { display:none; }
+body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-view :is(#map-intro,#map-tools) { display:none; }
+@media (min-width:760px) { body:not(.drawer-closed) #map-tools { left:calc(290px + var(--gutter) - 9px); } }
+@media (max-width:759px) { body:not(.drawer-closed) #map-tools { display:none; } }
 #tooltip { max-width:min(340px,calc(100vw - 22px)); font:12.5px/1.5 var(--sans); background:var(--glass-strong); }
 #tooltip b { font-size:13.5px; }
 #status:not(:empty) { z-index:25; color:var(--fg); background:var(--plate); border:1px solid var(--edge); padding:8px 15px; border-radius:8px; font-size:13px; }

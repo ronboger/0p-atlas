@@ -6,14 +6,16 @@ function createAtlasRibbon(stage, trace) {
   const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, powerPreference: 'low-power' });
   if (!gl) throw new Error('WebGL2 unavailable');
   const [line, markA, markB] = stage.querySelector('svg').children;
-  const program = gl.createProgram();
-  function attach(type, source) {
-    const s = gl.createShader(type);
-    gl.shaderSource(s, source); gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
-    gl.attachShader(program, s); gl.deleteShader(s);
-  }
-  attach(gl.VERTEX_SHADER, `#version 300 es
+  let program, uniform, buffer;
+  function initGL() {
+    program = gl.createProgram();
+    function attach(type, source) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, source); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      gl.attachShader(program, s); gl.deleteShader(s);
+    }
+    attach(gl.VERTEX_SHADER, `#version 300 es
     layout(location=0) in vec3 position;
     layout(location=1) in vec3 normal;
     layout(location=2) in float seq;
@@ -29,7 +31,7 @@ function createAtlasRibbon(stage, trace) {
       gl_Position = vec4(p.xy * scale, -p.z / 4096., 1.);
       n = view * normal; site = seq; strength = paired;
     }`);
-  attach(gl.FRAGMENT_SHADER, `#version 300 es
+    attach(gl.FRAGMENT_SHADER, `#version 300 es
     precision highp float;
     in vec3 n;
     in float site;
@@ -61,19 +63,21 @@ function createAtlasRibbon(stage, trace) {
       vec3 base = mix(dim, ink, isolate ? max(0., 2.*strength - 1.) : strength);
       color = vec4(base * sqrt(max(.09, diffuse)) + .14 * specular, 1.);
     }`);
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
-  gl.useProgram(program); gl.enable(gl.DEPTH_TEST); gl.disable(gl.DITHER);
-  const uniform = Object.fromEntries(['view','center','scale','chain','picking','light','isolate'].map(k => [k, gl.getUniformLocation(program, k)]));
-  // Pick the front surface of either visible ribbon with a one-pixel ID/depth buffer.
-  const buffer = gl.createFramebuffer();
-  gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
-  for (const [slot, type] of [[gl.COLOR_ATTACHMENT0, gl.RGBA8], [gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT16]]) {
-    const b = gl.createRenderbuffer();
-    gl.bindRenderbuffer(gl.RENDERBUFFER, b); gl.renderbufferStorage(gl.RENDERBUFFER, type, 1, 1);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, slot, gl.RENDERBUFFER, b);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program); gl.enable(gl.DEPTH_TEST); gl.disable(gl.DITHER);
+    uniform = Object.fromEntries(['view','center','scale','chain','picking','light','isolate'].map(k => [k, gl.getUniformLocation(program, k)]));
+    // Pick the front surface of either visible ribbon with a one-pixel ID/depth buffer.
+    buffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
+    for (const [slot, type] of [[gl.COLOR_ATTACHMENT0, gl.RGBA8], [gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT16]]) {
+      const b = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, b); gl.renderbufferStorage(gl.RENDERBUFFER, type, 1, 1);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, slot, gl.RENDERBUFFER, b);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  initGL();
   const dot = (a,b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
   const unit = a => { const l = Math.sqrt(dot(a,a)) || 1; return a.map(v => v/l); };
   const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
@@ -242,12 +246,24 @@ function createAtlasRibbon(stage, trace) {
   }
   new ResizeObserver(resize).observe(stage);
   new MutationObserver(requestDraw).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); stopPick(); });
+  canvas.addEventListener('webglcontextrestored', () => {
+    try {
+      initGL();
+      chains = chains.map((m, k) => m ? mesh(m.pts, k > 0) : null);
+      chains.forEach((m, k) => m?.tint(pairing?.[k], masks?.[k]));
+      resize(); requestDraw();
+    } catch (err) { console.error('Ribbon WebGL restore failed:', err); }
+  });
   function rotate(dx,dy) {
     for (const [i,j,t] of [[0,2,dx],[1,2,-dy]]) {
       const a=view[i], b=view[j];
       view[i]=a.map((v,k) => v*Math.cos(t)+b[k]*Math.sin(t));
       view[j]=b.map((v,k) => v*Math.cos(t)-a[k]*Math.sin(t));
     }
+    const r0 = unit(view[0]);
+    const r1 = unit(minus(view[1], r0.map(v => v * dot(view[1], r0))));
+    view = [r0, r1, cross(r0, r1)];
     requestDraw();
   }
   function scale(factor) { zoom=Math.max(.15,Math.min(15,zoom*factor)); requestDraw(); }
@@ -264,22 +280,23 @@ function createAtlasRibbon(stage, trace) {
   let drag=null, pending=0;
   function stopPick() { cancelAnimationFrame(pending); pending=0; }
   canvas.onpointerdown=e => {
-    if (e.button!==0) return;
-    stopPick(); drag={x:e.clientX,y:e.clientY,moved:false}; canvas.setPointerCapture(e.pointerId);
+    if (e.button!==0 || (drag && !e.isPrimary)) return;
+    stopPick(); drag={id:e.pointerId,x:e.clientX,y:e.clientY,moved:false}; canvas.setPointerCapture(e.pointerId);
   };
   canvas.onpointermove=e => {
     if (drag) {
+      if (e.pointerId!==drag.id) return;
       const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
       if (!drag.moved && Math.hypot(dx,dy)<4) return;
       if (!drag.moved) trace(-1,0,false);
       rotate(dx*.012,dy*.012);
-      drag={x:e.clientX,y:e.clientY,moved:true};
+      drag={id:drag.id,x:e.clientX,y:e.clientY,moved:true};
     } else if (e.pointerType!=='touch') {
       stopPick(); pending=requestAnimationFrame(() => { pending=0; pick(e); });
     }
   };
-  canvas.onpointerup=e => { if (drag && !drag.moved) pick(e,true); drag=null; };
-  canvas.onpointercancel=canvas.onlostpointercapture=()=>{drag=null;};
+  canvas.onpointerup=e => { if (drag && e.pointerId===drag.id) { if (!drag.moved) pick(e,true); drag=null; } };
+  canvas.onpointercancel=canvas.onlostpointercapture=e=>{ if (drag && e.pointerId===drag.id) drag=null; };
   canvas.onpointerleave=()=>{stopPick(); trace(-1,0,false);};
   canvas.ondblclick=()=>reset();
   canvas.onwheel=e=>{e.preventDefault(); scale(Math.exp(-e.deltaY*.002));};

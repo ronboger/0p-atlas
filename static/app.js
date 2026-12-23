@@ -49,7 +49,7 @@
     exposure: 1, size: 1.8, glow: 0.35, spot: -1, light: false,
     n: 0, nTotal: 0, coordLim: 1.25, plddtAvail: false, version: 0, stage: 'init',
     stats: null, continents: new Map(), sel: null, selT0: 0, hover: null, hubLabels: [], dirty: true, hdr: true,
-    phyloOpen: false, showLabels: false, showLinks: false, inspectionPage: '', previewHit: null,
+    phyloOpen: false, showLabels: true, showLinks: true, inspectionPage: '', previewHit: null,
     fps: 0, lenMax: 2700, sig: '', isFull: false,
     ovDirty: true,      // 2-D overlay only (hover, labels, tooltip): never forces the 2M-point WebGL pass
     glFrames: 0, ovFrames: 0,
@@ -340,11 +340,10 @@ void main() {
     async function fetchBuf(url, onProg, priority) {
       let r;
       try {
-        // Match the credentials mode of the same-origin preload link in the HTML.
-        r = await fetch(url, { priority: priority || 'auto', credentials: 'include' });
+        r = priority ? await fetch(url, { priority }) : await fetch(url);
       } catch (err) {
         if (!priority || !(err instanceof TypeError)) throw err;
-        r = await fetch(url, { credentials: 'include' });
+        r = await fetch(url);
       }
       if (!r.ok) throw new Error(url + ' → ' + r.status);
       const sig = r.headers.get('x-content-sig');
@@ -512,9 +511,9 @@ self.onmessage = async (e) => {
   }
 
   // ---------------------------------------------------------------- camera
-  let leftInset = 0, rightInset = 0;
+  let leftInset = 0, rightInset = 0, compactTop = 0;
   const compactMap = () => S.W < 760 && S.sel && !S.inspectionPage;
-  const compactHeight = () => Math.max(100, $('detail').offsetTop - 56);
+  const compactHeight = () => Math.max(100, (compactTop || S.H * 0.45) - 56);
   function visibleCenter() {
     if (compactMap()) return [S.W / 2, 54 + compactHeight() / 2];
     return [S.W < 760 ? S.W / 2 : leftInset + (S.W - leftInset - rightInset) / 2, S.H / 2];
@@ -548,9 +547,11 @@ self.onmessage = async (e) => {
     $('drawer').inert = closed;
     $('drawer-toggle').setAttribute('aria-expanded', String(!closed));
     const drawerWidth = closed ? 0 : ($('drawer')?.offsetWidth || 276) + 14;
-    const detailWidth = $('detail')?.classList.contains('hidden') ? 0 : ($('detail')?.offsetWidth || 380) + 14;
-    if (drawerWidth !== leftInset || detailWidth !== rightInset) {
-      leftInset = drawerWidth; rightInset = detailWidth;
+    const detailEl = $('detail');
+    const detailWidth = detailEl?.classList.contains('hidden') ? 0 : (detailEl?.offsetWidth || 380) + 14;
+    const nextCompactTop = S.W < 760 && detailEl && !detailEl.classList.contains('hidden') ? detailEl.offsetTop : 0;
+    if (drawerWidth !== leftInset || detailWidth !== rightInset || nextCompactTop !== compactTop) {
+      leftInset = drawerWidth; rightInset = detailWidth; compactTop = nextCompactTop;
       S.dirty = true;
       clearHover();
     }
@@ -1361,7 +1362,7 @@ self.onmessage = async (e) => {
     clearTimeout(hubTimer);
     const my = ++hubSeq;
     hubTimer = setTimeout(async () => {
-      if (S.toView !== 0 || S.zoom < 2 || S.morphT < 1) { if (S.hubLabels.length) { S.hubLabels = []; S.ovDirty = true; } return; }
+      if (!S.showLabels || S.toView !== 0 || S.zoom < 2 || S.morphT < 1) { if (S.hubLabels.length) { S.hubLabels = []; S.ovDirty = true; } return; }
       const [x0, y1] = toWorld(0, 0), [x1, y0] = toWorld(S.W, S.H);
       const snap = (v) => Math.round(v * 100) / 100;
       try {
@@ -1391,15 +1392,13 @@ self.onmessage = async (e) => {
     if (seq !== selectionSeq) return;
     S.sel = p; S.selT0 = performance.now(); network.selected = null;
     if (!route || !fromHash) setProteinHash(p.uniprot, fromHash);
-    document.body.classList.add('drawer-closed');
+    if (S.W < 760) document.body.classList.add('drawer-closed');
     clearHover();
     updateMapControls();
     renderDetail(p);
     inspection.select(p, route);
     if (fly && S.toView === 0) {
-      // Keep the whole atlas in view on entry. Recenter searches when already zoomed.
-      if (S.zoom > 1.08) flyTo(...p.coords[0], S.zoom, 520);
-      else if (S.cx || S.cy) flyTo(0, 0, 1, 480);
+      flyTo(...p.coords[0], Math.max(S.zoom, 3.5), route ? 0 : 650);
     }
   }
   function clearSelection(fromHash = false) {
@@ -1700,6 +1699,7 @@ self.onmessage = async (e) => {
     sRes.classList.add('hidden');
   }
   let openFirstResult = false;
+  const looksLikeAcc = (q) => /^([A-Za-z][0-9][A-Za-z0-9]{3}[0-9]([A-Za-z0-9]{4})?|AF-[A-Za-z0-9]+-F\d+)$/i.test(q);
   async function runSearch() {
     const q = sIn.value.trim();
     if (!q) return;
@@ -1712,12 +1712,18 @@ self.onmessage = async (e) => {
       if (request.signal.aborted) return;
       sItems = j.results;
       sIdx = sItems.length ? 0 : -1;
-      if (openFirstResult && sItems.length) pickSearch(sItems[0].uniprot);
-      else renderSearch();
+      if (openFirstResult) {
+        if (sItems.length) pickSearch(sItems[0].uniprot);
+        else if (looksLikeAcc(q)) pickSearch(q.toUpperCase());
+        else renderSearch();
+      } else renderSearch();
     } catch {
       if (!request.signal.aborted) {
-        sRes.innerHTML = '<div class="item muted">Search is temporarily unavailable</div>';
-        sRes.classList.remove('hidden');
+        if (openFirstResult && looksLikeAcc(q)) pickSearch(q.toUpperCase());
+        else {
+          sRes.innerHTML = '<div class="item muted">Search is temporarily unavailable</div>';
+          sRes.classList.remove('hidden');
+        }
       }
     } finally {
       if (searchAbort === request) { searchAbort = null; openFirstResult = false; }
@@ -2093,6 +2099,7 @@ self.onmessage = async (e) => {
     e.currentTarget.classList.toggle('active', S.showLabels);
     e.currentTarget.setAttribute('aria-pressed', S.showLabels);
     S.ovDirty = true;
+    scheduleHubLabels();
   });
 
   function openAbout() {
@@ -4233,7 +4240,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     galaxyAnchors = layoutGalaxyAnchors(S.stats.clusters);
     S.nTotal = S.nTotal || st.n_proteins; S.lenMax = st.length.max;
     if (!S.n) S.plddtAvail = st.plddt_status === 'ready';
-    $('hud-count').textContent = `${fmt(st.n_proteins)} proteins`;
+    $('hud-count').textContent = `${fmt(st.n_proteins)} proteins · ${(st.total_pairs_screened / 1e12).toFixed(1)}T pairs searched`;
     $('hud-count').title = `All-vs-all search across ${(st.n_proteins / 1e6).toFixed(2)}M proteins: ` +
       `${(st.total_pairs_screened / 1e12).toFixed(2)} trillion pairs screened → ` +
       `${Math.round(st.total_local_alignments / 1e9)} billion local alignments`;
@@ -4255,11 +4262,12 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
     });
   }
   async function boot() {
+    if (window.innerWidth < 1100) document.body.classList.add('drawer-closed');
     try { if (localStorage.getItem('atlas-theme') === 'light') toggleTheme(); } catch (e) { /* ignore */ }
     const bar = $('progress-bar');
     // the tiny preview decodes on the main thread (~1 ms): no worker start-up latency before first paint
     const prevP = fetchBuf(withSig('/api/points/preview_v2', SIG0), (f) => { bar.style.width = (8 * f) + '%'; }, 'high');
-    const statsP = api(STATS_URL, { credentials: 'include' });
+    const statsP = api(STATS_URL);
     resize();
     renderLegend();
     requestAnimationFrame(frame);
@@ -4308,10 +4316,21 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
       } catch (e) { /* server restarting */ }
     }, 60000);
   }
-  const inspection = createAtlasInspector({
-    $, S, api, fmt, parseNewick, leadWithQuery, showFamilyAnalysis, openSuperpose,
-    esc, workbenchLink, selectProtein, syncButtons, syncPlotLayout, clearHover,
-  });
+  let inspection = {
+    select() {}, clear() {}, metadata() {}, escape: () => false, restore() {}, map() {},
+    compare: (id) => S.sel && openSuperpose(S.sel.uniprot, id),
+    family: () => S.sel && openProteinPhylo(S.sel.uniprot, S.sel),
+  };
+  try {
+    if (typeof createAtlasInspector === 'function') {
+      inspection = createAtlasInspector({
+        $, S, api, fmt, parseNewick, leadWithQuery, showFamilyAnalysis, openSuperpose,
+        esc, workbenchLink, selectProtein, syncButtons, syncPlotLayout, clearHover,
+      });
+    }
+  } catch (err) {
+    console.error('Atlas inspector unavailable:', err);
+  }
   window.__atlas = S;          // read-only debugging / perf probes
   gl.bindVertexArray(vaoQuad); gl.bindVertexArray(null);
   boot().catch((e) => { console.error(e); setStatusMsg('Could not load the protein map'); });

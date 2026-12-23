@@ -180,8 +180,47 @@ def test_mapped_tables_equal_loaded_tables(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is unavailable")
 def test_app_js_parses():
-    result = subprocess.run(["node", "--check", str(ROOT / "static/app.js")], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    for name in ("app.js", "ribbon.js", "alignment.js", "inspector.js"):
+        result = subprocess.run(["node", "--check", str(ROOT / "static" / name)], capture_output=True, text=True)
+        assert result.returncode == 0, (name, result.stderr)
+
+
+def test_index_hashes_all_static_assets_and_compresses_inspector_bundle():
+    client = TestClient(S.app)
+    r = client.get("/")
+    assert r.status_code == 200
+    html = r.text
+    for asset in ("style.css", "inspector.css", "ribbon.js", "alignment.js", "inspector.js", "app.js"):
+        expected = f"/static/{asset}?v={S.asset_hash(asset)}"
+        assert f'"{expected}"' in html, asset
+        ar = client.get(expected, headers={"Accept-Encoding": "gzip"})
+        assert ar.status_code == 200, asset
+        assert ar.headers.get("content-encoding") in ("gzip", "br"), (asset, ar.headers)
+        assert ar.headers.get("cache-control") == S.IMMUTABLE, asset
+    link = r.headers.get("link", "")
+    for asset in ("style.css", "inspector.css", "app.js"):
+        assert f"</static/{asset}?v={S.asset_hash(asset)}>" in link
+
+
+def test_superpose_fixed_caches_by_content_sig_and_mapping(monkeypatch):
+    xyz = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [2, 1, 0], [2, 1, 1], [2, 2, 1]])
+    calls = []
+
+    def fake_chain(acc, exact=False):
+        calls.append(acc)
+        return dict(uniprot=acc, ca=xyz.copy(), seq="ACDEFG", plddt=np.ones(6), title="",
+                    plddt_source="pdb", coord_source="pdb", title_pending=False)
+
+    monkeypatch.setattr(S, "load_chain", fake_chain)
+    monkeypatch.setattr(S, "STATE", type("State", (), {"content_sig": "sig_cache_test"})())
+    S._superpose_fixed_cache._entries.clear()
+    client = TestClient(S.app)
+    payload = {"target_index": [0, -1, 1, 3, -1, 5], "target_length": 6}
+    r1 = client.post("/api/superpose/A/B", json=payload)
+    r2 = client.post("/api/superpose/A/B", json=payload)
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.json() == r2.json()
+    assert len(calls) == 2, f"expected single build (2 load_chain calls), got {len(calls)}"
 
 
 def test_stats_preload_matches_the_app_request():
@@ -335,7 +374,8 @@ def test_edge_warmer_pass_reporting_with_mocked_fetch():
     paths = ["/api/hit", "/api/miss", "/api/bad", "/api/error"]
     results = WARM.warm_paths("https://edge.test", paths, 2, 30, fetch=fake_fetch)
     assert [result.path for result in results] == paths
-    assert calls == [("https://edge.test" + path, 30, "br, gzip") for path in paths]
+    assert set(calls) == {("https://edge.test" + path, 30, "br, gzip") for path in paths}
+    assert len(calls) == len(paths)
     assert [result.status for result in results] == [200, 200, 500, 0]
     assert [result.path for result in results if WARM.result_failed(result)] == ["/api/bad", "/api/error"]
     assert WARM.cache_status_counts(results) == {"HIT": 1, "MISS": 1, "-": 2}

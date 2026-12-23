@@ -22,18 +22,24 @@ try {
   await page.goto(base, {waitUntil:'domcontentloaded'});
   await contains('#hud-count', 'proteins');
   assert.deepEqual(await el('#views button').allTextContents(), ['Fold Map', 'Phylogeny & MSAs']);
-  await click('#map-info');
-  await shown('#map-guide[open]');
+  // Drawer starts open on wide desktop; Escape closes it and reveals map-intro/map-info.
+  assert.equal(await el('#drawer-toggle').getAttribute('aria-expanded'), 'true');
   await page.keyboard.press('Escape');
   await shown('#map-examples');
+  await click('#map-info');
+  await shown('#map-guide[open]');
   await click('#search');
   await shown('#search-results .ex-item:first-of-type');
   await el('#search').fill('Q99ZW2');
   await el('#search').press('Enter'); // Before the debounce has fired.
   await contains('#protein-subtitle', 'Q99ZW2');
-  await click('#toggle-arcs');
+  // Selecting a protein preserves an open drawer on desktop.
+  assert.equal(await el('#drawer-toggle').getAttribute('aria-expanded'), 'true');
   assert.equal(await el('#toggle-arcs').getAttribute('aria-pressed'), 'true');
   await click('#toggle-arcs');
+  assert.equal(await el('#toggle-arcs').getAttribute('aria-pressed'), 'false');
+  await click('#toggle-arcs');
+  assert.equal(await el('#toggle-arcs').getAttribute('aria-pressed'), 'true');
 
   await shown('#small-model canvas');
   await page.waitForFunction(() => !document.querySelector('#model-message').textContent);

@@ -42,7 +42,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     return { hits, mode:data.source==='deep_3d'?'domains':'msa', rank:-1, viewed:false };
   }
   const stage = $('model-stage'), picker = $('hit-picker');
-  let q=null, scene=null, sceneError=false, revision=0;
+  let q=null, scene=null, sceneError=false, revision=0, drawerWasOpen=null;
   function record(on) {
     $('detail').classList.toggle('record-open',on);
     $('detail').setAttribute('aria-labelledby',on?'detail-title':'protein-name');
@@ -106,7 +106,13 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     S.ovDirty=S.dirty=true;
     if (q) { q.preview=null; q.checking=false; q.fit=null; q.focusWindow=false; }
     document.body.classList.toggle('in-inspector',!!name);
-    document.body.classList.add('drawer-closed');
+    if (name) {
+      if (drawerWasOpen === null) drawerWasOpen = !document.body.classList.contains('drawer-closed');
+      document.body.classList.add('drawer-closed');
+    } else if (drawerWasOpen !== null) {
+      document.body.classList.toggle('drawer-closed', !drawerWasOpen);
+      drawerWasOpen = null;
+    }
     $('pair-view').hidden=name!=='pair';
     $('family-view').hidden=name!=='family';
     $('detail').inert=!!name;
@@ -157,6 +163,22 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       return [0,1,2].map(k=>v[0]*r[0][k]+v[1]*r[1][k]+v[2]*r[2][k]);
     });
   }
+  const isPlaceholderSeq = seq => typeof seq === 'string' && seq.length > 0 && /^X+$/.test(seq);
+  function loadChain(ctx) {
+    if (ctx.ca) return Promise.resolve(ctx.ca);
+    if (!ctx.chainJob) {
+      ctx.chainError = false;
+      ctx.chainJob = api('/api/ca/' + encodeURIComponent(ctx.p.uniprot), { signal: ctx.request.signal }).then(ca => {
+        if (ca.uniprot !== ctx.p.uniprot || ca.L !== ctx.p.L) throw Error('Query mismatch');
+        ctx.ca = ca; ctx.chainError = false; configureScene(ctx); return ca;
+      }).catch(err => {
+        ctx.chainJob = null;
+        if (q === ctx && err?.name !== 'AbortError') { ctx.chainError = true; message(); }
+        return null;
+      });
+    }
+    return ctx.chainJob;
+  }
   function select(p,route) {
     if (q) q.checking=false;
     q?.request.abort(); scene?.query(null);
@@ -172,10 +194,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     $('chain-a').querySelector('span').textContent=label(p);
     $('jump-site').querySelector('label').textContent=label(p)+' residue';
     $('switch-method').hidden=!p.graph_paths;
-    ctx.chain=api('/api/ca/'+encodeURIComponent(p.uniprot),{signal:ctx.request.signal}).then(ca=>{
-      if (ca.uniprot!==p.uniprot || ca.L!==p.L) throw Error('Query mismatch');
-      ctx.ca=ca; configureScene(ctx); return ca;
-    }).catch(()=>{ if (q===ctx) {ctx.chainError=true;message();} return null; });
+    loadChain(ctx);
     restore(route);
     metadata(p);
   }
@@ -201,6 +220,8 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     } else if (route.panel==='family') {
       q.viewed=i>=0;
       family(false);
+    } else if (route.target && route.target !== '-' && i < 0) {
+      compare(route.target, false);
     } else if (q.hits.length) compare(q.hits[q.rank].uniprot,false);
     else map();
   }
@@ -482,7 +503,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       if (mode!=='full' && a.some((target,i)=>target!==ctx.maps.get(key)[i])) {
         throw Error('The fit changed the supplied residue pairs');
       }
-      if ((mode==='msa' || mode==='domains') && j.pairs.some(([i,k])=>h.seq[i]!==j.b.seq[k])) {
+      if ((mode==='msa' || mode==='domains') && !isPlaceholderSeq(j.b.seq) && j.pairs.some(([i,k])=>h.seq[i]!==j.b.seq[k])) {
         throw Error('The aligned sequence differs from the structure');
       }
       if (mode!=='full' && mode!=='graph') ctx.distances.set(key,d);
@@ -520,9 +541,12 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     text('pair-loading',ctx.projected?'Fitting aligned residues…':mode==='graph'?'Fitting stored 0p pairs…':'Aligning structures…');
     if (opening) $('pair-back').focus({preventScroll:true});
     try {
-      const [fit,ca]=await Promise.all([getFit(ctx,h,mode),ctx.chain]);
+      const [fit,ca]=await Promise.all([getFit(ctx,h,mode),loadChain(ctx)]);
       if (q!==ctx || version!==revision) return;
-      if (!ca || fit.j.a.seq!==ca.seq) throw Error('Inconsistent sequence');
+      if (!ca || (!isPlaceholderSeq(ca.seq) && !isPlaceholderSeq(fit.j.a.seq) && fit.j.a.seq!==ca.seq)) {
+        throw Error('Inconsistent sequence');
+      }
+      if (isPlaceholderSeq(ca.seq) && !isPlaceholderSeq(fit.j.a.seq)) ca.seq = fit.j.a.seq;
       ctx.fit=fit;
       ctx.windowShown=null;
       scene?.overlay(points(fit.j.b,fit.j.query_frame),fit.a,fit.b);
@@ -531,6 +555,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       renderPair(fit);
     } catch (err) {
       if (q!==ctx || version!==revision) return;
+      if (err?.name !== 'AbortError') console.error('Pair compare failed:', err);
       failure('pair-loading',ctx.projected?'These aligned residues could not be fitted.':mode==='graph'?'This stored path could not be fitted.':'The full-chain fit could not be loaded.',()=>compare(id,false));
       if (ctx.p.graph_paths && !ctx.projected) {
         const alt=document.createElement('button'); alt.className='link';
@@ -734,7 +759,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
         if (ctx===q && ctx.fit && ctx.mode===mode) updateTip();
       }
     }
-    updateTip(); await Promise.all([load(),load()]);
+    updateTip(); await Promise.all(mode === 'full' ? [load()] : [load(), load()]);
     if (ctx===q && ctx.checking===ticket) {ctx.checking=false;updateTip();}
   };
   function renderSite() {
@@ -828,7 +853,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const selected = groups.find(g => g.id === ctx.domain);
     const repeated = all.aligned_seqs.filter(row =>
       row.is_query || groups.filter(group => group.members.includes(row.uniprot)).length > 1);
-    if (!['domains','multiple'].includes(ctx.domain) && !selected) throw Error('Unknown region');
+    if (!['domains','multiple'].includes(ctx.domain) && !selected) ctx.domain = 'domains';
     scopes.replaceChildren();
     if (groups.length) {
       const title = document.createElement('span');
@@ -915,9 +940,9 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     try {
       const source = deep ? 'domains' : 'neighborhood';
       const id = encodeURIComponent(query.uniprot);
-      const path = deep ? 'deep/' + id : 'neighborhood/' + id + '?limit=14';
+      const path = deep ? 'deep/' + id : 'neighborhood/' + id;
       const [response, chain] = await Promise.all([
-        ctx[source] || api('/api/phylo/' + path, {signal:ctx.request.signal}), ctx.chain
+        ctx[source] || api('/api/phylo/' + path, {signal:ctx.request.signal}), loadChain(ctx)
       ]);
       if (q !== ctx || revision !== version) return;
       if (response.query_uniprot !== query.uniprot ||
@@ -989,8 +1014,9 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
           $('find-note').hidden=false;
         }
       }
-    } catch {
+    } catch (err) {
       if (q !== ctx || revision !== version) return;
+      if (err?.name !== 'AbortError') console.error('Family view failed:', err);
       $('family-content').hidden = true;
       scopes.hidden = true;
       if (deep) ctx.domains = null;
