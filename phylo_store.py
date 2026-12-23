@@ -104,6 +104,80 @@ def _finite(value, default=None):
     return value if math.isfinite(value) else default
 
 
+_BRANCH_SUPPORT_TREE_KEYS = ("joint_ml", "struct_ml", "struct_dist")
+_NEWICK_TOKEN = re.compile(r"""\s+|'(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s()\[\],:;'"]+|.""")
+_NEWICK_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _inspect_newick_supports(newick: str | None) -> tuple[int, int]:
+    """Count finite numeric labels and total internal nodes below the Newick root."""
+    newick = newick or ""
+    n_supported = n_internal = depth = pos = 0
+    label_pending = False
+    while pos < len(newick):
+        if newick[pos] == "[":
+            comment_depth = 1
+            pos += 1
+            while pos < len(newick) and comment_depth:
+                if newick[pos] == "[":
+                    comment_depth += 1
+                elif newick[pos] == "]":
+                    comment_depth -= 1
+                pos += 1
+            if comment_depth:
+                return 0, 0
+            continue
+
+        match = _NEWICK_TOKEN.match(newick, pos)
+        token = match.group()
+        pos = match.end()
+        if token.isspace():
+            continue
+        if token == ";":
+            break
+        if token in ("'", '"', "]"):
+            return 0, 0
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth < 0:
+                return 0, 0
+            # The outermost close is the serialization root, which has no parent edge.
+            label_pending = depth > 0
+            if label_pending:
+                n_internal += 1
+            continue
+        elif label_pending:
+            label = token[1:-1].strip() if token.startswith(("'", '"')) else token
+            if _NEWICK_NUMBER.fullmatch(label) and math.isfinite(float(label)):
+                n_supported += 1
+        label_pending = False
+    return (n_supported, n_internal) if depth == 0 else (0, 0)
+
+
+def _branch_support_summary(trees: dict, branch_stats: dict | None) -> tuple[bool, dict]:
+    sh_meta = (branch_stats or {}).get("sh_alrt") or {}
+    sh_trees = sh_meta.get("trees") or {}
+    branch_supports = dict.fromkeys(_BRANCH_SUPPORT_TREE_KEYS)
+    for key in _BRANCH_SUPPORT_TREE_KEYS:
+        newick = trees.get(key)
+        if not newick:
+            continue
+        n_supported, n_internal = _inspect_newick_supports(newick)
+        if sh_trees.get(key) is not None and n_internal > 0 and n_supported == n_internal:
+            branch_supports[key] = {
+                "method": sh_meta.get("method", "SH-aLRT"),
+                "newick_scale": sh_meta.get("newick_scale", "fraction"),
+                "reps": sh_meta.get("reps"),
+                "block": sh_meta.get("block"),
+                "circular": sh_meta.get("circular"),
+                "n_supported": n_supported,
+                "n_internal": n_internal,
+            }
+    return any(v is not None for v in branch_supports.values()), branch_supports
+
+
 def _track(values, digits):
     # Cast before rounding so the serialized floats have the intended precision.
     values = np.asarray(values, dtype=np.float64)
@@ -2086,21 +2160,20 @@ class PhyloStore:
 
     def get_family(self, fid: str | int, s, highlight_dom_id: int | None = None, *,
                    shards=None, incoming=None, ca_store=None, max_hits=24) -> dict:
-        if isinstance(fid, str) and fid.strip().startswith("deep:"):
-            dom_id = s.base.lookup(fid.strip()[5:])
+        raw_fid = fid.strip() if isinstance(fid, str) else ""
+        if raw_fid.startswith(("deep:", "nb:")):
+            source, acc = raw_fid.split(":", 1)
+            dom_id = s.base.lookup(acc)
             if dom_id is None:
                 raise KeyError(fid)
-            result = self.build_deep_phylo(dom_id, s, shards, incoming, ca_store, max_hits)
+            if source == "deep":
+                result = self.build_deep_phylo(dom_id, s, shards, incoming, ca_store, max_hits)
+            else:
+                result = self.build_neighborhood_phylo(dom_id, s)
             if highlight_dom_id is not None:
                 result["highlight_dom_id"] = int(highlight_dom_id)
-            return result
-        if isinstance(fid, str) and fid.strip().startswith("nb:"):
-            dom_id = s.base.lookup(fid.strip()[3:])
-            if dom_id is None:
-                raise KeyError(fid)
-            result = self.build_neighborhood_phylo(dom_id, s)
-            if highlight_dom_id is not None:
-                result["highlight_dom_id"] = int(highlight_dom_id)
+            result["has_branch_supports"] = False
+            result["branch_supports"] = dict.fromkeys(_BRANCH_SUPPORT_TREE_KEYS)
             return result
         canonical = self.resolve_family_id(fid)
         if canonical is None:
@@ -2125,6 +2198,7 @@ class PhyloStore:
         trees = {"joint_ml": blob.get("newick_joint_ml") or None, "struct_ml": blob.get("newick_0p_ml") or None,
                  "struct_dist": blob.get("newick_0p_tree") or None}
         trees["default_tree"] = next((key for key, value in trees.items() if value), "struct_dist")
+        has_supports, branch_supports = _branch_support_summary(trees, blob.get("branch_stats"))
         notes = [
             {"kind": kind, "title": _BADGES[kind], "detail": self._note(kind, fid)}
             for kind, rows in self._events.items() if fid in rows
@@ -2143,6 +2217,7 @@ class PhyloStore:
             "highlight_dom_id": int(highlight_dom_id) if highlight_dom_id is not None else None,
             "superkingdom_counts": p.counts.copy(), "n_human": p.n_human, "dark_frac": p.dark_frac,
             "trees": trees, "members": members, "msa_tracks": self._msa_tracks(fid, blob, p.width),
+            "has_branch_supports": has_supports, "branch_supports": branch_supports,
             "logo": self._logo(p), "discovery_notes": notes,
             "has_alignment_export": self._sto.has_tier(p.tier),
             "n_attached": n_attached, "attached_members": attached,
@@ -2179,7 +2254,7 @@ class PhyloStore:
                            all_attached: list[dict] | None = None) -> tuple[str, bytes]:
         files: list[tuple[str, bytes]] = []
         trees_included: list[str] = []
-        for key in ("joint_ml", "struct_ml", "struct_dist"):
+        for key in _BRANCH_SUPPORT_TREE_KEYS:
             newick = (family["trees"] or {}).get(key)
             if newick and str(newick).strip():
                 text = str(newick).strip()
@@ -2298,6 +2373,40 @@ class PhyloStore:
                 ),
             ))
 
+        branch_stats = blob.get("branch_stats")
+        has_supports, branch_supports = _branch_support_summary(family["trees"] or {}, branch_stats)
+        if has_supports:
+            supported = [key for key in trees_included if branch_supports[key] is not None]
+            support = branch_supports[supported[0]]
+            scale = support["newick_scale"]
+            scale_note = (
+                "Values are on the fraction scale (0.0000–1.0000). Multiply by 100 for %."
+                if scale == "fraction" else f"Values are on the {scale} scale."
+            )
+            note_parts = [
+                f"{support['method']} branch supports are included in {', '.join(supported)}.",
+                scale_note,
+            ]
+            run_details = []
+            if support["reps"] is not None:
+                reps = support["reps"]
+                rep_count = f"{reps:,}" if isinstance(reps, Integral) else str(reps)
+                circular = "circular " if support["circular"] else ""
+                run_details.append(f"{rep_count} {circular}block replicates")
+            if support["block"] is not None:
+                run_details.append(f"block length {support['block']}")
+            if run_details:
+                note_parts.append("Support settings were " + ", ".join(run_details) + ".")
+            unsupported = [key for key in trees_included if branch_supports[key] is None]
+            if unsupported:
+                verb = "carries" if len(unsupported) == 1 else "carry"
+                note_parts.append(f"{', '.join(unsupported)} {verb} branch lengths only.")
+            branch_support_note = " ".join(note_parts)
+        elif family["n_members"] < 4:
+            branch_support_note = "Families with fewer than 4 members have no nontrivial internal unrooted splits to test."
+        else:
+            branch_support_note = "Newick trees for this family carry branch lengths only."
+
         meta = _json_clean({
             "export_schema": "0p_atlas_family_export_v1",
             "mode": "core_family",
@@ -2316,14 +2425,13 @@ class PhyloStore:
             "discovery_notes": family["discovery_notes"],
             "trees_included": trees_included,
             "default_tree": family["trees"].get("default_tree"),
-            "has_branch_supports": False,
-            "branch_support_note": (
-                "0p-Atlas v1 Newick trees carry branch lengths only (no bootstrap or aLRT internal node support values)."
-            ),
+            "has_branch_supports": has_supports,
+            "branch_supports": branch_supports,
+            "branch_support_note": branch_support_note,
             "alignment_included": bool(sto_text),
             "alignment_files": alignment_files,
             "alignment_source": sto_source,
-            "branch_stats": blob.get("branch_stats") or {},
+            "branch_stats": branch_stats or {},
             "discovery": blob.get("discovery") or {},
             "citation": {
                 "dataset_doi": "10.5281/zenodo.25535517",
@@ -2374,7 +2482,7 @@ class PhyloStore:
             "    clamp((pLDDT - 50) / 30, 0, 1) across aligned residues, with mean_clipped_plddt = 50 + 30 * mean_conf_norm.",
             "  - 3D conservation (Cc): continuous geometric conservation per alignment column (in columns.tsv and #=GC Cc_cons).",
             "  - Leave-one-out anomaly (loo_anomaly): structural outlier score per member in members.tsv.",
-            "  - Branch support: 0p-Atlas v1 Newick trees carry branch lengths only; bootstrap / aLRT node supports are not yet included.",
+            f"  - {branch_support_note}",
             "",
             "Citation:",
             "  Boger, R. S. & Doudna, J. A. 0p-Atlas v1 (Zenodo, 2026) doi:10.5281/zenodo.25535517",

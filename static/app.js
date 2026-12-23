@@ -2751,13 +2751,14 @@ self.onmessage = async (e) => {
       : '';
     const exportUrl = `/api/phylo/family/${encodeURIComponent(String(f.family_id))}/export`;
     const exportScope = deep || neighborhood ? (f.query_uniprot || String(f.family_id)) : `Family #${f.family_id}`;
-    const exportTitle = deep
+    let exportTitle = deep
       ? 'Download ZIP: region Newick tree(s), FASTA alignment, column conservation & pLDDT, and member scores'
       : neighborhood
         ? 'Download ZIP: BME Newick tree, FASTA alignment, column conservation & pLDDT, and member scores'
         : f.has_alignment_export
           ? 'Download ZIP: Newick trees, Stockholm & FASTA alignment, full-resolution column conservation & pLDDT, and member scores'
           : 'Download ZIP: Newick trees, consensus profile, full-resolution column conservation & pLDDT, and member scores';
+    if (!deep && !neighborhood && f.has_branch_supports) exportTitle += ' · SH-aLRT branch supports';
     main.innerHTML = `<header class="phylo-hero">
       <div class="phylo-hero-meta">
         <span class="phylo-badge mono">${deep ? 'Domain-level' : neighborhood ? 'Full-length homologs' : `Family #${esc(f.family_id)}`}</span>
@@ -3062,6 +3063,7 @@ self.onmessage = async (e) => {
       }
     };
     function drawTree(center = false) {
+      const supportMeta = !deep && !neighborhood ? f.branch_supports?.[source] : null;
       let tree;
       try {
         if (!cache.has(source)) {
@@ -3113,7 +3115,20 @@ self.onmessage = async (e) => {
           const y0 = n.children[0].y, y1 = n.children.at(-1).y;
           n.y = (y0 + y1) / 2;
           branches.push(`M${n.x},${y0}V${y1}`, ...n.children.map((c) => `M${n.x},${c.y}H${c.x}`));
-          if (n.label) supports.push(`<circle cx="${n.x}" cy="${n.y}" r="2.3" class="phylo-support"><title>Internal node ${esc(n.label)}</title></circle>`);
+          if (n !== root && supportMeta && n.label !== '') {
+            const raw = Number(n.label);
+            let pct = supportMeta.newick_scale === 'fraction' ? raw * 100 : raw;
+            if (Number.isFinite(raw) && pct >= 0 && pct <= 100.001) {
+              pct = clamp(pct, 0, 100);
+              const pctText = `${pct.toFixed(1)}%`;
+              const tier = pct >= 80 ? 'hi' : pct >= 50 ? 'mid' : 'lo';
+              const tip = `SH-aLRT ${pctText}` + (supportMeta.reps && supportMeta.block
+                ? ` · ${fmt(supportMeta.reps)} ${supportMeta.circular ? 'circular ' : ''}block replicates · block length ${supportMeta.block}` : '');
+              supports.push(`<circle cx="${n.x}" cy="${n.y}" r="2.8" class="phylo-support phylo-support-${tier}" role="img" aria-label="${esc(tip)}"><title>${esc(tip)}</title></circle>`);
+            }
+          } else if (n !== root && !supportMeta && n.label) {
+            supports.push(`<circle cx="${n.x}" cy="${n.y}" r="2.3" class="phylo-support"><title>Internal node ${esc(n.label)}</title></circle>`);
+          }
         } else guides.push(`M${n.x},${n.y}H${labelX}`);
       }
       const rows = leaves.map(({ member: m, y }, i) => {
@@ -3165,6 +3180,12 @@ self.onmessage = async (e) => {
             source === 'joint_ml' ? 'substitutions per site (joint model)' : 'structural substitutions per site'} · ${fmt(leaves.length)} tips`;
       } else scale.textContent = `${fmt(leaves.length)} tips · Branching order`;
       if (highlight && !leaves.some((n) => isHighlighted(n.member))) scale.append(' · Selected protein is outside this tree.');
+      if (supportMeta) {
+        const detail = `${supportMeta.circular ? 'Circular block-resampled' : 'Block-resampled'} SH-aLRT` +
+          (supportMeta.reps && supportMeta.block ? ` (${fmt(supportMeta.reps)} reps, block ${supportMeta.block})` : '');
+        scale.insertAdjacentHTML('beforeend', `<span class="phylo-support-legend" title="${esc(detail)}">
+          <span>SH-aLRT:</span><span><i class="phylo-support-hi" aria-hidden="true"></i>≥80%</span><span><i class="phylo-support-mid" aria-hidden="true"></i>50–&lt;80%</span><span><i class="phylo-support-lo" aria-hidden="true"></i>&lt;50%</span></span>`);
+      }
       if (selected) showActions(selected);
       matchLeaves();
       if (center) {

@@ -581,8 +581,18 @@ button.phylo-chip:disabled { opacity: .55; cursor: default; }
 .phylo-tree-guides { opacity: .35; stroke-dasharray: 2 3; }
 .phylo-lineage { stroke: var(--accent); stroke-width: 1.8; pointer-events: none; }
 .phylo-support { fill: var(--phylo-branch); }
-.phylo-tree-scale { display: flex; align-items: center; gap: 9px; padding: 6px 14px; color: var(--phylo-ink); font-size: 10.5px; }
+.phylo-support-hi { --support-color: #68d6aa; }
+.phylo-support-mid { --support-color: #f3c86a; }
+.phylo-support-lo { --support-color: #ff9b9b; }
+[data-theme="light"] .phylo-support-hi { --support-color: #08704c; }
+[data-theme="light"] .phylo-support-mid { --support-color: #855200; }
+[data-theme="light"] .phylo-support-lo { --support-color: #ad3038; }
+.phylo-support:is(.phylo-support-hi, .phylo-support-mid, .phylo-support-lo) { fill: var(--support-color); }
+.phylo-tree-scale { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; padding: 6px 14px; color: var(--phylo-ink); font-size: 10.5px; overflow-wrap: anywhere; }
 .phylo-tree-scale svg { flex: none; }
+.phylo-support-legend { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; max-width: 100%; }
+.phylo-support-legend > span { white-space: nowrap; }
+.phylo-support-legend i { display: inline-block; width: 8px; height: 8px; margin-right: 3px; border-radius: 50%; background: var(--support-color); }
 .phylo-leaf {
   display: flex; gap: 7px; align-items: center; height: 22px; width: 100%; padding: 0 6px;
   border: 0; border-radius: 5px; background: transparent; color: var(--fg);

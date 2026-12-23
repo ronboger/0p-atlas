@@ -7,6 +7,7 @@ import json
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -18,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import phylo_store as P  # noqa: E402
 import server as S  # noqa: E402
+
+
+NO_BRANCH_SUPPORTS = {"joint_ml": None, "struct_ml": None, "struct_dist": None}
 
 
 def _read_zip(payload: bytes) -> dict[str, bytes]:
@@ -158,6 +162,135 @@ def test_missing_core_tracks_emit_blank_cells_not_zeros():
     assert meta["branch_stats"]["r"] is None
 
 
+@pytest.mark.parametrize(("newick", "counts"), [
+    (
+        "[&U](('A,);[leaf]':0.1,'O''Brien':0.2)[node (]0.0000:0.3,"
+        "(C,D,E)'0.9520'[outer [nested] comment]:0.4,(F,G)1.0000:0.5,H)0.1000[root]:0.0;",
+        (3, 3),
+    ),
+    ("((A,B):0.1,(C,D)[0.9]:0.2,(E,F)NaN,(G,H)'',(I,J)1e999,(K,L)inf,(M,N)clade)0.8;", (0, 7)),
+    ("(A:0.2,B:0.2,C:0.2)0.9520;", (0, 0)),
+    (None, (0, 0)),
+])
+def test_inspect_newick_supports(newick, counts):
+    assert P._inspect_newick_supports(newick) == counts
+
+
+@pytest.fixture
+def synthetic_core(tmp_path):
+    def build(n_members, **blob):
+        fid = "123"
+        blob["member_ids"] = np.arange(n_members)
+        profile = P._Profile(
+            index=0, n_members=n_members, width=1, n_human=0, dark_frac=1.0, mean_cc=0.0,
+            tier="unannotated_other", counts={"Bacteria": n_members}, rep="",
+            pfam=None, pgap=None, annotation_name=None, search_text="",
+        )
+        store = object.__new__(P.PhyloStore)
+        store._sto = P._StockholmArchive(tmp_path)
+        store._events = {"invisible_sites": {}, "core_loss": {}}
+        store._catalog = {fid: profile}
+        store._atlas = SimpleNamespace(
+            family_payload=lambda _: blob, protein_flags=np.zeros(n_members, dtype=np.uint8)
+        )
+        store._member_brief = lambda dom_id, *_: {"uniprot": f"P{dom_id + 1}", "dom_id": dom_id}
+        store._attached_members = lambda *_: (0, [])
+        store._logo = lambda _: None
+        family = store.get_family(fid, SimpleNamespace(cached_meta=lambda _: {}))
+        _, payload = store._build_core_export(fid, family, blob, profile)
+        files = _read_zip(payload)
+        meta = json.loads(files["metadata.json"])
+        readme = files["README.txt"].decode("utf-8")
+        assert family["has_branch_supports"] is meta["has_branch_supports"]
+        assert family["branch_supports"] == meta["branch_supports"]
+        assert set(family["trees"]) == {"default_tree", *NO_BRANCH_SUPPORTS}
+        assert f"  - {meta['branch_support_note']}" in readme
+        return meta, readme
+
+    return build
+
+
+def test_core_export_with_sh_alrt_supports(synthetic_core):
+    meta, readme = synthetic_core(
+        4,
+        newick_0p_ml="((P1:0.1,P2:0.1)0.0000:0.2,P3:0.1,P4:0.1);",
+        newick_joint_ml="((P1:0.1,P3:0.1)0.9520:0.2,P2:0.1,P4:0.1);",
+        newick_0p_tree="((P1:0.1,P2:0.1):0.2,P3:0.1,P4:0.1);",
+        branch_stats={"sh_alrt": {
+            "method": "SH-aLRT", "newick_scale": "fraction", "reps": 1000, "block": 10, "circular": True,
+            "trees": {"struct_ml": {}, "joint_ml": {}},
+        }},
+    )
+    expected = {
+        "method": "SH-aLRT", "newick_scale": "fraction", "reps": 1000, "block": 10, "circular": True,
+        "n_supported": 1, "n_internal": 1,
+    }
+    assert meta["has_branch_supports"] is True
+    assert meta["branch_supports"] == {"struct_ml": expected, "joint_ml": expected, "struct_dist": None}
+    assert "SH-aLRT branch supports are included in joint_ml, struct_ml" in readme
+    assert "fraction scale (0.0000–1.0000). Multiply by 100 for %" in readme
+    assert "1,000 circular block replicates, block length 10" in readme
+    assert "struct_dist carries branch lengths only" in readme
+
+
+def test_three_member_core_export_has_no_splits_to_test(synthetic_core):
+    meta, readme = synthetic_core(
+        3,
+        newick_0p_ml="(P1:0.1,P2:0.1,P3:0.1)1.0000;",
+        branch_stats={"sh_alrt": {"trees": {"struct_ml": {}}}},
+    )
+    assert meta["has_branch_supports"] is False
+    assert meta["branch_supports"] == NO_BRANCH_SUPPORTS
+    assert "fewer than 4 members have no nontrivial internal unrooted splits to test" in readme
+
+
+def test_v1_core_export_reports_branch_lengths_only(synthetic_core):
+    meta, readme = synthetic_core(
+        4,
+        newick_0p_ml="((P1:0.1,P2:0.1):0.2,P3:0.1,P4:0.1);",
+        newick_joint_ml="((P1:0.1,P3:0.1):0.2,P2:0.1,P4:0.1);",
+        branch_stats={"model": "bm_polynull"},
+    )
+    assert meta["has_branch_supports"] is False
+    assert meta["branch_supports"] == NO_BRANCH_SUPPORTS
+    assert "Newick trees for this family carry branch lengths only" in readme
+
+
+def test_branch_support_summary_rejects_partial_and_unvalidated_labels():
+    trees = {
+        "struct_ml": "((A,B)0.9520,(C,D):0.1,E);",
+        "joint_ml": "((A,C)0.9520,B,D,E);",
+        "struct_dist": "((A,B)1.0000,C,D,E);",
+    }
+    branch_stats = {"sh_alrt": {"trees": {"struct_ml": {}}}}
+    assert P._branch_support_summary(trees, branch_stats) == (False, NO_BRANCH_SUPPORTS)
+
+
+@pytest.mark.parametrize(("prefix", "builder", "source"), [
+    ("nb", "build_neighborhood_phylo", "neighborhood_3d"),
+    ("deep", "build_deep_phylo", "deep_3d"),
+])
+def test_live_families_report_no_branch_supports(prefix, builder, source):
+    store = object.__new__(P.PhyloStore)
+    state = SimpleNamespace(base=SimpleNamespace(lookup=lambda _: 1))
+    newick = "((P1:0.1,P2:0.1):0.2,P3:0.1,P4:0.1);"
+    trees = {"joint_ml": None, "struct_ml": None, "struct_dist": None, "default_tree": None}
+    live = {"source": source, "query_uniprot": "P1", "trees": trees}
+    if prefix == "nb":
+        trees.update(struct_dist=newick, default_tree="struct_dist")
+    else:
+        live["domain_trees"] = [{"id": "1", "newick": newick}]
+    with patch.object(store, builder, side_effect=lambda *args, **kwargs: live.copy()):
+        family = store.get_family(f"{prefix}:P1", state)
+        _, payload = store.build_family_export(f"{prefix}:P1", state)
+    assert family["trees"] == trees
+    assert family["has_branch_supports"] is False
+    assert family["branch_supports"] == NO_BRANCH_SUPPORTS
+    meta = json.loads(_read_zip(payload)["metadata.json"])
+    assert meta["has_branch_supports"] is False
+    assert "branch lengths only" in meta["branch_support_note"]
+
+
 @pytest.fixture(scope="module")
 def client():
     if not (S.PHYLO_DIR / "atlas_export" / "family_index.json").is_file() or not S.META.is_file():
@@ -219,9 +352,17 @@ def test_dark_family_export_bundle_complete(client):
     assert meta["n_members"] == 49
     assert meta["msa_width"] == 89
     assert meta["alignment_included"] is True
-    assert meta["has_branch_supports"] is False
     assert set(meta["trees_included"]) == {"joint_ml", "struct_ml", "struct_dist"}
     assert meta["branch_stats"]["model"] == "bm_polynull"
+    sh_trees = (meta["branch_stats"].get("sh_alrt") or {}).get("trees") or {}
+    supported_trees = set()
+    for key in meta["trees_included"]:
+        n_supported, n_internal = P._inspect_newick_supports(files[f"trees/{key}.nwk"].decode("utf-8"))
+        if sh_trees.get(key) is not None and n_internal > 0 and n_supported == n_internal:
+            supported_trees.add(key)
+    assert meta["has_branch_supports"] is fam_json["has_branch_supports"] is bool(supported_trees)
+    assert meta["branch_supports"] == fam_json["branch_supports"]
+    assert {key for key, support in meta["branch_supports"].items() if support is not None} == supported_trees
 
     sto = files["alignment.sto"].decode("utf-8")
     assert sto.startswith("# STOCKHOLM 1.0")
@@ -283,6 +424,8 @@ def test_live_homolog_and_deep_exports_full_resolution(client):
     fam_nb = client.get("/api/phylo/family/nb:Q99ZW2").json()
     assert "_full_tracks" not in fam_nb
     assert fam_nb["msa_tracks"]["step"] == 2
+    assert fam_nb["has_branch_supports"] is False
+    assert fam_nb["branch_supports"] == NO_BRANCH_SUPPORTS
 
     r_nb = client.get("/api/phylo/family/nb:Q99ZW2/export")
     assert r_nb.status_code == 200
@@ -296,9 +439,14 @@ def test_live_homolog_and_deep_exports_full_resolution(client):
     _, nb_cols = _parse_tsv(f_nb["columns.tsv"])
     assert len(nb_cols) == msa_width
     assert nb_cols[0]["col"] == "1" and nb_cols[-1]["col"] == str(msa_width)
-    assert json.loads(f_nb["metadata.json"])["track_step"] == 1
+    nb_meta = json.loads(f_nb["metadata.json"])
+    assert nb_meta["track_step"] == 1
+    assert nb_meta["has_branch_supports"] is False
 
     # U2UMQ6 (AsCas12a) is >1,200 aa too: deep export MUST keep all query columns
+    fam_deep = client.get("/api/phylo/family/deep:U2UMQ6").json()
+    assert fam_deep["has_branch_supports"] is False
+    assert fam_deep["branch_supports"] == NO_BRANCH_SUPPORTS
     r_deep = client.get("/api/phylo/family/deep:U2UMQ6/export")
     assert r_deep.status_code == 200
     assert r_deep.headers["content-disposition"] == 'attachment; filename="0p-atlas-domains-U2UMQ6.zip"'
@@ -308,7 +456,9 @@ def test_live_homolog_and_deep_exports_full_resolution(client):
     recs_deep = _parse_fasta(f_deep["alignment.fasta"].decode("utf-8"))
     _, deep_cols = _parse_tsv(f_deep["columns.tsv"])
     assert len(deep_cols) == len(recs_deep[0][1])
-    assert json.loads(f_deep["metadata.json"])["track_step"] == 1
+    deep_meta = json.loads(f_deep["metadata.json"])
+    assert deep_meta["track_step"] == 1
+    assert deep_meta["has_branch_supports"] is False
 
 
 def test_unknown_family_export_returns_404(client):
