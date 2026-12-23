@@ -2,6 +2,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -9,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from phylo_store import PhyloStore, _Profile
 
 
-def profile(pfam='', pgap='', rep='REP'):
-    row = dict(profile_idx=0, n_members=10, msa_width=4, n_human=0,
+def profile(pfam='', pgap='', rep='REP', n_members=10):
+    row = dict(profile_idx=0, n_members=n_members, msa_width=4, n_human=0,
                dark_frac=0.5, mean_cc=0, superkingdom_counts='{}',
                rep_accession=rep, novelty_tier='', pfam39_top_name=pfam,
                pfam39_top_acc='PF1' if pfam else '', pfam39_evalue=0,
@@ -75,3 +76,60 @@ def test_metadata_search_fallback():
                            base=SimpleNamespace(lookup=lambda _: 7),
                            cached_meta=lambda ids: {7: {'title': 'RNA-guided endonuclease IscB', 'aliases': ['IscB']}})
     assert s.search_families('IscB', s=meta)[0]['display_name'] == 'RNA-guided endonuclease IscB'
+
+
+def test_search_cas9_prioritizes_live_tree_over_tiny_catalog_match():
+    s = store(profile('Cas9', rep='J7RUA5', n_members=2))
+    s._catalog = {'60651': s._catalog['1'],
+                  '2': profile('Tetratricopeptide repeat protein', n_members=2),
+                  '46364': profile(rep='A0A5C9CAS9', n_members=2)}
+    s._search_index = [(fid, p.search_text) for fid, p in s._catalog.items()]
+    s._atlas.family_id_for_protein = lambda _: None
+    s._placement_class = [1]
+    s._placement_indices = lambda _: [0]
+    s._slots = {'family_id': [2]}
+    hit = {'dom_id': 0, 'uniprot': 'Q99ZW2', 'title': 'CRISPR-associated endonuclease Cas9',
+           'organism': 'Streptococcus pyogenes', 'match_source': 'crispr_curated'}
+
+    def taxonomy(dom_id):
+        return {'superkingdom_name': 'Eukaryota' if dom_id == 20 else 'Bacteria',
+                'is_human': dom_id == 20}
+
+    state = SimpleNamespace(
+        base=SimpleNamespace(N=21),
+        top_t=np.array([range(1, 21)]),
+        top_tm_q=np.full((1, 20), .4),
+        meta=SimpleNamespace(search=lambda *args, **kwargs: [hit], taxonomy_brief=taxonomy),
+    )
+
+    items = s.search_families('cas9', s=state)
+    assert [item['family_id'] for item in items] == ['nb:Q99ZW2', '60651']
+    live = items[0]
+    assert live['display_name'] == hit['title']
+    assert live['n_members'] == 21
+    assert live['is_live'] is True
+    assert live['superkingdom_counts']['Bacteria'] == 20
+    assert live['superkingdom_counts']['Eukaryota'] == live['n_human'] == 1
+
+
+def test_search_kinase_preserves_large_catalog_match():
+    s = store(profile('Pkinase', n_members=500))
+    s._atlas.family_id_for_protein = lambda _: None
+    hit = {'dom_id': 0, 'uniprot': 'P12345', 'title': 'Protein kinase', 'gene': 'kinase'}
+    state = SimpleNamespace(meta=SimpleNamespace(search=lambda *args, **kwargs: [hit]))
+
+    items = s.search_families('kinase', s=state)
+    assert [item['family_id'] for item in items] == ['1', 'nb:P12345']
+    assert items[0]['n_members'] == 500
+
+
+@pytest.mark.parametrize(('query', 'expected'), [('IscB', 'nb:B5W0T1'), ('b5w0t1', 'nb:B5W0T1'), ('1', '1')])
+def test_search_tiny_family_with_live_representative(query, expected):
+    s = store(profile('IscB', rep='B5W0T1', n_members=2))
+    s._atlas.family_id_for_protein = lambda _: '1'
+    hit = {'dom_id': 0, 'uniprot': 'B5W0T1', 'title': 'RNA-guided endonuclease IscB'}
+    state = SimpleNamespace(meta=SimpleNamespace(search=lambda *args, **kwargs: [hit]))
+
+    items = s.search_families(query, s=state)
+    assert [item['family_id'] for item in items] == [expected]
+    assert items[0]['n_members'] == (1 if expected.startswith('nb:') else 2)

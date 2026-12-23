@@ -2288,12 +2288,22 @@ self.onmessage = async (e) => {
   function syncPhyloCards() {
     const cards = [...$('phylo-families').querySelectorAll('.phylo-family-card')];
     const current = cards.find((card) => card.dataset.family === String(phylo.family?.family_id));
+    const liveId = 'nb:' + phylo.context?.protein?.uniprot;
     const active = current ?? (['neighborhood_3d', 'deep_3d'].includes(phylo.family?.source)
-      ? cards.find((card) => card.dataset.family === String(phylo.context?.summary.family_id))
+      ? cards.find((card) => card.dataset.family === liveId)
+        ?? cards.find((card) => card.dataset.family === String(phylo.context?.summary?.family_id))
       : null);
     for (const card of cards) card.setAttribute('aria-pressed', card === active);
   }
+  let phyloSearchTimer = null;
+  let phyloSelectFirst = false;
+  function selectFirstPhyloResult(query) {
+    if (phylo.items.length) selectPhyloCard(phylo.items[0].family_id);
+    else if (/^[A-Z0-9]{6,10}$/i.test(query) && /\d/.test(query)) openProteinPhylo(query);
+  }
   async function loadPhyloList(append = false) {
+    clearTimeout(phyloSearchTimer);
+    phyloSearchTimer = null;
     phylo.listRequest?.abort();
     const request = new AbortController();
     phylo.listRequest = request;
@@ -2301,7 +2311,7 @@ self.onmessage = async (e) => {
     const query = phylo.query, offset = append ? phylo.next : 0;
     more.classList.add('hidden');
     if (!append) $('phylo-families').replaceChildren();
-    status.textContent = 'Loading families…';
+    status.textContent = query ? 'Searching trees…' : 'Loading families…';
     try {
       const path = query ? `search?q=${encodeURIComponent(query)}` : `discoveries?kind=${phyloFeedApiKind(phylo.kind)}&offset=${offset}`;
       const result = await phyloFetch(path, request.signal);
@@ -2310,11 +2320,12 @@ self.onmessage = async (e) => {
       phylo.items = append ? [...phylo.items, ...items] : items;
       phylo.total = query ? items.length : result.total;
       phylo.next = offset + items.length;
-      status.textContent = phylo.total ? `${fmt(phylo.total)}${query ? ' matching' : ''} families`
-        : 'No matching families';
+      const resultType = query && items.some((item) => String(item.family_id).startsWith('nb:')) ? 'trees' : 'families';
+      status.textContent = phylo.total ? `${fmt(phylo.total)}${query ? ' matching' : ''} ${resultType}`
+        : `No matching ${query ? 'trees' : 'families'}`;
       more.classList.toggle('hidden', Boolean(query) || !items.length || phylo.next >= phylo.total);
       const cards = items.map((item) => `<button class="phylo-family-card" data-family="${esc(item.family_id)}" aria-pressed="false">
-        <strong>${esc(item.display_name)}</strong><span class="phylo-card-count mono">${fmt(item.n_members)} members</span>
+        <strong>${esc(item.display_name)}</strong><span class="phylo-card-count mono">${fmt(item.n_members)} ${String(item.family_id).startsWith('nb:') ? 'homologs' : 'members'}</span>
         ${phyloComposition(item.superkingdom_counts)}
         <span class="phylo-card-note" title="${esc(item.note || item.rep_title || '')}">${esc(item.note || item.badges?.[0] || item.rep_title || '')}</span>
       </button>`).join('');
@@ -2323,6 +2334,7 @@ self.onmessage = async (e) => {
       syncPhyloCards();
       if (items.length && !query && (S.phyloOpen || (!$('family-extra').hidden && $('family-extra').dataset.kind === 'browse')) && !phylo.family && !phylo.familyRequest && !phylo.context) loadPhyloFamily(items[0].family_id);
       if (!items.length && !phylo.family && !phylo.familyRequest && !phylo.context) phyloMessage('Choose a discovery feed or search for a family.');
+      if (phyloSelectFirst) selectFirstPhyloResult(query);
     } catch {
       if (request.signal.aborted) return;
       status.textContent = 'Families could not be loaded.';
@@ -2331,34 +2343,40 @@ self.onmessage = async (e) => {
     } finally {
       if (phylo.listRequest === request) {
         phylo.listRequest = null;
+        phyloSelectFirst = false;
         more.textContent = (phylo.next > offset && phylo.next < phylo.total) ? 'Load more families' : 'Retry';
       }
     }
   }
-  let phyloSearchTimer;
   $('phylo-search').oninput = (e) => {
     clearTimeout(phyloSearchTimer);
     phylo.listRequest?.abort();
+    phyloSelectFirst = false;
     phylo.query = e.target.value.trim();
     phylo.next = 0;
     phylo.items = [];
     $('phylo-families').replaceChildren();
     $('phylo-more').classList.add('hidden');
-    $('phylo-results-meta').textContent = 'Loading families…';
+    $('phylo-results-meta').textContent = phylo.query ? 'Searching trees…' : 'Loading families…';
     renderPhyloFeeds();
     phyloSearchTimer = setTimeout(loadPhyloList, 190);
   };
   $('phylo-search').onkeydown = (e) => {
     if (e.key === 'Escape') { e.target.blur(); return; }
     if (e.key !== 'Enter') return;
+    e.preventDefault();
     const q = e.target.value.trim();
-    if (q && /^[A-Z0-9]{6,10}$/i.test(q) && /\d/.test(q)) openProteinPhylo(q);
-    else if (!phylo.listRequest && phylo.items.length) selectPhyloCard(phylo.items[0].family_id);
+    if (phyloSearchTimer !== null || phylo.listRequest) {
+      phyloSelectFirst = Boolean(q);
+      if (phyloSearchTimer !== null) loadPhyloList();
+    } else {
+      selectFirstPhyloResult(q);
+    }
   };
   $('phylo-feeds').onclick = (e) => {
     const chip = e.target.closest('[data-kind]');
     if (!chip) return;
-    clearTimeout(phyloSearchTimer);
+    phyloSelectFirst = false;
     phylo.kind = chip.dataset.kind;
     phylo.feedActive = true;
     phylo.query = $('phylo-search').value = '';
