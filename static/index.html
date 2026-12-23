@@ -265,6 +265,7 @@ html, body { overflow: auto; height: auto; }
       <button id="inspect-family">View Phylogeny &amp; MSA <span>→</span></button>
     </div>
     <div class="hits-title"><strong>Closest structures</strong><button class="link" id="all-hits"></button></div>
+    <button id="hits-summary" class="hits-summary" type="button" hidden></button>
     <div id="two-hits"></div>
   </section>
   <button id="record-back" class="btn" hidden>← Back to structure</button>
@@ -531,6 +532,7 @@ html, body { overflow: auto; height: auto; }
 </div>
 <dialog id="hit-picker" class="inspect-ui" aria-labelledby="hit-heading">
   <div class="hits-title"><h2 id="hit-heading" tabindex="-1"></h2><button id="close-hits" aria-label="Close match list">×</button></div>
+  <div id="hit-distribution" hidden></div>
   <input id="filter-hits" type="search" aria-label="Filter structures" autocomplete="off" placeholder="Find a protein or organism…">
   <div class="fit-check"><p id="identity-note" title="Identical amino acids divided by all aligned pairs. X never counts as a match." hidden>Lowest sequence identity first</p>
     <button class="link" id="check-distances" type="button" hidden>Check 3D distances</button>
@@ -539,6 +541,7 @@ html, body { overflow: auto; height: auto; }
   </div>
   <label id="partner-filter" hidden><input type="checkbox" id="only-partners"><span></span></label>
   <div id="hit-list"></div>
+  <div id="hit-more-wrap" hidden><button id="load-more-hits" type="button"></button></div>
 </dialog>
 
 <div id="tooltip" class="glass mono hidden"></div>

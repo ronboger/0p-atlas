@@ -1,9 +1,10 @@
 FROM python:3.12-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY tools/fast_star_msa.c tools/fast_ca_feat.c tools/build_pdb_titles.cpp ./tools/
+COPY tools/fast_star_msa.c tools/fast_ca_feat.c tools/fast_superpose.c tools/build_pdb_titles.cpp ./tools/
 RUN mkdir bin && gcc -O3 -fPIC -shared -o bin/libfast_star_msa.so tools/fast_star_msa.c -lm && \
     gcc -O3 -fPIC -shared -ffp-contract=off -o bin/libfast_ca_feat.so tools/fast_ca_feat.c -lm && \
+    gcc -O3 -fPIC -shared -o bin/libfast_superpose.so tools/fast_superpose.c -lm && \
     g++ -O3 -std=c++17 -pthread -o bin/scan_pdb_titles tools/build_pdb_titles.cpp && \
     pip wheel --no-cache-dir --no-deps --wheel-dir /wheels \
       https://github.com/qiyunzhu/bmel/archive/c6e7dae03df78af9085b13cc8e46aa995d0fa2383d3465528c7f5ff89b1c3e28.tar.gz

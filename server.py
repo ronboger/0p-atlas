@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import ctypes
 import datetime
 import gzip
 import hashlib
@@ -1847,7 +1848,32 @@ def tm_superpose(A: np.ndarray, B: np.ndarray, d0: float, Lnorm: int, n_iter: in
     return best
 
 
-def dp_align(A: np.ndarray, B: np.ndarray, d0: float, gap: float = -0.6) -> np.ndarray:
+_FAST_SUPERPOSE_LIB = None
+_FAST_SUPERPOSE_TRIED = False
+
+
+def _get_fast_superpose_lib():
+    global _FAST_SUPERPOSE_LIB, _FAST_SUPERPOSE_TRIED
+    if not _FAST_SUPERPOSE_TRIED:
+        _FAST_SUPERPOSE_TRIED = True
+        lib_path = Path(__file__).resolve().parent / "bin" / "libfast_superpose.so"
+        if lib_path.is_file():
+            try:
+                lib = ctypes.CDLL(str(lib_path))
+                lib.dp_align_f32.argtypes = [
+                    ctypes.POINTER(ctypes.c_float), ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_float), ctypes.c_int,
+                    ctypes.c_float, ctypes.c_float,
+                    ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+                ]
+                lib.dp_align_f32.restype = ctypes.c_int
+                _FAST_SUPERPOSE_LIB = lib
+            except OSError:
+                _FAST_SUPERPOSE_LIB = None
+    return _FAST_SUPERPOSE_LIB
+
+
+def _dp_align_numpy(A: np.ndarray, B: np.ndarray, d0: float, gap: float = -0.6) -> np.ndarray:
     """Semi-global (free end gaps) linear-gap DP on S_ij = 1/(1+(d_ij/d0)^2), row-vectorised:
     H[i,j] = max(H[i-1,j-1]+S, H[i-1,j]+g, H[i,j-1]+g); the in-row left term uses a cummax trick."""
     L1, L2 = len(A), len(B)
@@ -1892,6 +1918,30 @@ def dp_align(A: np.ndarray, B: np.ndarray, d0: float, gap: float = -0.6) -> np.n
     return np.array(pairs, dtype=np.int64).reshape(-1, 2)
 
 
+def dp_align(A: np.ndarray, B: np.ndarray, d0: float, gap: float = -0.6) -> np.ndarray:
+    """Semi-global TM-style DP alignment; uses bin/libfast_superpose.so when available."""
+    L1, L2 = len(A), len(B)
+    if L1 == 0 or L2 == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    lib = _get_fast_superpose_lib()
+    if lib is not None and A.ndim == 2 and B.ndim == 2 and A.shape[1] == 3 and B.shape[1] == 3:
+        Af = np.ascontiguousarray(A, dtype=np.float32)
+        Bf = np.ascontiguousarray(B, dtype=np.float32)
+        cap = min(L1, L2)
+        out_a = np.empty(cap, dtype=np.int32)
+        out_b = np.empty(cap, dtype=np.int32)
+        n = lib.dp_align_f32(
+            Af.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), L1,
+            Bf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), L2,
+            ctypes.c_float(d0), ctypes.c_float(gap),
+            out_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_b.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        if n >= 0:
+            return np.column_stack((out_a[:n], out_b[:n])).astype(np.int64, copy=False)
+    return _dp_align_numpy(A, B, d0, gap)
+
+
 def load_chain(acc: str, exact: bool = False) -> dict:
     """CA trace for one accession. Coordinates come from the binary .ca mmap (~1 ms, identical to the PDB to
     float32 precision); per-residue pLDDT/title come from the PDB only if it is already parsed in memory (or
@@ -1921,6 +1971,62 @@ def load_chain(acc: str, exact: bool = False) -> dict:
             "plddt_source": src, "coord_source": "binary:" + Path(CA.prefix).name + ".ca", "title_pending": pending}
 
 
+def _refine_seed(X: np.ndarray, Y: np.ndarray, d0: float, Lmin: int,
+                 tm0: float, R: np.ndarray, t: np.ndarray, max_iters: int):
+    best = None
+    for _ in range(max_iters):
+        pairs = dp_align(X @ R.T + t, Y, d0)
+        if len(pairs) < 3:
+            break
+        tm, R2, t2 = tm_superpose(X[pairs[:, 0]], Y[pairs[:, 1]], d0, Lmin)
+        if best is None or tm > best[0]:
+            best = (tm, R2, t2, pairs)
+        if tm <= tm0 + 1e-4:
+            break
+        tm0, R, t = tm, R2, t2
+    return best
+
+
+def _shard3d_span_seeds(acc1: str, acc2: str, X: np.ndarray, Y: np.ndarray, d0: float, Lmin: int):
+    """If Stage-3 Shard3DStore has stored alignment bounds for (acc1, acc2), build fast initial seeds."""
+    if SHARD3D is None or BASE is None:
+        return []
+    i1, i2 = BASE.lookup(acc1), BASE.lookup(acc2)
+    if i1 is None or i2 is None:
+        return []
+    try:
+        span = SHARD3D.pair_span(i1, i2)
+        if span is None:
+            rev = SHARD3D.pair_span(i2, i1)
+            if rev is not None:
+                span = (rev[2], rev[3], rev[0], rev[1], rev[4])
+    except (OSError, IndexError, ValueError):
+        return []
+    if span is None:
+        return []
+    q0, q1, t0, t1, stored_tm = span
+    L1, L2 = len(X), len(Y)
+    # Stored Stage-3 q_end/t_end are inclusive 0-based residue indices.
+    q0, q1_ex = max(0, min(q0, L1)), max(0, min(q1 + 1, L1))
+    t0, t1_ex = max(0, min(t0, L2)), max(0, min(t1 + 1, L2))
+    lq, lt = q1_ex - q0, t1_ex - t0
+    if lq < 5 or lt < 5:
+        return []
+    seeds = []
+    # Seed 1: linearly resampled correspondence across the stored Stage-3 span
+    m = min(lq, lt)
+    ia = np.linspace(q0, q1_ex - 1, m).round().astype(np.int64)
+    jb = np.linspace(t0, t1_ex - 1, m).round().astype(np.int64)
+    seeds.append((stored_tm, *tm_superpose(X[ia], Y[jb], d0, Lmin, n_iter=3, quick=True)))
+    # Seed 2: gapless alignment anchored at span start
+    ov = min(L1 - q0, L2 - t0)
+    if ov >= 5:
+        ia2 = np.arange(q0, q0 + ov)
+        jb2 = np.arange(t0, t0 + ov)
+        seeds.append((stored_tm, *tm_superpose(X[ia2], Y[jb2], d0, Lmin, n_iter=3, quick=True)))
+    return seeds
+
+
 def superpose(acc1: str, acc2: str, exact: bool = False) -> dict:
     t0 = time.time()
     p1, p2 = load_chain(acc1, exact), load_chain(acc2, exact)
@@ -1930,7 +2036,29 @@ def superpose(acc1: str, acc2: str, exact: bool = False) -> dict:
         raise HTTPException(422, "structures too short to superpose")
     Lmin = min(L1, L2)
     d0 = d0_of(Lmin)
-    # 1) gapless threading seeds on a coarse shift grid
+    big = L1 * L2 > 2_000_000
+    max_iters = 2 if big else 3
+    best = None
+
+    # Fast path: seed from stored Stage-3 Shard3D span when present.
+    # If DP refinement matches/exceeds the stored Stage-3 TM-score (within 0.03), skip the 96-seed scan.
+    span_seeds = _shard3d_span_seeds(p1["uniprot"], p2["uniprot"], X, Y, d0, Lmin)
+    stored_tm_target = 0.0
+    if span_seeds:
+        stored_tm_target = span_seeds[0][0]
+        span_seeds.sort(key=lambda s: -s[1])
+        for _st, tm0, R, t in span_seeds[:2]:
+            cand = _refine_seed(X, Y, d0, Lmin, tm0, R, t, max_iters)
+            if cand is not None and (best is None or cand[0] > best[0]):
+                best = cand
+        if best is not None and stored_tm_target >= 0.35 and best[0] >= max(0.35, stored_tm_target - 0.03):
+            tm, R, t, pairs = best
+            return _superposition_result(
+                p1, p2, pairs, tm, R, t, t0,
+                "Stage-3 span-seeded TM-style DP + Kabsch",
+            )
+
+    # Full fallback: gapless threading seeds on a coarse shift grid
     stride = max(1, (L1 + L2) // 96)
     min_ov = max(5, Lmin // 3)
     seeds = []
@@ -1943,24 +2071,15 @@ def superpose(acc1: str, acc2: str, exact: bool = False) -> dict:
         tm, R, t = tm_superpose(X[ia], Y[jb], d0, Lmin, n_iter=2, quick=True)
         seeds.append((tm, R, t))
     seeds.sort(key=lambda s: -s[0])
-    big = L1 * L2 > 2_000_000
-    best = None
     for tm0, R, t in seeds[: (2 if big else 3)]:
-        for _ in range(2 if big else 3):
-            pairs = dp_align(X @ R.T + t, Y, d0)
-            if len(pairs) < 3:
-                break
-            tm, R2, t2 = tm_superpose(X[pairs[:, 0]], Y[pairs[:, 1]], d0, Lmin)
-            if best is None or tm > best[0]:
-                best = (tm, R2, t2, pairs)
-            if tm <= tm0 + 1e-4:
-                break
-            tm0, R, t = tm, R2, t2
+        cand = _refine_seed(X, Y, d0, Lmin, tm0, R, t, max_iters)
+        if cand is not None and (best is None or cand[0] > best[0]):
+            best = cand
     if best is None:
         raise HTTPException(500, "superposition failed")
     tm, R, t, pairs = best
     return _superposition_result(p1, p2, pairs, tm, R, t, t0,
-                                 "numpy TM-style: gapless threading seeds -> iterative DP(S=1/(1+(d/d0)^2), gap -0.6) + Kabsch")
+                                 "TM-style: gapless threading seeds -> iterative DP(S=1/(1+(d/d0)^2), gap -0.6) + Kabsch")
 
 
 def _superposition_result(p1, p2, pairs, tm, R, t, t0, method):
@@ -2224,6 +2343,30 @@ class Shard3DStore:
 
     def count(self, dom_id: int) -> int:
         return int(self.cnt_of[dom_id]) if int(self.shard_of[dom_id]) < 32 else 0
+
+    def pair_span(self, q_id: int, t_id: int) -> tuple[int, int, int, int, float] | None:
+        """Return (q_start, q_end, t_start, t_end, tm_max) for edge (q_id -> t_id), or None."""
+        if not 0 <= q_id < len(self.shard_of):
+            return None
+        sid, cnt = int(self.shard_of[q_id]), int(self.cnt_of[q_id])
+        if sid >= 32 or cnt == 0:
+            return None
+        off = int(self.off_of[q_id])
+        try:
+            tids = self._read_arr(sid, "tids.u32", np.uint32, off, cnt)
+            hits = np.flatnonzero(tids == np.uint32(t_id))
+            if len(hits) == 0:
+                return None
+            idx = off + int(hits[0])
+            q0 = int(self._read_arr(sid, "q_start.u16", np.uint16, idx, 1)[0])
+            q1 = int(self._read_arr(sid, "q_end.u16", np.uint16, idx, 1)[0])
+            t0 = int(self._read_arr(sid, "t_start.u16", np.uint16, idx, 1)[0])
+            t1 = int(self._read_arr(sid, "t_end.u16", np.uint16, idx, 1)[0])
+            tm_q = float(self._read_arr(sid, "tm.f32", np.float32, idx, 1)[0])
+            tm_t = float(self._read_arr(sid, "tm_t.f32", np.float32, idx, 1)[0])
+            return q0, q1, t0, t1, max(tm_q, tm_t)
+        except (OSError, IndexError, ValueError):
+            return None
 
     def domain_edges(self, dom_id: int) -> dict[str, np.ndarray] | None:
         if not 0 <= dom_id < len(self.shard_of):

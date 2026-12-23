@@ -170,6 +170,25 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 #protein-card .hits-title { margin-top:13px; font-size:13.5px; border-bottom:1px solid var(--edge); }
 .hits-title strong { font-weight:550; }
 #all-hits { min-height:34px; padding:0 0 0 14px; }
+.hits-summary { display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%; padding:6px 2px 4px;
+  color:var(--muted); font-size:12px; text-align:left; border-bottom:1px solid var(--line); }
+.hits-summary:hover { color:var(--fg); }
+.hits-summary svg { width:76px; height:16px; flex-shrink:0; display:block; }
+#hit-distribution { margin:10px 0 2px; padding:10px 12px 8px; border:1px solid var(--edge); border-radius:9px; background:var(--shade); }
+.dist-head { display:flex; align-items:baseline; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px; font-size:12.5px; color:var(--muted); }
+.dist-head strong { color:var(--fg); font-weight:600; }
+.dist-head .dist-same { color:var(--accent); font-weight:550; }
+.dist-svg { display:block; width:100%; height:36px; overflow:visible; }
+.dist-ref { stroke:var(--muted); stroke-opacity:.45; stroke-width:1; stroke-dasharray:3 3; }
+.dist-cut { stroke:var(--accent); stroke-opacity:.75; stroke-width:1.25; }
+.dist-fill { fill:var(--query); fill-opacity:.16; }
+.dist-line { fill:none; stroke:var(--query); stroke-width:1.6; vector-effect:non-scaling-stroke; }
+.dist-axis { display:flex; justify-content:space-between; margin-top:4px; font-size:11px; color:var(--muted); }
+#hit-more-wrap { padding-top:12px; border-top:1px solid var(--edge); margin-top:6px; }
+#load-more-hits { width:100%; min-height:38px; border-radius:8px; border:1px solid var(--edge); background:var(--shade);
+  color:var(--accent); font-size:13.5px; font-weight:550; padding:7px 12px; }
+#load-more-hits:hover:not(:disabled) { background:var(--bright); border-color:var(--muted); }
+.hit-tm { display:block; font-size:11.5px; color:var(--muted); font-family:var(--mono); }
 .sk-dot { display:inline-block; flex:none; inline-size:8px; block-size:8px; border-radius:50%; background:var(--sk-color); }
 .sk-dot.is-human { box-shadow:0 0 0 1.5px var(--accent); }
 .hit-row { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:11px; padding:9px 3px;

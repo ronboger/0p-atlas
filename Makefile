@@ -4,7 +4,7 @@ CXX ?= g++
 CFLAGS ?= -O3 -fPIC -shared
 CXXFLAGS ?= -O3 -std=c++17 -pthread
 
-.PHONY: run test native scan_pdb_titles fast_star_msa fast_ca_feat build_incoming_domain_edges clean
+.PHONY: run test native scan_pdb_titles fast_star_msa fast_ca_feat fast_superpose build_incoming_domain_edges clean
 
 run:
 	./scripts/run_atlas.sh
@@ -12,13 +12,15 @@ run:
 test:
 	$(PYTHON) tests/test_atlas.py
 
-native: scan_pdb_titles fast_star_msa fast_ca_feat build_incoming_domain_edges
+native: scan_pdb_titles fast_star_msa fast_ca_feat fast_superpose build_incoming_domain_edges
 
 scan_pdb_titles: bin/scan_pdb_titles
 
 fast_star_msa: bin/libfast_star_msa.so
 
 fast_ca_feat: bin/libfast_ca_feat.so
+
+fast_superpose: bin/libfast_superpose.so
 
 build_incoming_domain_edges: bin/build_incoming_domain_edges
 
@@ -34,6 +36,10 @@ bin/libfast_star_msa.so: tools/fast_star_msa.c
 bin/libfast_ca_feat.so: tools/fast_ca_feat.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -ffp-contract=off -o $@ $< -lm
+
+bin/libfast_superpose.so: tools/fast_superpose.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $< -lm
 
 bin/build_incoming_domain_edges: tools/build_incoming_domain_edges.cpp
 	mkdir -p bin

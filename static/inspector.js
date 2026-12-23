@@ -61,14 +61,137 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (!$('two-hits').contains(document.activeElement)) {
       $('two-hits').replaceChildren(...q.hits.slice(0,2).map(hitButton));
     }
-    text('all-hits','All '+fmt(q.hits.length));
+    const total = Math.max(q.hits.length, q.totalHits || 0);
+    text('all-hits','All '+fmt(total));
     $('all-hits').hidden=!q.hits.length;
+    renderHitsSummary();
     $('inspect-pairs').disabled=!q.hits.length;
     $('inspect-family').disabled=S.stats?.phylo_available===false;
     if (picker.open && !$('hit-list').contains(document.activeElement)) displayHits();
     if (S.inspectionPage==='pair') {
       const list=collection(q);
       hitTitle(list.hits[list.rank]);
+      updateSteps();
+    }
+  }
+  function sparkSvg(profile, w, h, cutFrac) {
+    const pad = 2;
+    const pts = profile.map((v, i) => {
+      const x = (i / (profile.length - 1)) * w;
+      const y = h - pad - Math.max(0, Math.min(1, v)) * (h - 2 * pad);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    const y05 = (h - pad - 0.5 * (h - 2 * pad)).toFixed(1);
+    const cut = cutFrac != null && cutFrac > 0 && cutFrac < 0.995
+      ? `<line x1="${(cutFrac * w).toFixed(1)}" y1="0" x2="${(cutFrac * w).toFixed(1)}" y2="${h}" class="dist-cut"/>`
+      : '';
+    return `<svg class="dist-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">`
+      + `<line x1="0" y1="${y05}" x2="${w}" y2="${y05}" class="dist-ref"/>`
+      + `<polygon points="0,${h} ${pts} ${w},${h}" class="dist-fill"/>`
+      + `<polyline points="${pts}" class="dist-line"/>${cut}</svg>`;
+  }
+  function renderHitsSummary() {
+    const el = $('hits-summary');
+    if (!q || !q.hits.length) { el.hidden = true; return; }
+    const prof = q.p.tm_profile;
+    const n05 = q.p.n_tm_ge_05;
+    const total = Math.max(q.hits.length, q.totalHits || 0);
+    if ((!prof || prof.length < 4) && n05 == null && total <= q.hits.length) { el.hidden = true; return; }
+    const left = n05 != null
+      ? `${fmt(n05)} same-fold (TM ≥ 0.5)` + (total > q.hits.length ? ` · ${fmt(total)} total` : '')
+      : `${fmt(total)} 3D alignments`;
+    const mini = prof && prof.length >= 4 ? sparkSvg(prof, 76, 16, null) : '';
+    el.innerHTML = `<span>${esc(left)}</span>${mini}`;
+    el.title = '3D similarity distribution across all ranked hits · click to browse all matches';
+    el.hidden = false;
+  }
+  function renderHitDistribution() {
+    const box = $('hit-distribution');
+    if (!q || q.projected) { box.hidden = true; $('hit-more-wrap').hidden = true; return; }
+    const prof = q.p.tm_profile;
+    const total = Math.max(q.hits.length, q.totalHits || 0);
+    const n05 = q.p.n_tm_ge_05;
+    if ((!prof || prof.length < 4) && total <= q.hits.length && n05 == null) {
+      box.hidden = true;
+    } else {
+      const shownText = total > q.hits.length
+        ? `Showing ${fmt(q.hits.length)} of ${fmt(total)} ranked hits`
+        : `${fmt(q.hits.length)} ranked hits`;
+      const sameText = n05 != null ? `<span class="dist-same">${fmt(n05)} same-fold (TM ≥ 0.5)</span>` : '';
+      const cutFrac = total > q.hits.length ? q.hits.length / total : null;
+      const svg = prof && prof.length >= 4
+        ? sparkSvg(prof, 480, 36, cutFrac)
+          + `<div class="dist-axis mono"><span>#1 · TM ${prof[0].toFixed(2)}</span><span>TM 0.5 threshold</span><span>#${fmt(total)} · TM ${prof[prof.length - 1].toFixed(2)}</span></div>`
+        : '';
+      box.innerHTML = `<div class="dist-head"><strong>${esc(shownText)}</strong>${sameText}</div>${svg}`;
+      box.hidden = false;
+    }
+    const cap = Math.min(total, q.browseCap || total);
+    const wrap = $('hit-more-wrap'), btn = $('load-more-hits');
+    if (q.hasMore && q.hits.length < cap) {
+      const rem = cap - q.hits.length;
+      const step = Math.min(100, rem);
+      btn.disabled = !!q.loadingMore;
+      btn.textContent = q.loadingMore
+        ? 'Loading more structures…'
+        : `Load ${fmt(step)} more (${fmt(q.hits.length)} of ${fmt(cap)} loaded)`;
+      wrap.hidden = false;
+    } else {
+      wrap.hidden = true;
+    }
+  }
+  async function loadMoreHits(ctx = q) {
+    if (!ctx || ctx.loadingMore || !ctx.hasMore) return false;
+    ctx.loadingMore = true;
+    renderHitDistribution();
+    try {
+      const url = `/api/protein/${encodeURIComponent(ctx.p.uniprot)}/neighbors?offset=${ctx.hits.length}&limit=100`;
+      const j = await api(url, { signal: ctx.request.signal });
+      if (q !== ctx) return false;
+      const seen = new Set(ctx.hits.map(h => h.uniprot));
+      const added = (j.neighbors || []).filter(h => !seen.has(h.uniprot));
+      ctx.hits.push(...added);
+      ctx.hasMore = !!j.has_more && added.length > 0;
+      if (Number.isFinite(j.total)) ctx.totalHits = j.total;
+      if (Number.isFinite(j.browse_cap)) ctx.browseCap = j.browse_cap;
+      ctx.loadingMore = false;
+      metadata(ctx.p);
+      renderHitDistribution();
+      if (picker.open && !ctx.projected) {
+        const prevScroll = $('hit-list').scrollTop;
+        refreshPartnerFilter();
+        if (!$('hit-list').contains(document.activeElement)) {
+          displayHits();
+          $('hit-list').scrollTop = prevScroll;
+        }
+      }
+      // Hydrate missing descriptions for newly loaded hits in the background.
+      const missing = added.filter(h => !h.title || !h.organism);
+      if (missing.length) {
+        for (let i = 0; i < missing.length; i += 40) {
+          const chunk = missing.slice(i, i + 40);
+          const ids = chunk.map(h => h.dom_id).filter(id => id != null).join(',');
+          if (!ids) continue;
+          api(`/api/descriptions?ids=${ids}`, { signal: ctx.request.signal }).then(({ items }) => {
+            if (q !== ctx || !items) return;
+            for (const h of chunk) {
+              const e = items[h.uniprot];
+              if (!e) continue;
+              h.title = h.title || e.title;
+              h.organism = h.organism || e.organism;
+            }
+            if (picker.open && !ctx.projected && !$('hit-list').contains(document.activeElement)) displayHits();
+            if (S.inspectionPage === 'pair' && !ctx.projected) hitTitle(ctx.hits[ctx.rank]);
+          }).catch(() => {});
+        }
+      }
+      return added.length > 0;
+    } catch {
+      if (q === ctx) {
+        ctx.loadingMore = false;
+        renderHitDistribution();
+      }
+      return false;
     }
   }
   function writeRoute(push=false) {
@@ -141,6 +264,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   }
   function clear() {
     if (q) q.checking=false;
+    if (q?.prefetchTimer) clearTimeout(q.prefetchTimer);
     q?.request.abort(); q=null;
     scene?.query(null); page('');
     $('detail').setAttribute('aria-labelledby','detail-title');
@@ -181,8 +305,12 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   }
   function select(p,route) {
     if (q) q.checking=false;
+    if (q?.prefetchTimer) clearTimeout(q.prefetchTimer);
     q?.request.abort(); scene?.query(null);
-    const ctx=q={p, hits:p.neighbors||[], rank:0, pin:null, targetOnly:-1, mode:'full',
+    const hits = (p.neighbors||[]).slice();
+    const ctx=q={p, hits, totalHits:p.total_3d_alignments||hits.length,
+      browseCap:p.browse_cap||500, hasMore:!!p.has_more, loadingMore:false,
+      rank:0, pin:null, targetOnly:-1, mode:'full',
       showA:true, showB:true, request:new AbortController(), fits:new Map(), maps:new Map(),
       distances:new Map(),
       base:'/api/superpose/'+encodeURIComponent(p.uniprot)+'/', viewed:false};
@@ -197,6 +325,14 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     loadChain(ctx);
     restore(route);
     metadata(p);
+    // Warm Hit #1 quietly after the user pauses on a protein card so clicking "Inspect alignments" is instant.
+    if (!route && hits.length) {
+      ctx.prefetchTimer = setTimeout(() => {
+        if (q === ctx && !S.inspectionPage && !ctx.request.signal.aborted && !ctx.fits.has('full/' + hits[0].uniprot)) {
+          getFit(ctx, hits[0], 'full').catch(() => {});
+        }
+      }, 280);
+    }
   }
 
   function restore(route) {
@@ -236,9 +372,10 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     nameEl.textContent=h.title || '';
     nameEl.hidden=!h.title;
     el.querySelector('b').textContent=h.uniprot;
-    el.querySelector('em').textContent=h.organism || fmt(h.L)+' aa';
+    const subMeta=[h.organism || fmt(h.L)+' aa', h.tm_q!=null ? 'TM '+h.tm_q.toFixed(2) : ''].filter(Boolean).join(' · ');
+    el.querySelector('em').textContent=subMeta;
     el.querySelector('.hit-sub').prepend(skDot(sk));
-    el.title=[h.title,h.organism,sk.name,fmt(h.L)+' aa'].filter(Boolean).join(' · ');
+    el.title=[h.title,h.organism,sk.name,fmt(h.L)+' aa',h.tm_q!=null?'TM '+h.tm_q.toFixed(2):''].filter(Boolean).join(' · ');
     el.setAttribute('aria-label','Compare '+label(q.p)+' with '+h.uniprot+' · '+el.title);
     const highlight=on=>{ S.previewHit=on?h.uniprot:null; S.ovDirty=true; };
     el.onpointerenter=el.onfocus=()=>highlight(true);
@@ -370,19 +507,23 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     q.profile=null;
     family(false);
   };
-  function choose(pairedOnly=false) {
+  function refreshPartnerFilter(pairedOnly) {
     const counts=partnerSummary(), show=!!(counts?.complete && q.ca);
-    const subject = q.pin!=null && q.ca ? aa(q.ca.seq,q.pin) : label(q.p);
-    text('hit-heading',q.projected ? 'Compare '+subject+' in 3D' : label(q.p)+' matches');
-    $('identity-note').hidden=!q.projected;
-    $('partner-filter').hidden=!show || !!q.projected && counts.paired===counts.total;
-    $('only-partners').checked=show && pairedOnly && counts.paired>0;
+    $('partner-filter').hidden=!show || (!!q.projected && counts.paired===counts.total);
+    if (pairedOnly !== undefined) $('only-partners').checked=show && pairedOnly && counts.paired>0;
+    else if (!show) $('only-partners').checked=false;
     if (show) {
       const source=q.projected?(q.domain?'domain hits':'neighbors'):q.mode==='graph'?'stored 0p alignments':'full-chain fits';
       $('partner-filter').querySelector('span').textContent='Hits paired at '+aa(q.ca.seq,q.pin)+' · '+counts.paired+' of '+counts.total+' '+source;
       $('only-partners').disabled=counts.paired===0;
     }
-    $('filter-hits').value=''; displayHits();
+  }
+  function choose(pairedOnly=false) {
+    const subject = q.pin!=null && q.ca ? aa(q.ca.seq,q.pin) : label(q.p);
+    text('hit-heading',q.projected ? 'Compare '+subject+' in 3D' : label(q.p)+' matches');
+    $('identity-note').hidden=!q.projected;
+    refreshPartnerFilter(pairedOnly);
+    $('filter-hits').value=''; renderHitDistribution(); displayHits();
     const touch=matchMedia('(pointer: coarse)').matches;
     $('hit-heading').toggleAttribute('autofocus',touch);
     picker.showModal();
@@ -397,13 +538,26 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   }
   function updateSteps() {
     const {hits,index,paired}=pairSteps();
-    text('browse-hits',(paired?'Paired ':q.projected?'Match ':'Hit ')+(index+1)+' of '+hits.length+'  ▾');
+    const more = !q.projected && q.totalHits > hits.length;
+    const labelTotal = more ? fmt(hits.length) + ' (' + fmt(q.totalHits) + ' total)' : fmt(hits.length);
+    text('browse-hits',(paired?'Paired ':q.projected?'Match ':'Hit ')+(index+1)+' of '+labelTotal+'  ▾');
     $('prev-hit').disabled=index<=0;
-    $('next-hit').disabled=index>=hits.length-1;
+    $('next-hit').disabled=index>=hits.length-1 && !(!q.projected && q.hasMore);
   }
-  function stepBy(delta) {
+  async function stepBy(delta) {
+    const ctx=q, ver=revision;
+    if (!ctx) return;
     const {hits,index}=pairSteps();
-    if (hits[index+delta]) compare(hits[index+delta].uniprot);
+    if (hits[index+delta]) {
+      compare(hits[index+delta].uniprot);
+    } else if (delta > 0 && !ctx.projected && ctx.hasMore) {
+      const wasRank = collection(ctx).rank;
+      const loaded = await loadMoreHits(ctx);
+      if (loaded && q === ctx && revision === ver && S.inspectionPage === 'pair' && !ctx.projected && collection(ctx).rank === wasRank) {
+        const next = pairSteps();
+        if (next.hits[index + delta]) compare(next.hits[index + delta].uniprot);
+      }
+    }
   }
   $('filter-hits').oninput=displayHits;
   $('only-partners').onchange=()=>{displayHits(); $('hit-list').scrollTop=0;};
@@ -433,6 +587,8 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     S.previewHit=null; S.ovDirty=true;
   };
   $('all-hits').onclick=()=>choose();
+  $('hits-summary').onclick=()=>choose();
+  $('load-more-hits').onclick=()=>loadMoreHits();
   $('browse-hits').onclick=()=>choose(pairSteps().paired);
   $('inspect-pairs').onclick=()=>compare(q.hits[q.rank].uniprot);
   $('inspect-family').onclick=()=>family();
@@ -462,11 +618,12 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       ctx.paths=api('/api/graph-paths/'+encodeURIComponent(ctx.p.uniprot),{signal:ctx.request.signal}).then(data=>{
         if (data.query!==ctx.p.uniprot) throw Error('Wrong query');
         const paths=new Map(data.hits.map(h=>[h.uniprot,h.pairs]));
-        if (paths.size!==data.hits.length || paths.size!==ctx.hits.length) throw Error('Wrong neighbors');
+        if (paths.size!==data.hits.length || paths.size>ctx.hits.length) throw Error('Wrong neighbors');
         const maps=new Map();
         for (const h of ctx.hits) {
           const path=paths.get(h.uniprot);
-          if (!Array.isArray(path)) throw Error('Missing path');
+          if (path === undefined) continue;
+          if (!Array.isArray(path)) throw Error('Invalid path');
           let x=-1, y=-1;
           for (const pair of path) {
             if (!Array.isArray(pair) || pair.length!==2) throw Error('Invalid path');
@@ -478,6 +635,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
           }
           maps.set('graph/'+h.uniprot,buildMap(ctx.p.L,path,0));
         }
+        if (maps.size!==paths.size) throw Error('Wrong neighbors');
         // Publish only a complete, self-consistent set. A failed load is retryable.
         for (const [key,map] of maps) ctx.maps.set(key,map);
       }).catch(err=>{ctx.paths=null;throw err;});
@@ -491,8 +649,10 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       const options={signal:ctx.request.signal};
       if (mode!=='full') {
         if (mode==='graph') await graphPaths(ctx);
+        const mapped = ctx.maps.get(key);
+        if (!mapped) throw Error('No stored path for this hit');
         options.method='POST'; options.headers={'Content-Type':'application/json'};
-        options.body=JSON.stringify({target_index:Array.from(ctx.maps.get(key)),target_length:h.L});
+        options.body=JSON.stringify({target_index:Array.from(mapped),target_length:h.L});
       }
       const j=await api(ctx.base+encodeURIComponent(h.uniprot),options);
       if (j.a.uniprot!==ctx.p.uniprot || j.b.uniprot!==h.uniprot || j.a.L!==ctx.p.L || j.b.L!==h.L ||
@@ -558,6 +718,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       $('pair-loading').hidden=true;
       $('pair-evidence').hidden=false;
       renderPair(fit);
+      prefetchAdjacent(ctx, version);
     } catch (err) {
       if (q!==ctx || version!==revision) return;
       if (err?.name !== 'AbortError') console.error('Pair compare failed:', err);
@@ -568,6 +729,21 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
         alt.onclick=changeMethod; $('pair-loading').append(alt);
       }
     }
+  }
+  function prefetchAdjacent(ctx, version) {
+    // Quietly warm the next (and previous) neighbor sequentially so stepping with -> / <- is instant.
+    const { hits, index } = pairSteps();
+    const mode = collection(ctx).mode;
+    const targets = [hits[index + 1], hits[index - 1]].filter(
+      h => h && !ctx.fits.has(mode + '/' + h.uniprot)
+    );
+    if (!targets.length) return;
+    (async () => {
+      for (const nextHit of targets) {
+        if (q !== ctx || revision !== version || S.inspectionPage !== 'pair' || ctx.request.signal.aborted) return;
+        try { await getFit(ctx, nextHit, mode); } catch { /* ignore prefetch failure */ }
+      }
+    })();
   }
   function changeMethod() {
     q.incomplete=false;
