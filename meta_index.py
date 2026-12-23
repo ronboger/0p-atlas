@@ -11,11 +11,13 @@ Data sources
 
 CLI
   python meta_index.py ingest TSV [--atlas-dir DIR]       bulk-import scan_pdb_titles output
+  python meta_index.py enrich-annotations TSV            bulk-import titles, genes and aliases
   python meta_index.py enrich-continents [--atlas-dir DIR] add whole-continent taxonomy stats
 """
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 import json
 import os
@@ -26,11 +28,13 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import lru_cache
+from http.client import HTTPException
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 import numpy as np
 
@@ -64,8 +68,10 @@ REMOTE_TTL_S = 600.0
 REMOTE_FAIL_TTL_S = 60.0
 REMOTE_WAIT_S = 0.15
 REMOTE_TIMEOUT_S = 2.0
+REMOTE_RESPONSE_MAX = 2 * 1024 * 1024
 FUNCTION_NOTE_MAX = 320
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+ALIAS_MAX = 400
 
 COMMUNITY_ANNOTATIONS = Path(
     os.environ.get(
@@ -74,9 +80,9 @@ COMMUNITY_ANNOTATIONS = Path(
     )
 )
 
-# Higher rank wins when two sources disagree on title/organism.
-SOURCE_RANK = {"uniprot": 6, "community": 5, "curated": 5, "uniprot_search": 4, "pdb": 3, "scan": 3,
-               "annotation": 2, "profile": 2}
+# Authority breaks ties between equally specific titles.
+SOURCE_RANK = {"curated": 7, "uniprot": 6, "community": 6, "pgap": 5, "interpro": 4, "uniprot_search": 4,
+               "pdb": 3, "scan": 3, "annotation": 2, "profile": 2}
 _ACC_RE = re.compile(r"^[A-Z0-9]{6,10}$")
 _AF_ID_RE = re.compile(r"^AF-(.+?)-F\d+(?:-model_v\d+)?$", re.I)
 
@@ -336,19 +342,101 @@ def read_taxdump_names(need: set[int]) -> list[tuple[int, str | None, str | None
     return rows
 
 
-def _primary_name(name: str) -> str:
-    """'CRISPR-associated endonuclease Cas9/Csn1 (EC 3.1.-.-) (SpCas9)' -> 'CRISPR-associated endonuclease Cas9/Csn1'."""
-    s = name.strip()
+_UNCERTAIN = re.compile(r"^(?:(?:putative|probable|predicted|possible)\s+)+", re.I)
+_UNCHARACTERIZED_FAMILY_ID = re.compile(r"\b(?:duf|upf)[ -]?\d+\b", re.I)
+_PLACEHOLDER = re.compile(
+    r"(?:none|(?:conserved )?(?:unknown|uncharacteri[sz]ed|hypothetical)(?: (?:conserved )?protein)?"
+    r"|(?:protein|domain) of unknown function(?: (?:duf|upf)[ -]?\d+)?"
+    r"|(?:protein )?(?:duf|upf)[ -]?\d+(?: protein)?)",
+)
+_DOMAIN = re.compile(
+    r"(?:(?:.*\b)?(?:domain(?:[ -]containing)?|repeat(?:[ -]containing)?|family|motif|zinc[ -]finger)"
+    r"(?: protein)?|uncharacteri[sz]ed (?:domain|repeat|motif)(?: protein)?)",
+)
+_BROAD_CLASS = (
+    r"endonuclease|exonuclease|nuclease|ribonuclease|transposase|hydrolase|transferase|kinase|"
+    r"peptidase|protease|oxidoreductase|methyltransferase|atpase|gtpase|helicase|ligase|"
+    r"isomerase|lyase|phosphatase|transporter|receptor|transcriptional regulator|membrane protein|secreted protein|"
+    r"binding protein|transport protein|regulatory protein|protein|enzyme"
+)
+_BARE_CLASS = re.compile(rf"(?:(?:hnh|ruvc|serine|cysteine|metallo|type [ivx]+) )?(?:{_BROAD_CLASS})")
+_QUALIFIED_CLASS = re.compile(rf".+(?:-associated|-dependent|-guided|-specific) (?:{_BROAD_CLASS})")
+
+
+@lru_cache(maxsize=16384)
+def title_specificity(title: str | None) -> int:
+    """Score a display title by its functional, family and naming cues."""
+    raw, _ = _split_primary_and_aliases(title)
+    name = _UNCERTAIN.sub("", raw).lower()
+    if not name or _PLACEHOLDER.fullmatch(name):
+        return 0
+    if _DOMAIN.fullmatch(name):
+        return 20
+    if _BARE_CLASS.fullmatch(name):
+        return 40
+    if re.search(r"\b(?:like|homolog(?:ue)?|family element)\b", name):
+        return 60
+    if name != raw.lower():
+        return 50 if len(name.split()) <= 3 else 60
+    if len(name.split()) == 1 or _QUALIFIED_CLASS.fullmatch(name):
+        return 60
+    return 80
+
+
+def choose_best_title(current_title: str | None, current_source: str | None,
+                      new_title: str | None, new_source: str | None) -> tuple[str, str]:
+    """Prefer informative titles and use source authority only to break ties."""
+    old_score, new_score = title_specificity(current_title), title_specificity(new_title)
+    new_rank = SOURCE_RANK.get(new_source, 1)
+    if new_title and (not current_title or
+                      (new_score > old_score and new_source in SOURCE_RANK) or
+                      (new_score == old_score and new_rank >= SOURCE_RANK.get(current_source, 1))):
+        return new_title, new_source or ""
+    return current_title or "", current_source or ""
+
+
+def _split_primary_and_aliases(raw_name: str | None) -> tuple[str, list[str]]:
+    """Extract trailing parenthetical names while preserving parentheses within the title."""
+    name = (raw_name or "").strip()
+    if not name.endswith(")"):
+        return name, []
+    s = name
+    aliases = []
     while s.endswith(")"):
         depth = 0
         for k in range(len(s) - 1, -1, -1):
             depth += {")": 1, "(": -1}.get(s[k], 0)
             if depth == 0:
                 break
-        if k <= 0 or s[k - 1] != " ":
+        if depth or k <= 0 or not s[k - 1].isspace():
             break
+        synonym = s[k + 1:-1].strip()
+        if synonym:
+            aliases.append(synonym)
         s = s[:k].rstrip()
-    return s or name.strip()
+    return s or name, aliases[::-1]
+
+
+def _alias_parts(aliases: str | None) -> list[str]:
+    return [part.strip() for part in re.split(r"[|;]", aliases) if part.strip()] if aliases else []
+
+
+def _merge_aliases(title: str, candidates: list[str]) -> str | None:
+    seen = {title.casefold()}
+    aliases = []
+    length = 0
+    for candidate in candidates:
+        for alias in _alias_parts(candidate):
+            key = alias.casefold()
+            size = len(alias) + bool(aliases) * 3
+            if key in seen or length + size > ALIAS_MAX:
+                continue
+            if title_specificity(alias) == 0 and not _UNCHARACTERIZED_FAMILY_ID.search(alias):
+                continue
+            seen.add(key)
+            aliases.append(alias)
+            length += size
+    return " | ".join(aliases) or None
 
 
 def _fts_query(q: str) -> str | None:
@@ -363,55 +451,168 @@ def _fts_query(q: str) -> str | None:
     return " ".join(parts)
 
 
-def _rank_sql(col: str) -> str:
-    whens = " ".join(f"WHEN '{k}' THEN {v}" for k, v in SOURCE_RANK.items())
-    return f"(CASE {col} {whens} ELSE 1 END)"
+class _SearchRow(NamedTuple):
+    acc: str
+    title: str
+    gene: str
+    organism: str
+    aliases: list[str]
+    ncbifam: set[str]
+    interpro: set[str]
 
 
+def _matches_tokens(tokens: list[str], text: str) -> bool:
+    words = re.findall(r"[^\W_]+", text.casefold())
+    return all(any(word.startswith(token) for word in words) for token in tokens)
+
+
+def _consensus_xref(rows: list[_SearchRow], tokens: list[str]) -> str | None:
+    matched = [row for row in rows if _matches_tokens(tokens, " ".join((row.title, row.gene, *row.aliases)))]
+    for database, threshold in (("ncbifam", 30), ("interpro", 40)):
+        support = Counter(xref for row in matched for xref in getattr(row, database))
+        eligible = [xref for xref, count in support.items() if count >= 2 and 100 * count >= threshold * len(matched)]
+        if eligible:
+            if database == "ncbifam":
+                best = min(eligible, key=lambda xref: (-support[xref], xref))
+            else:
+                # Prefer a narrower match within the returned sample, then greater query support.
+                prevalence = Counter(xref for row in rows for xref in row.interpro)
+                best = min(eligible, key=lambda xref: (prevalence[xref], -support[xref], xref))
+            return f"xref:{database}-{best}"
+    return None
+
+
+_PROTEIN_COLUMNS = "dom_id, uniprot, title, gene, organism, function_note, source"
 _UPSERT_SQL = f"""
-INSERT INTO proteins(dom_id, uniprot, title, gene, organism, function_note, source)
-VALUES(?, ?, ?, ?, ?, ?, ?)
+INSERT INTO proteins({_PROTEIN_COLUMNS}, aliases)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(dom_id) DO UPDATE SET
-  uniprot = COALESCE(NULLIF(excluded.uniprot, ''), proteins.uniprot),
-  title = CASE WHEN NULLIF(excluded.title, '') IS NULL THEN proteins.title
-               WHEN NULLIF(proteins.title, '') IS NULL OR {_rank_sql('excluded.source')} >= {_rank_sql('proteins.source')}
-               THEN excluded.title ELSE proteins.title END,
-  gene = CASE WHEN NULLIF(excluded.gene, '') IS NULL THEN proteins.gene
-              WHEN NULLIF(proteins.gene, '') IS NULL OR {_rank_sql('excluded.source')} >= {_rank_sql('proteins.source')}
-              THEN excluded.gene ELSE proteins.gene END,
-  organism = CASE WHEN NULLIF(excluded.organism, '') IS NULL THEN proteins.organism
-                  WHEN NULLIF(proteins.organism, '') IS NULL OR {_rank_sql('excluded.source')} >= {_rank_sql('proteins.source')}
-                  THEN excluded.organism ELSE proteins.organism END,
-  function_note = CASE WHEN NULLIF(excluded.function_note, '') IS NULL THEN proteins.function_note
-                       WHEN NULLIF(proteins.function_note, '') IS NULL OR proteins.function_note = 'none'
-                            OR {_rank_sql('excluded.source')} >= {_rank_sql('proteins.source')}
-                       THEN excluded.function_note ELSE proteins.function_note END,
-  source = CASE WHEN {_rank_sql('excluded.source')} >= {_rank_sql('proteins.source')}
-                THEN excluded.source ELSE proteins.source END
+  uniprot = excluded.uniprot, title = excluded.title, gene = excluded.gene,
+  organism = excluded.organism, function_note = excluded.function_note,
+  source = excluded.source, aliases = excluded.aliases
 """
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS proteins(dom_id INTEGER PRIMARY KEY, uniprot TEXT, title TEXT, gene TEXT,
-                                    organism TEXT, function_note TEXT, source TEXT);
-CREATE VIRTUAL TABLE IF NOT EXISTS proteins_fts USING fts5(uniprot, title, gene, organism,
-    content='proteins', content_rowid='dom_id', tokenize='unicode61');
-CREATE TRIGGER IF NOT EXISTS proteins_ai AFTER INSERT ON proteins BEGIN
-  INSERT INTO proteins_fts(rowid, uniprot, title, gene, organism)
-  VALUES (new.dom_id, new.uniprot, new.title, new.gene, new.organism);
-END;
-CREATE TRIGGER IF NOT EXISTS proteins_ad AFTER DELETE ON proteins BEGIN
-  INSERT INTO proteins_fts(proteins_fts, rowid, uniprot, title, gene, organism)
-  VALUES ('delete', old.dom_id, old.uniprot, old.title, old.gene, old.organism);
-END;
-CREATE TRIGGER IF NOT EXISTS proteins_au AFTER UPDATE ON proteins BEGIN
-  INSERT INTO proteins_fts(proteins_fts, rowid, uniprot, title, gene, organism)
-  VALUES ('delete', old.dom_id, old.uniprot, old.title, old.gene, old.organism);
-  INSERT INTO proteins_fts(rowid, uniprot, title, gene, organism)
-  VALUES (new.dom_id, new.uniprot, new.title, new.gene, new.organism);
-END;
-CREATE TABLE IF NOT EXISTS taxa(taxid INTEGER PRIMARY KEY, name TEXT, common TEXT);
-CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
-"""
+_FTS_COLUMNS = ("uniprot", "title", "gene", "organism", "aliases")
+_FTS_FIELDS = ", ".join(_FTS_COLUMNS)
+_FTS_CREATE = (f"CREATE VIRTUAL TABLE proteins_fts USING fts5({_FTS_FIELDS}, "
+               "content='proteins', content_rowid='dom_id', tokenize='unicode61')")
+_FTS_REBUILD = "INSERT INTO proteins_fts(proteins_fts) VALUES('rebuild')"
+_FTS_INSERT = (f"INSERT INTO proteins_fts(rowid, {_FTS_FIELDS}) "
+               f"VALUES (new.dom_id, {', '.join('new.' + c for c in _FTS_COLUMNS)});")
+_FTS_DELETE = (f"INSERT INTO proteins_fts(proteins_fts, rowid, {_FTS_FIELDS}) "
+               f"VALUES ('delete', old.dom_id, {', '.join('old.' + c for c in _FTS_COLUMNS)});")
+_FTS_TRIGGERS = {
+    "proteins_ai": f"AFTER INSERT ON proteins BEGIN {_FTS_INSERT} END",
+    "proteins_ad": f"AFTER DELETE ON proteins BEGIN {_FTS_DELETE} END",
+    "proteins_au": f"AFTER UPDATE ON proteins BEGIN {_FTS_DELETE} {_FTS_INSERT} END",
+}
+
+
+def _create_fts_triggers(con: sqlite3.Connection) -> None:
+    for name, definition in _FTS_TRIGGERS.items():
+        con.execute(f"CREATE TRIGGER {name} {definition}")
+
+
+def _drop_fts_triggers(con: sqlite3.Connection) -> None:
+    for name in _FTS_TRIGGERS:
+        con.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+
+def _protein_columns(con: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in con.execute("PRAGMA table_info(proteins)")}
+
+
+def _init_schema(con: sqlite3.Connection, *, defer_fts: bool = False) -> bool:
+    """Create or migrate the schema inside the caller's write transaction."""
+    columns = _protein_columns(con)
+    if "aliases" in columns:
+        return False
+    if columns:
+        con.execute("ALTER TABLE proteins ADD COLUMN aliases TEXT")
+        _drop_fts_triggers(con)
+        con.execute("DROP TABLE IF EXISTS proteins_fts")
+    else:
+        con.execute("CREATE TABLE proteins(dom_id INTEGER PRIMARY KEY, uniprot TEXT, title TEXT, gene TEXT, "
+                    "organism TEXT, function_note TEXT, source TEXT, aliases TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS taxa(taxid INTEGER PRIMARY KEY, name TEXT, common TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT)")
+    con.execute(_FTS_CREATE)
+    if not defer_fts:
+        _create_fts_triggers(con)
+        if columns:
+            con.execute(_FTS_REBUILD)
+    if columns:
+        con.execute("DELETE FROM kv WHERE key='community_sha'")
+    con.execute("INSERT OR REPLACE INTO kv(key, value) VALUES('schema_version', ?)", (SCHEMA_VERSION,))
+    return True
+
+
+def _open_writable_db(path: Path, *, init_schema: bool = True) -> sqlite3.Connection:
+    con = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        if init_schema and "aliases" not in _protein_columns(con):
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                _init_schema(con)
+    except sqlite3.Error:
+        con.close()
+        raise
+    return con
+
+
+def _is_readonly_error(exc: sqlite3.OperationalError) -> bool:
+    return (getattr(exc, "sqlite_errorcode", 0) & 255) == sqlite3.SQLITE_READONLY or "readonly" in str(exc).lower()
+
+
+def _select_proteins(con: sqlite3.Connection, ids: list[int], aliases: bool = False) -> dict[int, tuple]:
+    rows = {}
+    columns = _PROTEIN_COLUMNS + (", aliases" if aliases else "")
+    for start in range(0, len(ids), 900):
+        chunk = ids[start:start + 900]
+        query = f"SELECT {columns} FROM proteins WHERE dom_id IN ({','.join('?' * len(chunk))})"
+        rows.update((row[0], row) for row in con.execute(query, chunk))
+    return rows
+
+
+def _merge_protein(old: tuple, incoming: tuple) -> tuple:
+    i, acc, raw_title, gene, organism, note, source, *alias_fields = incoming
+    title, synonyms = _split_primary_and_aliases(raw_title)
+    old_title, old_source = old[2], old[6]
+    best_title, best_source = choose_best_title(old_title, old_source, title, source)
+    authority = SOURCE_RANK.get(source, 1) >= SOURCE_RANK.get(old_source, 1)
+    aliases = old[7]
+    if old_title != best_title or (title and title != best_title) or synonyms or any(alias_fields):
+        aliases = _merge_aliases(best_title, [old_title, *alias_fields, *synonyms, aliases, title])
+    if aliases is None and source == "uniprot" and alias_fields:
+        # An empty string records a name payload with no additional aliases.
+        aliases = ""
+    return (i, acc or old[1], best_title or None,
+            gene if gene and (not old[3] or authority) else old[3],
+            organism if organism and (not old[4] or authority) else old[4],
+            note if note and (not old[5] or (note != "none" and (old[5] == "none" or authority))) else old[5],
+            best_source or source, aliases)
+
+
+def _write_proteins(con: sqlite3.Connection, rows: list[tuple], stats: dict | None = None) -> dict[int, tuple]:
+    existing = _select_proteins(con, list(dict.fromkeys(row[0] for row in rows)), aliases=True)
+    merged = {}
+    empty = (None,) * 8
+    for row in rows:
+        i = row[0]
+        old = merged.get(i, existing.get(i, empty))
+        if stats is not None and old[1] and old[1].upper() != row[1]:
+            raise ValueError(f"UniProt accession {row[1]} conflicts with {old[1]} at domain ID {i}")
+        new = merged[i] = _merge_protein(old, row)
+        if stats is not None:
+            stats["titles_upgraded"] += bool(new[2] and new[2] != old[2])
+            stats["genes_added"] += bool(new[3] and not old[3])
+            if new[7] != old[7]:
+                before = {alias.casefold() for alias in _alias_parts(old[7])}
+                stats["aliases_added"] += sum(alias.casefold() not in before for alias in _alias_parts(new[7]))
+    con.executemany(_UPSERT_SQL, (row for i, row in merged.items() if row != existing.get(i)))
+    return merged
 
 
 @lru_cache(maxsize=1)
@@ -447,7 +648,7 @@ def _out(v) -> str:
 
 
 class MetaIndex:
-    def __init__(self, atlas_dir: Path, pdb_dir: Path, base) -> None:
+    def __init__(self, atlas_dir: Path, pdb_dir: Path, base, *, read_only: bool = False) -> None:
         t0 = time.time()
         self.atlas_dir = Path(atlas_dir)
         self.pdb_dir = Path(pdb_dir)
@@ -459,8 +660,8 @@ class MetaIndex:
         self._closed = False
         self._remote_sem = threading.Semaphore(4)
         self._remote_lock = threading.Lock()
-        self._remote_inflight: dict[str, tuple[threading.Event, list[dict]]] = {}
-        self._remote_cache: dict[str, tuple[float, list[tuple[str, str, str, str]]]] = {}
+        self._remote_inflight: dict[str, threading.Event] = {}
+        self._remote_cache: dict[str, tuple[float, bytes | None]] = {}
         self._pdb_lock = threading.Lock()
         self._pool: ThreadPoolExecutor | None = None
         self._pending: set[int] = set()
@@ -504,21 +705,28 @@ class MetaIndex:
         override_db = os.environ.get("AFDB_META_SQLITE")
         if override_db:
             self.db_path = Path(override_db)
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            if not self.db_path.exists() and src_db.exists():
+            if not read_only and not self.db_path.exists() and src_db.exists():
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_db = self.db_path.with_suffix(".sqlite.tmp")
                 shutil.copy2(src_db, tmp_db)
                 os.replace(tmp_db, self.db_path)
         else:
             self.db_path = src_db
         self._read_uri = f"file:{urllib.parse.quote(str(self.db_path.absolute()), safe='/')}?mode=ro"
-        self.con = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=5.0)
-        with self._lock:
-            self.con.execute("PRAGMA journal_mode=WAL")
-            self.con.execute("PRAGMA busy_timeout=5000")
-            self.con.execute("PRAGMA synchronous=NORMAL")
-            self.con.executescript(_SCHEMA)
-            self.con.commit()
+        self._read_only = read_only or (self.db_path.exists() and (
+            not os.access(self.db_path, os.W_OK) or not os.access(self.db_path.parent, os.W_OK)))
+        if not self._read_only:
+            try:
+                if override_db:
+                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                self.con = _open_writable_db(self.db_path)
+            except sqlite3.OperationalError as exc:
+                if not _is_readonly_error(exc):
+                    raise
+                self._read_only = True
+        if self._read_only:
+            self.con = sqlite3.connect(self._read_uri, uri=True, check_same_thread=False, timeout=5.0)
+        self._has_aliases = not self._read_only or "aliases" in _protein_columns(self.con)
 
         # ---- taxid -> scientific name (cached in SQLite after one names.dmp pass)
         self.taxid_names: dict[int, str] = {}
@@ -530,11 +738,13 @@ class MetaIndex:
         # ---- seed on first creation
         with self._read_con() as con:
             n_rows = con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
-        if n_rows < 1000:
-            self.load_info["seeded"] = self._seed()
-        self.load_info["community_synced"] = self._sync_community_annotations()
-        with self._read_con() as con:
-            self.load_info["n_cached"] = con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
+        if not self._read_only:
+            if n_rows < 1000:
+                self.load_info["seeded"] = self._seed()
+            self.load_info["community_synced"] = self._sync_community_annotations()
+            with self._read_con() as con:
+                n_rows = con.execute("SELECT COUNT(*) FROM proteins").fetchone()[0]
+        self.load_info["n_cached"] = n_rows
         self.load_s = time.time() - t0
         self.load_info["load_s"] = round(self.load_s, 3)
 
@@ -545,7 +755,7 @@ class MetaIndex:
         need = set(int(t) for t in np.unique(self.taxid)) if self.has_taxonomy else set()
         need.discard(0)
         have = {int(r[0]) for r in rows}
-        if need and not need <= have:
+        if need and not need <= have and not self._read_only:
             self._build_taxa(need - have)
             with self._read_con() as con:
                 rows = con.execute("SELECT taxid, name, common FROM taxa").fetchall()
@@ -618,27 +828,19 @@ class MetaIndex:
             return None
         return None if r is None else int(r)
 
-    def _upsert(self, rows: list[tuple]) -> None:
-        """rows: (dom_id, uniprot, title, gene, organism, function_note, source)."""
-        if not rows:
-            return
-        with self._lock:
-            self.con.executemany(_UPSERT_SQL, rows)
-            self.con.commit()
+    def _upsert(self, rows: list[tuple]) -> dict[int, tuple]:
+        """Merge rows with an optional aliases field after source."""
+        if not rows or self._read_only:
+            return {}
+        with self._lock, self.con:
+            self.con.execute("BEGIN IMMEDIATE")
+            return _write_proteins(self.con, rows)
 
-    def _fetch_rows(self, ids: list[int]) -> dict[int, tuple]:
-        out: dict[int, tuple] = {}
-        ids = [int(i) for i in ids]
+    def _fetch_rows(self, ids: list[int], *, aliases: bool = False) -> dict[int, tuple]:
         if not ids:
-            return out
+            return {}
         with self._read_con() as con:
-            for k in range(0, len(ids), 900):
-                chunk = ids[k:k + 900]
-                q = ("SELECT dom_id, uniprot, title, gene, organism, function_note, source FROM proteins "
-                     f"WHERE dom_id IN ({','.join('?' * len(chunk))})")
-                for r in con.execute(q, chunk):
-                    out[int(r[0])] = r
-        return out
+            return _select_proteins(con, [int(i) for i in ids], aliases=aliases and self._has_aliases)
 
     def _organism_for(self, i: int, pdb_org: str | None = None) -> str:
         if 0 <= i < len(self.taxid):
@@ -728,7 +930,6 @@ class MetaIndex:
             counts["curated"] += 1
         self._upsert(rows)
         with self._lock:
-            self.con.execute("INSERT OR REPLACE INTO kv(key, value) VALUES('schema_version', ?)", (SCHEMA_VERSION,))
             self.con.execute("INSERT OR REPLACE INTO kv(key, value) VALUES('seeded_at', ?)", (time.strftime("%F %T"),))
             self.con.commit()
         return counts
@@ -823,123 +1024,182 @@ class MetaIndex:
     # ------------------------------------------------------------------ UniProt
     def _http_get(self, url: str, timeout_s: float) -> bytes | None:
         """Return None when all UniProt request slots are busy."""
+        deadline = time.monotonic() + min(timeout_s, REMOTE_TIMEOUT_S)
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
-        if not self._remote_sem.acquire(timeout=REMOTE_WAIT_S):
+        if not self._remote_sem.acquire(timeout=max(0, min(REMOTE_WAIT_S, timeout_s))):
             return None
         try:
-            with urllib.request.urlopen(req, timeout=min(timeout_s, REMOTE_TIMEOUT_S)) as r:
-                return r.read()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            with urllib.request.urlopen(req, timeout=remaining) as r:
+                body = r.read(REMOTE_RESPONSE_MAX + 1)
+                return body if len(body) <= REMOTE_RESPONSE_MAX else None
         finally:
             self._remote_sem.release()
 
-    def _fetch_uniprot(self, acc: str, timeout_s: float) -> dict | None:
+    def _remote_request(self, url: str, timeout_s: float) -> tuple[bytes | None, bool]:
+        """Cache results by URL and coalesce concurrent requests for the same resource."""
+        key = url.casefold()
         with self._remote_lock:
-            pending = self._remote_inflight.get(acc)
+            cached = self._remote_cache.get(key)
+            if cached and cached[0] > time.monotonic():
+                return cached[1], False
+            pending = self._remote_inflight.get(key)
             if pending is None:
-                pending = self._remote_inflight[acc] = (threading.Event(), [])
-                leader = True
-            else:
-                leader = False
-        done, result = pending
-        if not leader:
-            # Bound duplicate callers' wait so a popular accession cannot exhaust request threads.
-            if done.wait(timeout=REMOTE_WAIT_S) and result:
-                return result[0]
-            return None
+                self._remote_inflight[key] = threading.Event()
+        if pending is not None:
+            if pending.wait(timeout=min(REMOTE_WAIT_S, timeout_s)):
+                with self._remote_lock:
+                    cached = self._remote_cache.get(key)
+                if cached:
+                    return cached[1], False
+            return None, False
 
-        url = (f"{UNIPROT_REST}/{acc}.json?"
-               + urllib.parse.urlencode({"fields": "accession,protein_name,gene_primary,organism_name,cc_function"}))
+        body = None
         try:
-            body = self._http_get(url, timeout_s)
-            if body is not None:
-                data = json.loads(body)
-                if isinstance(data, dict):
-                    result.append(data)
-        except Exception:  # noqa: BLE001 - network failure: do not cache
+            body = self._http_get(url, min(timeout_s, REMOTE_TIMEOUT_S))
+        except (OSError, HTTPException, ValueError):
             pass
         finally:
+            now = time.monotonic()
             with self._remote_lock:
-                del self._remote_inflight[acc]
-                done.set()
-        return result[0] if result else None
+                self._remote_cache.pop(key, None)
+                if len(self._remote_cache) >= 512:
+                    self._remote_cache.pop(next(iter(self._remote_cache)))
+                self._remote_cache[key] = (now + (REMOTE_TTL_S if body is not None else REMOTE_FAIL_TTL_S), body)
+                self._remote_inflight.pop(key).set()
+        return body, body is not None
+
+    def _fetch_uniprot(self, acc: str, timeout_s: float) -> dict | None:
+        fields = "accession,protein_name,gene_names,organism_name,cc_function,xref_interpro,xref_ncbifam"
+        url = f"{UNIPROT_REST}/{acc}.json?" + urllib.parse.urlencode({"fields": fields})
+        body, _ = self._remote_request(url, timeout_s)
+        try:
+            data = json.loads(body) if body is not None else None
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
 
     def fetch_uniprot_entry(self, dom_id: int, uniprot: str, timeout_s: float = 2.5) -> dict:
         i = int(dom_id)
-        r = self._fetch_rows([i]).get(i)
-        if r and (r[6] == "uniprot" or (r[5] not in (None, ""))):
-            return {"title": _out(r[2]), "gene": _out(r[3]), "organism": _out(r[4]) or self._organism_for(i),
-                    "function_note": _out(r[5]), "source": r[6] or "cache"}
+        r = self._fetch_rows([i], aliases=True).get(i)
+        if r and not self._has_aliases:
+            r = (*r, None)
+        cached = r and (r[6] == "uniprot" or r[5] not in (None, ""))
+        refresh_names = cached and r[6] == "uniprot" and not self._read_only and r[7] is None
+        fallback = {"title": _out(r[2]) if r else "", "gene": _out(r[3]) if r else "",
+                    "organism": (_out(r[4]) if r else "") or self._organism_for(i),
+                    "function_note": _out(r[5]) if cached else "",
+                    "source": (r[6] or "cache") if cached else "unavailable"}
+        if cached and not refresh_names:
+            return fallback
         acc = (uniprot or self._acc(i) or "").strip().upper()
         m = _AF_ID_RE.match(acc)
         if m:
             acc = m.group(1)
-        fallback = {"title": _out(r[2]) if r else "", "gene": _out(r[3]) if r else "",
-                    "organism": (_out(r[4]) if r else "") or self._organism_for(i), "function_note": "",
-                    "source": "unavailable"}
         if not _ACC_RE.match(acc):
             return fallback
-        d = self._fetch_uniprot(acc, timeout_s)
-        if d is None:
+        data = self._fetch_uniprot(acc, timeout_s)
+        if data is None:
             return fallback
-        pd = d.get("proteinDescription") or {}
-        name = ((pd.get("recommendedName") or {}).get("fullName") or {}).get("value")
-        if not name:
-            for sub in pd.get("submissionNames") or []:
-                name = (sub.get("fullName") or {}).get("value")
-                if name:
-                    break
-        gene = ""
-        for g in d.get("genes") or []:
-            gene = (g.get("geneName") or {}).get("value") or ""
-            if gene:
-                break
-        organism = (d.get("organism") or {}).get("scientificName") or ""
-        texts = []
-        for c in d.get("comments") or []:
-            if c.get("commentType") == "FUNCTION":
-                texts += [t.get("value", "") for t in c.get("texts") or [] if t.get("value")]
-        note = _clean_function(" ".join(texts)) if texts else ""
-        title = name or fallback["title"]
-        org = organism or self._organism_for(i)
-        self._upsert([(i, acc, title, gene or None, org, note or "none", "uniprot")])
-        return {"title": title, "gene": gene, "organism": org, "function_note": note, "source": "uniprot"}
 
-    def _remote_search(self, q: str, timeout_s: float = 3.0) -> tuple[list[tuple[str, str, str, str]], bool]:
-        """Returns (hits, fresh); `fresh` is False when served from the 10-min TTL cache."""
-        key = re.sub(r"\s+", " ", q.strip().lower())
-        now = time.time()
-        with self._remote_lock:
-            hit = self._remote_cache.get(key)
-        if hit and hit[0] > now:
-            return hit[1], False
-        safe = re.sub(r"\s+", " ", re.sub(r"[^\w\s\-.']", " ", q)).strip()
-        if not safe:
-            return [], False
-        # Field-restricted: free text also matches citations/comments (e.g. 'cas9' -> unrelated Zelda TF).
-        fields = [f'protein_name:"{safe}"', f'organism_name:"{safe}"']
-        if " " not in safe:
-            fields.insert(1, f"gene:{safe}")
-        params = {"query": f"({' OR '.join(fields)}) AND (database:alphafolddb)",
-                  "fields": "accession,protein_name,gene_primary,organism_name", "format": "tsv", "size": "500"}
+        pd = data.get("proteinDescription") or {}
+        entry_names = [pd.get("recommendedName") or {}, *(pd.get("alternativeNames") or []),
+                       *(pd.get("submissionNames") or [])]
+        candidates = [((name.get("fullName") or {}).get("value"), "uniprot") for name in entry_names]
+        aliases = [short["value"] for name in entry_names for short in name.get("shortNames") or []
+                   if short.get("value")]
+        for xref in data.get("uniProtKBCrossReferences") or []:
+            source = {"ncbifam": "pgap", "interpro": "interpro"}.get((xref.get("database") or "").lower())
+            if source:
+                for prop in xref.get("properties") or []:
+                    if prop.get("key") in ("EntryName", "Description") and prop.get("value"):
+                        name = " ".join(prop["value"].replace("_", " ").split())
+                        candidates.append((name, source))
+
+        title, source = "", ""
+        for raw, origin in reversed(candidates):
+            name, synonyms = _split_primary_and_aliases(raw)
+            title, source = choose_best_title(title, source, name, origin)
+            aliases.extend([name, *synonyms])
+        genes = []
+        for entry in data.get("genes") or []:
+            name = (entry.get("geneName") or {}).get("value")
+            if name:
+                genes.append(name)
+            aliases.extend(syn["value"] for syn in entry.get("synonyms") or [] if syn.get("value"))
+        gene = genes[0] if genes else None
+        aliases.extend(genes[1:])
+        if gene and r and r[3] and r[3].casefold() != gene.casefold():
+            aliases.extend([r[3], gene])
+        organism = (data.get("organism") or {}).get("scientificName") or self._organism_for(i)
+        texts = [text["value"] for comment in data.get("comments") or [] if comment.get("commentType") == "FUNCTION"
+                 for text in comment.get("texts") or [] if text.get("value")]
+        note = _clean_function(" ".join(texts)) if texts else ""
+        row = (i, acc, title, gene, organism, note or "none", source or "uniprot", " | ".join(aliases))
+        merged = self._upsert([row]).get(i)
+        if merged is None:
+            merged = _merge_protein(r or (None,) * 8, row)
+        return {"title": _out(merged[2]), "gene": _out(merged[3]), "organism": _out(merged[4]),
+                "function_note": _out(merged[5]), "source": merged[6]}
+
+    def _uniprot_search_rows(self, query: str, timeout_s: float) -> tuple[list[_SearchRow], bool]:
+        fields = "accession,protein_name,gene_primary,organism_name,xref_ncbifam,xref_interpro"
+        params = {"query": f"{query} AND (database:alphafolddb)", "fields": fields, "format": "tsv", "size": "500"}
         url = f"{UNIPROT_REST}/search?" + urllib.parse.urlencode(params)
-        try:
-            body = self._http_get(url, timeout_s)
-        except Exception:  # noqa: BLE001
-            with self._remote_lock:
-                self._remote_cache[key] = (now + REMOTE_FAIL_TTL_S, [])
-            return [], False
+        body, fresh = self._remote_request(url, timeout_s)
         if body is None:
             return [], False
-        res = []
-        for ln in body.decode("utf-8", "replace").splitlines()[1:]:
-            p = ln.split("\t")
-            if len(p) >= 4 and p[0]:
-                res.append((p[0].strip(), _primary_name(p[1].strip()), p[2].strip(), p[3].strip()))
-        with self._remote_lock:
-            if len(self._remote_cache) > 512:
-                self._remote_cache = {k: v for k, v in self._remote_cache.items() if v[0] > now}
-            self._remote_cache[key] = (now + REMOTE_TTL_S, res)
-        return res, True
+        lines = iter(body.decode("utf-8", "replace").splitlines())
+        next(lines, None)
+        rows = {}
+        for line in lines:
+            fields = [value.strip() for value in line.split("\t")]
+            if len(fields) < 4 or not fields[0]:
+                continue
+            acc, raw_title, gene, organism = fields[:4]
+            title, aliases = _split_primary_and_aliases(raw_title)
+            ncbifam, interpro = (fields[4:] + ["", ""])[:2]
+            rows[acc] = _SearchRow(acc, title, gene, organism, aliases,
+                                   set(re.findall(r"\bNF\d+\b", ncbifam)),
+                                   set(re.findall(r"\bIPR\d+\b", interpro)))
+        return list(rows.values()), fresh
+
+    def _remote_search(self, q: str, timeout_s: float = 3.0, *, limit: int = 20) -> tuple[list[tuple[int, str]], bool]:
+        """Find catalog members directly or through a shared UniProt family and index their aliases."""
+        safe = re.sub(r"\s+", " ", re.sub(r"[^\w\s\-.']", " ", q)).strip()
+        tokens = re.findall(r"[^\W_]+", safe.casefold())
+        if not tokens or timeout_s <= 0:
+            return [], False
+        deadline = time.monotonic() + timeout_s
+        fields = [f'protein_name:"{safe}"', f'organism_name:"{safe}"']
+        if " " not in safe:
+            fields.insert(1, f'gene:"{safe}"')
+        direct, fresh = self._uniprot_search_rows(f"({' OR '.join(fields)})", timeout_s)
+        hits = {}
+        rows = []
+
+        def add(row: _SearchRow, dom_id: int, bridge: bool = False) -> None:
+            hits[dom_id] = "uniprot_xref" if bridge else "uniprot_remote"
+            aliases = [safe, *row.aliases] if bridge else row.aliases
+            rows.append((dom_id, row.acc, row.title, next(iter(row.gene.split()), None),
+                         self._organism_for(dom_id, row.organism), None, "uniprot_search", " | ".join(aliases)))
+
+        for row in direct:
+            i = self._lookup(row.acc)
+            if i is not None and _matches_tokens(tokens, " ".join((row.title, row.gene, row.organism, *row.aliases))):
+                add(row, i)
+        remaining = deadline - time.monotonic()
+        if len(hits) < min(limit, 5) and remaining > 0 and (xref := _consensus_xref(direct, tokens)):
+            related, related_fresh = self._uniprot_search_rows(xref, remaining)
+            fresh = fresh or related_fresh
+            for row in related:
+                i = self._lookup(row.acc)
+                if i is not None and i not in hits:
+                    add(row, i, bridge=True)
+        self._upsert(rows)
+        return list(hits.items()), fresh
 
     # ------------------------------------------------------------------ search
     def _organism_taxids(self, q: str) -> tuple[list[int], list[int]]:
@@ -1037,7 +1297,7 @@ class MetaIndex:
                         "SELECT rowid FROM proteins_fts WHERE proteins_fts MATCH ? LIMIT 25001",
                         (fts,),
                     ).fetchall()
-                    if len(probe) > 25000:
+                    if len(probe) == 1 or len(probe) > 25000:
                         sample_ids = [r[0] for r in probe[:max(500, limit * 10)]]
                         placeholders = ",".join("?" * len(sample_ids))
                         cand = con.execute(
@@ -1048,7 +1308,7 @@ class MetaIndex:
                         cand = con.execute(
                             "SELECT p.dom_id, p.gene, p.source, m.r, p.title "
                             "FROM ("
-                            "  SELECT rowid, bm25(proteins_fts, 10.0, 5.0, 8.0, 1.0) AS r "
+                            "  SELECT rowid, bm25(proteins_fts, 10.0, 5.0, 8.0, 1.0, 3.0) AS r "
                             "  FROM proteins_fts WHERE proteins_fts MATCH ? ORDER BY r LIMIT ?"
                             ") m JOIN proteins p ON p.dom_id = m.rowid",
                             (fts, k_cand),
@@ -1083,23 +1343,9 @@ class MetaIndex:
         bio_term = bool(re.search(r"[^\W\d_]{2,}|[^\W_]{3,}", q))   # junk like 'a-b:c/d*()' never goes remote
         if (allow_remote and not is_crispr and len(hits) < limit and len(q) >= 2 and bio_term and not q.isdigit() and exact is None
                 and not pure_acc_prefix):
-            remote, fresh = self._remote_search(q)
-            rows = []
-            qtok = re.findall(r"\w+", q.lower())
-            for acc, pname, gene, org in remote:
-                # UniProt field search is fuzzy (gene:cas13 also hits 'cas1_3'): keep hits where every
-                # query token prefixes a word of the name, gene or organism.
-                words = re.findall(r"[^\W_]+", f"{pname} {gene} {org}".lower())
-                if not all(any(w.startswith(t) for w in words) for t in qtok):
-                    continue
-                i = self._lookup(acc)
-                if i is None:
-                    continue
-                rows.append((i, acc, pname or None, gene.split(" ")[0] if gene else None,
-                             self._organism_for(i, org), None, "uniprot_search"))
-                add(i, "uniprot_remote")
-            if rows and fresh:
-                self._upsert(rows)
+            remote, _ = self._remote_search(q, limit=limit)
+            for i, match_source in remote:
+                add(i, match_source)
         # 4) accession prefix
         for i in pref_ids:
             add(int(i), "prefix")
@@ -1289,6 +1535,51 @@ def _taxid_names_from_sqlite(db: Path) -> dict[int, str]:
         return {}
 
 
+def enrich_annotations(tsv: Path, db: Path, base: MetaBase | None = None, *, batch_size: int = 20000) -> dict:
+    """Apply annotations and rebuild FTS in one transaction, using bounded batches in memory."""
+    start = time.monotonic()
+    columns = {"dom_id", "uniprot", "title", "gene", "aliases", "source"}
+    stats = {"rows_read": 0, "titles_upgraded": 0, "aliases_added": 0, "genes_added": 0, "by_source": {}}
+    by_source: Counter[str] = Counter()
+    open_tsv = gzip.open if tsv.suffix == ".gz" else open
+    with open_tsv(tsv, "rt", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if missing := columns.difference(reader.fieldnames or []):
+            raise ValueError(f"Missing TSV columns: {', '.join(sorted(missing))}")
+        with closing(_open_writable_db(db, init_schema=False)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            schema_changed = _init_schema(con, defer_fts=True)
+            _drop_fts_triggers(con)
+            changes = con.total_changes
+            batch = []
+            for record in reader:
+                stats["rows_read"] += 1
+                try:
+                    i = int(record["dom_id"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid dom_id at TSV line {reader.line_num}") from exc
+                acc = (record["uniprot"] or "").strip().upper()
+                if not 0 <= i < 2**63 or not acc or (base is not None and base.lookup(acc) != i):
+                    raise ValueError(f"Invalid dom_id or UniProt accession at TSV line {reader.line_num}")
+                source = (record["source"] or "").strip().lower()
+                if not source:
+                    raise ValueError(f"Missing source at TSV line {reader.line_num}")
+                by_source[source] += 1
+                batch.append((i, acc, (record["title"] or "").strip(), (record["gene"] or "").strip(),
+                              None, None, source, record["aliases"]))
+                if len(batch) >= batch_size:
+                    _write_proteins(con, batch, stats)
+                    batch.clear()
+            if batch:
+                _write_proteins(con, batch, stats)
+            if schema_changed or con.total_changes != changes:
+                con.execute(_FTS_REBUILD)
+            _create_fts_triggers(con)
+    stats["by_source"] = dict(by_source)
+    stats["seconds"] = round(time.monotonic() - start, 3)
+    return stats
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -1312,6 +1603,12 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--atlas-dir", type=Path, default=DEFAULT_ATLAS_DIR)
     e.add_argument("--link", type=Path, action="append", default=[],
                    help="other hardlinked copies to keep on the same inode")
+    b = sub.add_parser("enrich-annotations")
+    b.add_argument("tsv", type=Path)
+    b.add_argument("--atlas-dir", type=Path, default=DEFAULT_ATLAS_DIR)
+    b.add_argument("--meta", type=Path, help="validate accessions and domain IDs against this catalog")
+    b.add_argument("--db", type=Path, help="override the metadata database path")
+    b.add_argument("--receipt", type=Path, help="also write the JSON receipt to this path")
     args = ap.parse_args(argv)
     if args.cmd == "ingest":
         base = MetaBase(args.meta)
@@ -1324,6 +1621,19 @@ def main(argv: list[str] | None = None) -> int:
         stats = enrich_continent_annotations(args.atlas_dir, args.link)
         print(json.dumps({str(k): {kk: v[kk] for kk in ("pct_bacteria", "pct_eukaryota", "n_human", "top_organisms")}
                           for k, v in stats.items()}, indent=1))
+        return 0
+    if args.cmd == "enrich-annotations":
+        db = args.db or args.atlas_dir / "protein_meta.sqlite"
+        if args.receipt and args.receipt.resolve() in {args.tsv.resolve(), db.resolve()}:
+            b.error("the receipt path must differ from the database and input paths")
+        base = MetaBase(args.meta) if args.meta else None
+        try:
+            receipt = json.dumps(enrich_annotations(args.tsv, db, base))
+        except ValueError as exc:
+            b.error(str(exc))
+        if args.receipt:
+            args.receipt.write_text(receipt + "\n", encoding="utf-8")
+        print(receipt)
         return 0
     return 2
 
