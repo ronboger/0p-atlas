@@ -28,3 +28,7 @@ tests/browser/shots/
 *.swp
 *.swo
 .cli-swarm/
+
+# Local dataset release staging & private research scratch
+release/
+research/

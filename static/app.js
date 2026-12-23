@@ -12,7 +12,7 @@
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
   const smoother = (l) => l * l * l * (l * (l * 6 - 15) + 10);
   const api = async (u, options) => { const r = await fetch(u, options); if (!r.ok) throw new Error(`${u} → ${r.status}`); return r.json(); };
-  const STATS_URL = '/api/stats?compact=true';
+  const STATS_URL = '/api/stats?compact=1';   // must equal the preload in index.html
   const workbench = document.querySelector('meta[name="atlas-workbench"]')?.content;
   function workbenchLink(label, params) {
     if (!workbench) return '';
@@ -3872,7 +3872,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
   function structStats(j, ch) {
     const mp = ch.plddt.reduce((a, b) => a + b, 0) / Math.max(1, ch.n);
     $('viewer-stats').innerHTML = `<span>Length <b>${fmt(j.L)} aa</b></span><span title="${METRIC.plddt}">Mean confidence (pLDDT) <b>${mp.toFixed(1)}</b>` +
-      `${ch.plddtExact ? '' : ' <span class="muted" title="Full confidence values are loading">(approx.)</span>'}</span>` +
+      `${ch.plddtExact ? '' : ` <span class="muted" title="${j.title_pending ? 'Full confidence values are loading' : 'Values are clipped to 50–80'}">(approx.)</span>`}</span>` +
       '<span class="muted">Drag to rotate · scroll to zoom · double-click to reset</span>';
   }
   async function openStructure(u) {
@@ -3892,7 +3892,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
       title(j.title); structStats(j, ch);
       $('viewer-links').innerHTML = afLink(j.uniprot) + `<a href="/api/pdb/${esc(j.uniprot)}" download>Download PDB ↓</a>`;
       sizeMol();
-      if (!ch.plddtExact || !j.title) refineChain(j.uniprot, 'a', seq, (e) => { title(e.title); structStats(j, ch); });
+      if (j.title_pending && (!ch.plddtExact || !j.title)) refineChain(j.uniprot, 'a', seq, (e) => { title(e.title); structStats(j, ch); });
     } catch { if (seq === viewerSeq) $('viewer-stats').textContent = 'Could not load the structure'; }
   }
   function renderPairTracks(j) {
@@ -3980,7 +3980,7 @@ precision highp float; uniform vec4 u_col; out vec4 o; void main() { o = vec4(u_
         `<span class="b">${esc(j.b.uniprot)}</span> <span class="muted">${esc((j.b.title || '').slice(0, 40))}</span>`; };
       supTitle();
       for (const [role, side] of [['a', j.a], ['b', j.b]]) {
-        if (!isExact(side.plddt_source) || !side.title) refineChain(side.uniprot, role, seq, (e) => { side.title = e.title; supTitle(); });
+        if (side.title_pending && (!isExact(side.plddt_source) || !side.title)) refineChain(side.uniprot, role, seq, (e) => { side.title = e.title; supTitle(); });
       }
       const r = (x, d = 3) => (x == null ? '—' : x.toFixed(d));
       $('viewer-stats').innerHTML = `<span title="${METRIC.tm}">TM-score <b>${r(j.tm_score_norm_a)}</b> (${esc(j.a.uniprot)})</span>` +

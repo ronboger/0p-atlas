@@ -26,6 +26,7 @@ import hmac
 import ipaddress
 import json
 import math
+import mmap
 import os
 import re
 import struct
@@ -343,6 +344,71 @@ class SeoHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+# (browser, edge, stale-while-revalidate) seconds. The data changes only on deployment, when the edge is purged.
+_CACHE_DATASET = (300, 86400, 604800)
+_CACHE_SHORT = (60, 600, 3600)
+_CACHE_STATS = (0, 60, 300)
+
+
+def edge_cache_policy(path: str, query: str) -> tuple[int, int, int] | None:
+    """Cache lifetimes for a public GET response, or None when it must not be stored."""
+    if path == "/api/stats":
+        return _CACHE_STATS if query in ("compact=1", "compact=true") else None
+    if path in ("/api/search", "/api/phylo/search", "/api/labels", "/api/bookmarks", "/api/continent_network"):
+        return _CACHE_SHORT
+    if path.startswith(("/api/phylo/", "/api/protein/", "/api/ca/", "/api/pdb/", "/api/superpose/")):
+        return _CACHE_DATASET
+    return None
+
+
+def cache_headers(policy: tuple[int, int, int]) -> dict[str, str]:
+    """Browsers and generic proxies read Cache-Control. Cloudflare prefers its own header, which also
+    permits serving stale content while it revalidates (s-maxage alone forbids that)."""
+    browser, edge, stale = policy
+    return {"Cache-Control": f"public, max-age={browser}, s-maxage={edge}",
+            "Cloudflare-CDN-Cache-Control": f"public, max-age={edge}, stale-while-revalidate={stale}"}
+
+
+class EdgeCacheMiddleware:
+    """Decide which responses a shared cache may store.
+
+    Only successful GET responses to anonymous requests on a deployment without ATLAS_PASSWORD are public.
+    API responses without a policy get an explicit no-store, so no CDN default lifetime can apply to them.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        private = bool(os.environ.get("ATLAS_PASSWORD")) or "authorization" in Headers(scope=scope)
+        policy = None
+        if scope.get("method") == "GET" and not private:
+            policy = edge_cache_policy(path, scope.get("query_string", b"").decode("latin-1"))
+
+        async def send_with_policy(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                current = headers.get("cache-control")
+                if private:
+                    if current and current.startswith("public"):
+                        headers["Cache-Control"] = "private" + current.removeprefix("public")
+                    if "cloudflare-cdn-cache-control" in headers:
+                        del headers["cloudflare-cdn-cache-control"]
+                if current is None and path.startswith("/api/"):
+                    if policy is not None and message["status"] in (200, 304):
+                        for key, value in cache_headers(policy).items():
+                            headers[key] = value
+                    else:
+                        headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_policy)
+
+
 USAGE_CATEGORIES = ("search", "protein", "phylo", "superpose", "points", "pick", "structure", "stats")
 
 
@@ -603,6 +669,20 @@ def file_ready(path: Path, nbytes: int) -> bool:
     except OSError:
         return False
     return st.st_size == nbytes and (time.time() - st.st_mtime) >= SETTLE_S
+
+
+def load_table(path: Path, dtype, shape: tuple[int, ...]) -> np.ndarray:
+    """Read a large table into RAM, or map it with ATLAS_MMAP=1.
+
+    Mapped pages live in the page cache, so the kernel can evict them on small hosts. Keep the default
+    on spinning disks, where a cold random row can cost 100 ms or more.
+    """
+    if os.environ.get("ATLAS_MMAP") != "1":
+        return np.fromfile(path, dtype=dtype).reshape(shape)
+    table = np.memmap(path, dtype=dtype, mode="r", shape=shape)
+    if hasattr(mmap, "MADV_RANDOM"):
+        table._mmap.madvise(mmap.MADV_RANDOM)       # rows are 128 bytes: skip readahead
+    return np.asarray(table)
 
 
 def file_sig(path: Path) -> str:
@@ -951,9 +1031,12 @@ _json_cache = _CachedJsonResponse()
 
 def _json_cached_response(request: Request, raw_bytes: bytes, gz_bytes: bytes) -> Response:
     accepts_gzip = "gzip" in parse_accept_encoding(request.headers.get("accept-encoding"))
-    return Response(content=gz_bytes if accepts_gzip else raw_bytes, media_type="application/json",
-                    headers={"Content-Encoding": "gzip" if accepts_gzip else "identity",
-                             "Vary": "Accept-Encoding", "Cache-Control": "no-cache"})
+    etag = hashlib.sha1(raw_bytes).hexdigest()[:16]
+    headers = {"Vary": "Accept-Encoding", "ETag": f'W/"{etag}"'}
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    headers["Content-Encoding"] = "gzip" if accepts_gzip else "identity"
+    return Response(content=gz_bytes if accepts_gzip else raw_bytes, media_type="application/json", headers=headers)
 
 
 class Blob:
@@ -1119,14 +1202,13 @@ class State:
             self.sources["deg_snorm8"] = "estimate:quantile_interpolation (Lt~Lq)"
         # top-32
         if file_ready(TOP_TIDS, N * K_TOP * 4) and file_ready(TOP_SCORES, N * K_TOP * 4):
-            # fully resident (2 x 259 MB): random memmap rows cost 100+ ms each on a busy ZFS pool
-            self.top_t = np.fromfile(TOP_TIDS, dtype=np.uint32).reshape(N, K_TOP)
-            self.top_s = np.fromfile(TOP_SCORES, dtype=np.float32).reshape(N, K_TOP)
+            self.top_t = load_table(TOP_TIDS, np.uint32, (N, K_TOP))
+            self.top_s = load_table(TOP_SCORES, np.float32, (N, K_TOP))
             if file_ready(TOP_TM_Q, N * K_TOP * 4) and file_ready(TOP_LRLDDT_Q, N * K_TOP * 4):
-                self.top_tm_q = np.fromfile(TOP_TM_Q, dtype=np.float32).reshape(N, K_TOP)
-                self.top_lr_q = np.fromfile(TOP_LRLDDT_Q, dtype=np.float32).reshape(N, K_TOP)
-                self.top_k_aln = np.fromfile(TOP_K_ALN, dtype=np.uint16).reshape(N, K_TOP) if file_ready(TOP_K_ALN, N * K_TOP * 2) else None
-                self.top_kh_aln = np.fromfile(TOP_KH_ALN, dtype=np.uint16).reshape(N, K_TOP) if file_ready(TOP_KH_ALN, N * K_TOP * 2) else None
+                self.top_tm_q = load_table(TOP_TM_Q, np.float32, (N, K_TOP))
+                self.top_lr_q = load_table(TOP_LRLDDT_Q, np.float32, (N, K_TOP))
+                self.top_k_aln = load_table(TOP_K_ALN, np.uint16, (N, K_TOP)) if file_ready(TOP_K_ALN, N * K_TOP * 2) else None
+                self.top_kh_aln = load_table(TOP_KH_ALN, np.uint16, (N, K_TOP)) if file_ready(TOP_KH_ALN, N * K_TOP * 2) else None
                 self.sources["top32"] = "exact:top32_3d (Stage-3 0p TM_ms Horn0 x lrLDDT)"
                 self.sigs["top32"] = file_sig(TOP_TIDS) + "/" + file_sig(TOP_SCORES) + "/" + file_sig(TOP_TM_Q)
             else:
@@ -1639,6 +1721,11 @@ def safe_acc(acc: str) -> str:
     return a
 
 
+@lru_cache(maxsize=1)
+def has_pdb_files() -> bool:
+    return PDB_DIR.is_dir()
+
+
 def pdb_path(acc: str) -> Path:
     p = PDB_DIR / f"{safe_acc(acc)}.pdb"
     if not p.exists():
@@ -1816,8 +1903,13 @@ def load_chain(acc: str, exact: bool = False) -> dict:
         seq = cached["seq"] if seq is None else seq
     else:
         plddt = (50.0 + 30.0 * conf.astype(np.float32) / 255.0).astype(np.float32)
-        title, src, pending = "", "conf_u8_ramp (pLDDT exact in 50-80, clipped outside)", True
-        _prefetch.submit(_warm_pdb, a)
+        src = "conf_u8_ramp (pLDDT exact in 50-80, clipped outside)"
+        pending = has_pdb_files()         # one check of the directory: a cold per-file stat costs over 10 ms
+        if pending:
+            title = ""
+            _prefetch.submit(_warm_pdb, a)
+        else:
+            title = "" if META_IDX is None else META_IDX.get_cached_meta([i]).get(i, {}).get("title") or ""
     return {"uniprot": a, "ca": X, "plddt": plddt, "seq": seq or "X" * len(X), "title": title,
             "plddt_source": src, "coord_source": "binary:" + Path(CA.prefix).name + ".ca", "title_pending": pending}
 
@@ -1875,10 +1967,10 @@ def _superposition_result(p1, p2, pairs, tm, R, t, t0, method):
     return {
         "a": {"uniprot": p1["uniprot"], "title": p1["title"], "L": L1, "plddt": np.round(p1["plddt"], 1).tolist(),
               "ca": np.round(Xs - cen, 3).ravel().tolist(), "plddt_source": p1["plddt_source"],
-              "coord_source": p1["coord_source"], "seq": p1["seq"]},
+              "coord_source": p1["coord_source"], "seq": p1["seq"], "title_pending": p1.get("title_pending", False)},
         "b": {"uniprot": p2["uniprot"], "title": p2["title"], "L": L2, "plddt": np.round(p2["plddt"], 1).tolist(),
               "ca": np.round(Y - cen, 3).ravel().tolist(), "plddt_source": p2["plddt_source"],
-              "coord_source": p2["coord_source"], "seq": p2["seq"]},
+              "coord_source": p2["coord_source"], "seq": p2["seq"], "title_pending": p2.get("title_pending", False)},
         "pairs": pairs.tolist(),
         "pair_dist": np.round(d, 2).tolist(),
         "n_aligned": int(len(pairs)), "n_close_5A": int(close.sum()),
@@ -1991,6 +2083,7 @@ USAGE_STATS = UsageStats()
 app = FastAPI(title="AFDB-2M Protein Universe Atlas", version="1.0", lifespan=_lifespan)
 # JSON and static text use middleware compression unless the endpoint has already negotiated encoding.
 app.add_middleware(AtlasGZipMiddleware, minimum_size=512, compresslevel=GZIP_LEVEL)
+app.add_middleware(EdgeCacheMiddleware)
 configure_private_auth(app)
 # Outermost layers only observe or annotate ASGI headers; they do not buffer binary streaming bodies.
 app.add_middleware(SeoHeadersMiddleware)
@@ -2455,6 +2548,18 @@ def phylo_store() -> PhyloStore:
     return PHYLO
 
 
+async def _cached_phylo_response(request: Request, key: tuple, build, *, align: bool = True) -> Response:
+    """Serve a serialized payload. Requests that may align structures share a small concurrency limit."""
+    bodies = _json_cache.get(key)
+    if bodies is None:
+        limiter = request.app.state.phylo_request_limiter if align else None
+        try:
+            bodies = await to_thread.run_sync(_json_cache.get_or_build, key, build, limiter=limiter)
+        except DeepResiduesUnavailable as e:
+            raise HTTPException(503, str(e)) from e
+    return _json_cached_response(request, *bodies)
+
+
 @app.get("/api/phylo/discoveries")
 def phylo_discoveries(kind: DiscoveryKind = "luca", limit: int = 40, offset: int = Query(0, ge=0)):
     store = phylo_store()
@@ -2478,32 +2583,27 @@ async def phylo_family(request: Request, family_id: str, highlight: str | None =
     s = state()
     dom_id = BASE.resolve(highlight) if highlight is not None else None
     family_key = family_id.strip()
-    limiter = request.app.state.phylo_request_limiter if family_key.startswith(("deep:", "nb:")) else None
+    limit = min(max(limit, 4), 32)
+    aligned = family_key.startswith(("deep:", "nb:"))
+    build = partial(store.get_family, family_id, s, highlight_dom_id=dom_id)
+    if family_key.startswith("deep:"):
+        build = partial(build, shards=SHARD3D, incoming=INCOMING_DOMAIN, ca_store=CA, max_hits=limit)
     try:
-        if family_key.startswith("deep:"):
-            build = partial(store.get_family, family_id, s, highlight_dom_id=dom_id,
-                            shards=SHARD3D, incoming=INCOMING_DOMAIN, ca_store=CA, max_hits=limit)
-        else:
-            build = partial(store.get_family, family_id, s, highlight_dom_id=dom_id)
-        family = await to_thread.run_sync(build, limiter=limiter)
+        return await _cached_phylo_response(request, ("family", s.version, family_key, dom_id, limit), build, align=aligned)
     except KeyError:
-        family = None
-    except DeepResiduesUnavailable as e:
-        raise HTTPException(503, str(e)) from e
-    if family is None:
-        raise HTTPException(404, "Structural family not found")
-    return family
+        raise HTTPException(404, "Structural family not found") from None
 
 
 @app.get("/api/phylo/protein/{query}")
 async def phylo_protein(request: Request, query: str):
-    return await to_thread.run_sync(_phylo_protein, query, limiter=request.app.state.phylo_request_limiter)
-
-
-def _phylo_protein(query: str):
-    store = phylo_store()
+    phylo_store()
     s = state()
-    dom_id = BASE.resolve(query)
+    dom_id = s.base.resolve(query)
+    return await _cached_phylo_response(request, ("protein", s.version, dom_id), partial(_phylo_protein, dom_id, s))
+
+
+def _phylo_protein(dom_id: int, s: State):
+    store = phylo_store()
     summary = store.protein_phylo_summary(dom_id, s)
     target_fid = summary["family_id"]
     has_neighborhoods = hasattr(store, "build_neighborhood_phylo")
@@ -2518,14 +2618,6 @@ def _phylo_protein(query: str):
         "neighborhood": store.build_neighborhood_phylo(dom_id, s, max_members=24) if use_neighborhood else None,
         "default_mode": "neighborhood" if use_neighborhood else "family",
     }
-
-
-async def _cached_phylo_response(request: Request, key: tuple, build) -> Response:
-    bodies = _json_cache.get(key)
-    if bodies is None:
-        bodies = await to_thread.run_sync(_json_cache.get_or_build, key, build,
-                                          limiter=request.app.state.phylo_request_limiter)
-    return _json_cached_response(request, *bodies)
 
 
 @app.get("/api/phylo/neighborhood/{query}")
@@ -2548,11 +2640,8 @@ async def phylo_deep(request: Request, query: str, limit: int = 24):
     limit = min(max(limit, 4), 32)
     incoming = INCOMING_DOMAIN
     incoming_sig = getattr(incoming, "sig", getattr(incoming, "signature", None))
-    try:
-        return await _cached_phylo_response(request, ("deep", s.version, dom_id, limit, incoming_sig),
-                                            partial(store.build_deep_phylo, dom_id, s, SHARD3D, incoming, CA, limit))
-    except DeepResiduesUnavailable as e:
-        raise HTTPException(503, str(e)) from e
+    return await _cached_phylo_response(request, ("deep", s.version, dom_id, limit, incoming_sig),
+                                        partial(store.build_deep_phylo, dom_id, s, SHARD3D, incoming, CA, limit))
 
 
 @app.get("/api/protein/{query}/neighbors")
@@ -2683,9 +2772,48 @@ def bookmarks():
     return s._bookmarks
 
 
+_AA1_TO_3 = {
+    "A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS",
+    "Q": "GLN", "E": "GLU", "G": "GLY", "H": "HIS", "I": "ILE",
+    "L": "LEU", "K": "LYS", "M": "MET", "F": "PHE", "P": "PRO",
+    "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
+}
+
+
+def _ca_only_pdb(uniprot: str) -> bytes:
+    """Synthesize a valid Cα-only PDB from the local binary store when full-atom PDB files are absent."""
+    p = load_chain(uniprot, exact=False)
+    ca = p["ca"]
+    seq = p["seq"]
+    plddt = p["plddt"]
+    title = (p.get("title") or "").replace("\n", " ").strip()[:65]
+    lines = [
+        f"HEADER    PROTEIN STRUCTURE                       00-XXX-00   {uniprot[:4]:<4s}",
+        f"TITLE     {uniprot} {title}".rstrip(),
+        "REMARK 250 CA-ONLY TRACE EXPORTED FROM 0P-ATLAS (FULL ATOM MODEL ON ALPHAFOLD DB)",
+    ]
+    for i, ((x, y, z), aa, bf) in enumerate(zip(ca, seq, plddt), 1):
+        res3 = _AA1_TO_3.get(aa, "UNK")
+        resseq = i % 10000
+        lines.append(
+            f"ATOM  {i % 100000:5d}  CA  {res3:3s} A{resseq:4d}    "
+            f"{float(x):8.3f}{float(y):8.3f}{float(z):8.3f}  1.00{float(bf):6.2f}           C  "
+        )
+    lines.append("END")
+    return ("\n".join(lines) + "\n").encode("ascii", errors="replace")
+
+
 @app.get("/api/pdb/{uniprot}")
 def pdb(uniprot: str):
-    return FileResponse(pdb_path(uniprot), media_type="chemical/x-pdb", filename=f"{safe_acc(uniprot)}.pdb")
+    acc = safe_acc(uniprot)
+    local = PDB_DIR / f"{acc}.pdb"
+    if local.exists():
+        return FileResponse(local, media_type="chemical/x-pdb", filename=f"{acc}.pdb")
+    return Response(
+        content=_ca_only_pdb(acc),
+        media_type="chemical/x-pdb",
+        headers={"Content-Disposition": f'attachment; filename="{acc}_ca.pdb"'},
+    )
 
 
 @app.get("/api/ca/{uniprot}")
@@ -2788,14 +2916,18 @@ def stats(request: Request, compact: bool = False):
         return _stats_data(s, compact=False)
     key = ("stats", s.version, s.sigs.get("continents"), s.plddt is not None,
            PHYLO is not None, SHARD3D is not None, INCOMING_DOMAIN is not None)
+    headers = {}
     if s.plddt is None:
+        headers["Cache-Control"] = "no-cache"
         # The browser polls progress while the pLDDT file is building.
         try:
             progress_version = CONF_LOG.stat().st_mtime_ns
         except OSError:
             progress_version = None
         key += (progress_version,)
-    return _json_cached_response(request, *_json_cache.get_or_build(key, lambda: _stats_data(s, compact=True)))
+    response = _json_cached_response(request, *_json_cache.get_or_build(key, lambda: _stats_data(s, compact=True)))
+    response.headers.update(headers)
+    return response
 
 
 def _stats_data(s: State, compact: bool) -> dict:
@@ -2860,7 +2992,10 @@ def continents():
 
 @app.post("/api/reload")
 @app.get("/api/reload")
-def reload_ep(force: bool = False):
+def reload_ep(request: Request, force: bool = False):
+    # A forced rebuild holds two copies of the state for several seconds, so public clients may not start one.
+    if force and not _is_loopback_host(request.client.host if request.client else None):
+        raise HTTPException(403, "force is limited to local requests")
     changed = maybe_reload(force=force)
     return {"reloaded": changed, "version": state().version, "sources": state().sources}
 
@@ -2993,22 +3128,52 @@ def index(request: Request):
     if url := workbench_url():
         html = html.replace("</head>", f'<meta name="atlas-workbench" content="{escape(url)}">\n</head>', 1)
     sig = STATE.content_sig if STATE is not None else ""
-    html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={asset_hash("style.css")}"')
-    html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={asset_hash("app.js")}"')
+    css, js = (f"/static/{name}?v={asset_hash(name)}" for name in ("style.css", "app.js"))
+    html = html.replace('href="/static/style.css"', f'href="{css}"')
+    html = html.replace('src="/static/app.js"', f'src="{js}"')
     pre = f'/api/points/preview_v2?v={sig}' if sig else '/api/points/preview_v2'
     html = html.replace("</head>", f'<meta name="atlas-sig" content="{sig}">\n'
-                                   f'<link rel="preload" href="{pre}" as="fetch" crossorigin="use-credentials">\n'
-                                   f'<link rel="preload" href="/api/stats?compact=1" as="fetch" crossorigin="use-credentials">\n</head>', 1)
+                                   f'<link rel="preload" href="{pre}" as="fetch" crossorigin="anonymous">\n'
+                                   f'<link rel="preload" href="/api/stats?compact=1" as="fetch" crossorigin="anonymous">\n</head>', 1)
     body = html.encode("utf-8")
-    headers = {"Cache-Control": "no-cache", "Content-Length": str(len(body))}
+    # Cloudflare turns these links into a 103 Early Hints response.
+    headers = {"Cache-Control": "no-cache", "Content-Length": str(len(body)),
+               "Link": f"<{css}>; rel=preload; as=style, <{js}>; rel=preload; as=script"}
+    ttl = os.environ.get("ATLAS_HTML_EDGE_TTL", "")
+    if ttl.isdecimal() and int(ttl):
+        # Opt-in: the origin no longer sees every page view, so /api/usage undercounts them.
+        headers["Cloudflare-CDN-Cache-Control"] = f"public, max-age={int(ttl)}, stale-while-revalidate=600"
     return Response(body, media_type="text/html", headers=headers)
 
 
 class AtlasStatic(StaticFiles):
     """`?v=<hash>` asset URLs are immutable; bare URLs revalidate (ETag / Last-Modified from StaticFiles)."""
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._encoded: dict[tuple[str, str], tuple[str, bytes]] = {}
+
+    def _encode(self, path: str, etag: str, encoding: str) -> bytes:
+        hit = self._encoded.get((path, encoding))
+        if hit is None or hit[0] != etag:
+            raw = (STATIC / path).read_bytes()
+            body = (brotli.compress(raw, quality=BR_QUALITY) if encoding == "br"
+                    else gzip.compress(raw, compresslevel=9, mtime=0))
+            hit = self._encoded[(path, encoding)] = (etag, body)
+        return hit[1]
+
     async def get_response(self, path, scope):
         resp = await super().get_response(path, scope)
+        request_headers = Headers(scope=scope)
+        if resp.status_code == 200 and path in ("app.js", "style.css") and "range" not in request_headers:
+            accepted = parse_accept_encoding(request_headers.get("accept-encoding"))
+            encoding = "br" if "br" in accepted and brotli is not None else "gzip" if "gzip" in accepted else None
+            if encoding:
+                etag = resp.headers["etag"]
+                body = await to_thread.run_sync(self._encode, path, etag, encoding)
+                resp = Response(body, media_type=resp.media_type, headers={
+                    "Content-Encoding": encoding, "Vary": "Accept-Encoding", "ETag": f"W/{etag}",
+                    "Last-Modified": resp.headers["last-modified"]})
         if resp.status_code in (200, 304):
             resp.headers["Cache-Control"] = IMMUTABLE if b"v=" in scope.get("query_string", b"") else "no-cache"
         return resp

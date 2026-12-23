@@ -451,7 +451,8 @@ def t_phylo(c):
                 build.assert_called_once_with(protein["protein"]["dom_id"], S.STATE, max_members=expected)
                 build.reset_mock()
             with patch.object(S.PHYLO, "protein_phylo_summary", return_value={**summary, "family_id": "46316"}), \
-                 patch.object(S.PHYLO, "get_family", return_value={**attached, "n_members": 8}):
+                 patch.object(S.PHYLO, "get_family", return_value={**attached, "n_members": 8}), \
+                 patch.object(S, "_json_cache", S._CachedJsonResponse()):      # the real response is cached
                 large = get("protein/Q99ZW2")
                 assert large["default_mode"] == "family" and large["neighborhood"] is None
                 build.assert_not_called()
@@ -976,6 +977,27 @@ def t_http(c):
     assert r.headers["cache-control"] == S.IMMUTABLE
     assert c.get("/static/app.js").headers["cache-control"] == "no-cache"
     return {"note": note + "304 on If-None-Match; JSON/static gzip via middleware; index inlines sig"}
+
+
+@check("public cache headers for the CDN")
+def t_edge_cache(c):
+    day = "public, max-age=300, s-maxage=86400"
+    for path in ("/api/protein/Q99ZW2", "/api/ca/Q99ZW2", "/api/phylo/protein/Q99ZW2",
+                 "/api/phylo/neighborhood/Q99ZW2", "/api/phylo/deep/U2UMQ6"):
+        r = c.get(path)
+        assert r.status_code == 200 and r.headers["cache-control"] == day, (path, r.status_code, r.headers)
+        assert "stale-while-revalidate" in r.headers["cloudflare-cdn-cache-control"]
+        private = c.get(path, headers={"Authorization": "Basic eDp5"})
+        assert "public" not in private.headers["cache-control"], path
+        assert "cloudflare-cdn-cache-control" not in private.headers, path
+    r = c.get("/api/phylo/deep/U2UMQ6")
+    assert c.get("/api/phylo/deep/U2UMQ6", headers={"If-None-Match": r.headers["etag"]}).status_code == 304
+    for path in ("/api/protein/NOTAPROTEIN", "/api/phylo/family/none", "/api/pick?x=0&y=0", "/api/stats"):
+        assert c.get(path).headers["cache-control"] == "no-store", path
+    index = c.get("/").headers
+    assert index["cache-control"] == "no-cache" and "cloudflare-cdn-cache-control" not in index
+    assert "/static/app.js?v=" in index["link"]
+    return {"note": "dataset routes public for one day at the edge; errors, picks and authenticated requests are not"}
 
 
 @check("ATLAS_PASSWORD optional Basic Auth")

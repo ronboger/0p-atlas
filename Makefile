@@ -4,7 +4,7 @@ CXX ?= g++
 CFLAGS ?= -O3 -fPIC -shared
 CXXFLAGS ?= -O3 -std=c++17 -pthread
 
-.PHONY: run test scan_pdb_titles fast_star_msa build_incoming_domain_edges clean
+.PHONY: run test native scan_pdb_titles fast_star_msa fast_ca_feat build_incoming_domain_edges clean
 
 run:
 	./scripts/run_atlas.sh
@@ -12,9 +12,13 @@ run:
 test:
 	$(PYTHON) tests/test_atlas.py
 
+native: scan_pdb_titles fast_star_msa fast_ca_feat build_incoming_domain_edges
+
 scan_pdb_titles: bin/scan_pdb_titles
 
 fast_star_msa: bin/libfast_star_msa.so
+
+fast_ca_feat: bin/libfast_ca_feat.so
 
 build_incoming_domain_edges: bin/build_incoming_domain_edges
 
@@ -25,6 +29,11 @@ bin/scan_pdb_titles: tools/build_pdb_titles.cpp
 bin/libfast_star_msa.so: tools/fast_star_msa.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $< -lm
+
+# No fused multiply-add: the output must match the stored feature files bit for bit.
+bin/libfast_ca_feat.so: tools/fast_ca_feat.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) -ffp-contract=off -o $@ $< -lm
 
 bin/build_incoming_domain_edges: tools/build_incoming_domain_edges.cpp
 	mkdir -p bin

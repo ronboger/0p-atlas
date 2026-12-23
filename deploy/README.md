@@ -1,17 +1,19 @@
 # Hetzner deployment
 
-Use a VPS with at least 8 GB RAM, such as CPX31 or CX32, and an NVMe volume with room for the bundle and future growth. The minimal bundle is roughly 11 GB; full is roughly 43 GB. Measure your own sources before provisioning. The full bundle adds features for 3D homolog search and deep ancestor MSA; minimal retains the Cα viewer and superposition.
+Use an x86-64 VPS with at least 4 vCPUs, 8 GB RAM and 80 GB of NVMe, such as `cx33`. The compact bundle is roughly 13 GB and the full bundle is roughly 47 GB. Both serve the same site. The full bundle stores the 55D residue features; with the compact bundle the server computes identical features from the Cα coordinates (`bin/libfast_ca_feat.so`, built into the image). Set `ATLAS_ONTHEFLY_FEAT=1` to compute them even when the files are present.
+
+The image sets `ATLAS_MMAP=1`, which maps the top-32 neighbor tables instead of loading 1.3 GB into RAM.
 
 Point an A record for `atlas.0psearch.com` to the VPS IPv4 address and an AAAA record to its IPv6 address if configured. Allow inbound TCP 80 and 443 and UDP 443. Caddy obtains and renews HTTPS certificates automatically.
 
 From the source machine, inspect the inventory and total bytes (requires rsync and Python 3):
 
 ```sh
-./scripts/stage_vps_bundle.sh --mode full --dry-run /mnt/atlas_data
-./scripts/stage_vps_bundle.sh --mode full user@your-vps:/mnt/atlas_data
+./scripts/stage_vps_bundle.sh --compact --dry-run /mnt/atlas_data
+./scripts/stage_vps_bundle.sh --compact user@your-vps:/mnt/atlas_data
 ```
 
-Use `--mode minimal` to omit the large feature files. Source locations can be overridden using `AFDB_ROOT`, `AFDB_PHYLO_DIR`, `AFDB_TAXONOMY_NPZ`, and `AFDB_TAXDUMP_DIR`. Ensure the destination is writable by the SSH user and readable by the container. The script makes a consistent SQLite backup, including committed WAL contents; it needs temporary local disk space for that backup. Its dry-run reports the database file size without WAL, so the actual backup size can differ. The script does not delete old destination files: use a fresh directory when switching modes to reclaim space.
+Use `--mode full` to include the large feature files. Source locations can be overridden using `AFDB_ROOT`, `AFDB_PHYLO_DIR`, `AFDB_TAXONOMY_NPZ`, and `AFDB_TAXDUMP_DIR`. Ensure the destination is writable by the SSH user and readable by the container. The script makes a consistent SQLite backup, including committed WAL contents; it needs temporary local disk space for that backup. Its dry-run reports the database file size without WAL, so the actual backup size can differ. The script does not delete old destination files: use a fresh directory when switching modes to reclaim space.
 
 On the VPS, install Docker with the Compose plugin, check out this repository, and create `deploy/.env` with restricted permissions:
 
@@ -69,13 +71,25 @@ Once Caddy has a valid certificate for `atlas.0psearch.com`, set the hostname's 
 
 **Keep all Atlas Cache Rules disabled while `ATLAS_PASSWORD` is set or Caddy Basic Auth is enabled.** A forced edge TTL can serve cached responses without an origin authentication check. Enable the rules only after an unauthenticated request succeeds against the public origin. When restoring authentication, disable the rules, restore origin auth, then purge the hostname's cached responses and check for a 401 at the edge. [Cloudflare cache-control overrides](https://developers.cloudflare.com/cache/troubleshooting/investigating-uncached-responses/)
 
-Under **Caching → Cache Rules**, create these three rules with **Eligible for cache**, **Browser TTL → Respect origin**, and **Edge TTL → Use cache-control header if present, bypass cache if not**. Keep the default cache key and the full query string, including `human` on `/api/points/kingdom_v2`. [Cache Rules settings](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/), [default cache key](https://developers.cloudflare.com/cache/how-to/cache-keys/)
+Under **Caching → Cache Rules**, create one rule for `(http.host eq "atlas.0psearch.com")` with **Eligible for cache**, **Browser TTL → Respect origin**, and **Edge TTL → Use cache-control header if present, bypass cache if not**. Remove older Atlas rules. Keep the default cache key and the full query string. [Cache Rules settings](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)
 
-1. `(http.host eq "atlas.0psearch.com" and starts_with(http.request.uri.path, "/static/") and http.request.uri.query contains "v=")` honors the origin's `Cache-Control: public, max-age=31536000, immutable`.
-2. `(http.host eq "atlas.0psearch.com" and starts_with(http.request.uri.path, "/api/points/") and http.request.uri.query contains "v=")` honors origin `Cache-Control` for versioned point buffers. At 9.6 MB, `full_v2` fits under the 512 MB Free-plan per-object limit. Budget for 90–95% less Hetzner point-buffer egress during a burst if the warmed edge serves 90–95% of those bytes. [Cloudflare caching limits](https://developers.cloudflare.com/cache/how-to/configure-cache-status-code/)
-3. `(http.host eq "atlas.0psearch.com" and http.request.uri.path eq "/api/stats" and http.request.uri.query in {"compact=true" "compact=1"})` has a **30-second edge TTL**. Caddy supplies `Cloudflare-CDN-Cache-Control: max-age=30` on successful anonymous responses because Free has a two-hour minimum for dashboard Edge TTL overrides. [Edge TTL limits](https://developers.cloudflare.com/cache/how-to/edge-browser-cache-ttl/), [CDN-specific cache headers](https://developers.cloudflare.com/cache/concepts/cdn-cache-control/)
+The server decides what is public (`edge_cache_policy` in `server.py`). A successful anonymous GET gets these lifetimes:
 
-Leave `/`, `/api/pick`, `/api/search`, `/api/protein/*`, and `/api/phylo/*` dynamic so Cloudflare uses its default behavior and respects origin cache headers.
+| Route | Browser | Edge |
+|---|---|---|
+| `/static/*?v=`, `/api/points/*?v=<current>` | 1 year, immutable | 1 year |
+| `/api/phylo/*`, `/api/protein/*`, `/api/ca/*`, `/api/pdb/*`, `/api/superpose/*` | 5 minutes | 1 day |
+| `/api/search`, `/api/phylo/search`, `/api/labels`, `/api/bookmarks`, `/api/continent_network` | 1 minute | 10 minutes |
+| `/api/stats?compact=1` | revalidate | 1 minute |
+| Other API routes, errors, and any request with `Authorization` | never public | never |
+
+The edge lifetimes are sent as `s-maxage` and as `Cloudflare-CDN-Cache-Control`, which also allows stale content during revalidation. [CDN-specific cache headers](https://developers.cloudflare.com/cache/concepts/cdn-cache-control/)
+
+**After every deployment that changes code or data, purge the hostname** (**Caching → Configuration → Custom Purge → Hostname**). Otherwise protein and phylogeny responses can stay stale for a day or more.
+
+Turn on **Tiered Cache → Smart Tiered Caching** and **Speed → Early Hints**. The page sends the `Link` headers that Early Hints needs.
+
+The HTML page itself is not cached, so `/api/usage` counts page views correctly. During a traffic spike, set `ATLAS_HTML_EDGE_TTL=60` in `deploy/.env` and recreate the service. The edge then answers most page loads, and `/api/usage` undercounts page views. API counters in `/api/usage` always count origin requests only.
 
 With Brotli enabled at Cloudflare, set `ASSET_URL` to the full deployed `https://atlas.0psearch.com/static/app.js?v=<hash>` URL from the page source. Run both commands again if the first requests return `MISS`. Expect `CF-Cache-Status: HIT`, `Vary: Accept-Encoding`, and `Content-Encoding: br` or `gzip` for the corresponding client. [Cloudflare compression](https://developers.cloudflare.com/speed/optimization/content/compression/)
 
@@ -84,4 +98,4 @@ curl -fsS -D - -o /dev/null -H 'Accept-Encoding: br' "$ASSET_URL" | grep -iE '^(
 curl -fsS -D - -o /dev/null -H 'Accept-Encoding: gzip' "$ASSET_URL" | grep -iE '^(cf-cache-status|content-encoding|vary):'
 ```
 
-Budget for a `cx43` ($18.49/mo) during launch week. After measuring steady-state peak RSS and traffic, consider a `cx33` ($9.99/mo, 8 GB RAM, 80 GB NVMe) if the workload and disk fit. Check current pricing and availability before resizing. [Hetzner cost-optimized servers](https://www.hetzner.com/cloud/cost-optimized/)
+A `cx33` (8 GB RAM, 80 GB NVMe) fits the compact bundle. Check current pricing and availability before resizing. Hetzner cannot shrink a disk, so moving to a smaller plan means a new server and a DNS change. [Hetzner cost-optimized servers](https://www.hetzner.com/cloud/cost-optimized/)

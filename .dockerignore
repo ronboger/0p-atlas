@@ -1,0 +1,15 @@
+# Keep the build context small: the image needs only the server, static files, data/ and tools/.
+.git
+.cli-swarm
+.venv
+venv
+bin
+cache
+logs
+release
+research
+tests
+**/__pycache__
+*.pdf
+*.env
+**/*.env

@@ -111,8 +111,47 @@ def _informative_title(title):
     ))
 
 
+def _load_ca_feat():
+    """Load the on-the-fly Cα featurizer.
+
+    When ATLAS_FEAT_LIB points to a shared library exporting ``ca_feat_dim`` and
+    ``ca_feat``, use that plugin; otherwise load the bundled 55D featurizer.
+    The returned callable carries its output dimension on ``.dim``.
+    """
+    plugin_path = os.environ.get("ATLAS_FEAT_LIB", "").strip()
+    try:
+        if plugin_path:
+            lib = ctypes.CDLL(plugin_path)
+            dim_fn = lib.ca_feat_dim
+            dim_fn.argtypes = []
+            dim_fn.restype = ctypes.c_int
+            dim = int(dim_fn())
+            if dim <= 0:
+                return None
+            featurize = lib.ca_feat
+        else:
+            lib = ctypes.CDLL(str(Path(__file__).resolve().parent / "bin/libfast_ca_feat.so"))
+            dim = 55
+            featurize = lib.ca_feat55
+    except (OSError, AttributeError):
+        return None
+    featurize.argtypes = [np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"), ctypes.c_int,
+                          np.ctypeslib.ndpointer(dtype=np.uint8, flags="C_CONTIGUOUS"),
+                          np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")]
+    featurize.restype = ctypes.c_int
+    featurize.dim = dim
+    return featurize
+
+
 class _ResidueStore:
-    def __init__(self, prefix, n_proteins):
+    """Per-residue descriptors, amino acids and confidence.
+
+    Descriptors come from .feat_u8 and .rscale_f32 when both files exist. Otherwise, or with
+    ATLAS_ONTHEFLY_FEAT=1 / ATLAS_FEAT_LIB, the int8 codes and scales are computed from .ca
+    and kept in an LRU cache.
+    """
+
+    def __init__(self, prefix, n_proteins, cache_bytes=64 << 20):
         meta = np.memmap(prefix + ".meta", dtype=np.uint8, mode="r")
         magic, n, _, dim, _, total = struct.unpack_from("<8sIIIIQ", meta)
         if magic[:6] != b"0PDBv4" or n != n_proteins or dim <= 0:
@@ -121,9 +160,26 @@ class _ResidueStore:
         self.domains = np.frombuffer(meta, dtype=np.dtype({
             "names": ["offset", "length"], "formats": ["<u8", "<u2"], "offsets": [0, 14], "itemsize": 32
         }), count=n, offset=64)
+        plugin_set = bool(os.environ.get("ATLAS_FEAT_LIB", "").strip())
+        self.on_the_fly = (plugin_set
+                           or os.environ.get("ATLAS_ONTHEFLY_FEAT") == "1"
+                           or not all(os.path.exists(prefix + ext) for ext in (".feat_u8", ".rscale_f32")))
+        self._featurize = _load_ca_feat() if self.on_the_fly else None
+        if self.on_the_fly:
+            feat_dim = int(getattr(self._featurize, "dim", 55)) if self._featurize is not None else 0
+            if self._featurize is None or feat_dim <= 0:
+                raise OSError("Computing features from .ca needs bin/libfast_ca_feat.so (run `make`) or a valid ATLAS_FEAT_LIB")
+            if not plugin_set and self.dim != feat_dim:
+                raise OSError(f"Bundled featurizer expects {feat_dim}D database, found {self.dim}D")
+            self.dim = feat_dim
+        self._cache_limit = cache_bytes
+        self._cache_size = 0
+        self._cache = OrderedDict()
+        self._cache_lock = Lock()
+        sources = ((".ca", 12),) if self.on_the_fly else ((".feat_u8", self.dim), (".rscale_f32", 4))
         self.files = []
         try:
-            for suffix, stride in ((".feat_u8", self.dim), (".rscale_f32", 4), (".aa", 1), (".conf_u8", 1)):
+            for suffix, stride in (*sources, (".aa", 1), (".conf_u8", 1)):
                 fd = os.open(prefix + suffix, os.O_RDONLY)
                 self.files.append((fd, stride))
                 if os.fstat(fd).st_size != total * stride:
@@ -136,27 +192,57 @@ class _ResidueStore:
         for fd, _ in self.files:
             os.close(fd)
         self.files.clear()
+        self._cache.clear()
+
+    @staticmethod
+    def _read(fd, size, start):
+        # Like the Cα reader, use pread so cold ZFS reads release the GIL.
+        block = bytearray()
+        while len(block) < size:
+            chunk = os.pread(fd, size - len(block), start + len(block))
+            if not chunk:
+                raise OSError("short read of residue data")
+            block.extend(chunk)
+        return block
+
+    def _codes(self, dom_id, ca, length):
+        """Descriptor codes and scales from planar Cα coordinates. The ctypes call releases the GIL."""
+        codes, scale = np.empty((length, self.dim), np.uint8), np.empty(length, np.float32)
+        if self._featurize(np.frombuffer(ca, "<f4"), length, codes, scale):
+            raise OSError(f"could not compute features for protein {dom_id}")
+        return codes, scale
 
     def chain(self, dom_id, expected_length):
         offset, length = map(int, self.domains[dom_id])
         if length != expected_length:
             raise ValueError(f"Feature store and Atlas lengths disagree for protein {dom_id}")
-        # Like the Cα reader, use pread so cold ZFS reads release the GIL.
-        data = []
-        for fd, stride in self.files:
-            size, start = length * stride, offset * stride
-            block = bytearray()
-            while len(block) < size:
-                chunk = os.pread(fd, size - len(block), start + len(block))
-                if not chunk:
-                    raise OSError(f"short read of residue data for protein {dom_id}")
-                block.extend(chunk)
-            data.append(block)
-        features, scale, aa, conf = data
-        desc = np.frombuffer(features, np.uint8).reshape(length, self.dim).astype(np.float32)
+        entry = None
+        if self.on_the_fly:
+            with self._cache_lock:
+                entry = self._cache.get(dom_id)
+                if entry is not None:
+                    self._cache.move_to_end(dom_id)
+        if entry is None:
+            *features, aa, conf = [self._read(fd, length * stride, offset * stride) for fd, stride in self.files]
+            aa, conf = np.frombuffer(aa, np.uint8), np.frombuffer(conf, np.uint8)
+            if self.on_the_fly:
+                entry = *self._codes(dom_id, features[0], length), aa, conf
+                size = sum(a.nbytes for a in entry)
+                with self._cache_lock:
+                    if dom_id not in self._cache and size <= self._cache_limit:
+                        self._cache[dom_id] = entry
+                        self._cache_size += size
+                        while self._cache_size > self._cache_limit:
+                            _, old = self._cache.popitem(last=False)
+                            self._cache_size -= sum(a.nbytes for a in old)
+            else:
+                entry = (np.frombuffer(features[0], np.uint8).reshape(length, self.dim),
+                         np.frombuffer(features[1], "<f4"), aa, conf)
+        codes, scale, aa, conf = entry
+        desc = codes.astype(np.float32)
         desc -= 90.0
-        desc *= np.frombuffer(scale, "<f4")[:, None]
-        return desc, np.frombuffer(aa, np.uint8), 50.0 + np.frombuffer(conf, np.uint8).astype(np.float32) * (30.0 / 255)
+        desc *= scale[:, None]
+        return desc, aa, 50.0 + conf.astype(np.float32) * (30.0 / 255)
 
 
 class IncomingDomainStore:
@@ -829,9 +915,11 @@ class PhyloStore:
         self._gotoh = _load_gotoh()
         self._gotoh_deep = _load_gotoh(deep=True)
         self._blas_threads = _local_blas_threads()
-        self._align_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="atlas-msa",
+        # Each worker can hold a score matrix and its traceback, so small hosts run fewer at once.
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        self._align_pool = ThreadPoolExecutor(max_workers=min(12, max(4, 2 * cpus)), thread_name_prefix="atlas-msa",
                                               initializer=self._blas_threads, initargs=(1,))
-        self._alignment_slots = BoundedSemaphore(6)
+        self._alignment_slots = BoundedSemaphore(min(6, max(2, cpus)))
         self._residue_pool = ThreadPoolExecutor(max_workers=24, thread_name_prefix="atlas-residues")
         self._neighborhood_lock = Lock()
         self._neighborhood_cache = OrderedDict()
@@ -1289,6 +1377,15 @@ class PhyloStore:
         chars[aligned < 0] = ord("-")
         return tracks, logo, [row.tobytes().decode("ascii") for row in chars]
 
+    def _open_residues(self, n_proteins):
+        """Open the residue store on first use. The caller holds _neighborhood_lock."""
+        if self._residues is None:
+            prefix = os.environ.get("AFDB_CA_DB", _RESIDUE_DB)
+            try:
+                self._residues = _ResidueStore(prefix, n_proteins)
+            except (OSError, ValueError, struct.error) as e:
+                raise DeepResiduesUnavailable("Residue features are unavailable") from e
+
     def build_neighborhood_phylo(self, dom_id: int, s, max_members: int = 24) -> dict:
         dom_id = int(dom_id)
         if not 0 <= dom_id < s.base.N:
@@ -1315,9 +1412,7 @@ class PhyloStore:
 
         try:
             with self._neighborhood_lock:
-                if self._residues is None:
-                    prefix = os.environ.get("AFDB_CA_DB", _RESIDUE_DB)
-                    self._residues = _ResidueStore(prefix, s.base.N)
+                self._open_residues(s.base.N)
             with self._alignment_slots:
                 result = self._compute_neighborhood_phylo(dom_id, s, limit)
             with self._neighborhood_lock:
@@ -1603,12 +1698,7 @@ class PhyloStore:
 
         try:
             with self._neighborhood_lock:
-                if self._residues is None:
-                    prefix = os.environ.get("AFDB_CA_DB", _RESIDUE_DB)
-                    try:
-                        self._residues = _ResidueStore(prefix, s.base.N)
-                    except (OSError, ValueError, struct.error) as e:
-                        raise DeepResiduesUnavailable("Residue features are unavailable") from e
+                self._open_residues(s.base.N)
             with self._alignment_slots:
                 result = self._compute_deep_phylo(dom_id, s, shards, incoming, ca_store, limit)
             try:

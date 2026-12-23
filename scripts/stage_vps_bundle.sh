@@ -2,9 +2,11 @@
 set -euo pipefail
 usage() {
   cat <<'HELP'
-Usage: stage_vps_bundle.sh [--mode minimal|full] [--dry-run] TARGET
+Usage: stage_vps_bundle.sh [--compact | --mode compact|full] [--dry-run] TARGET
 Stage the atlas bundle to a local directory or rsync target (host:/path).
-Default mode is full. --dry-run lists files and byte totals without copying.
+Default mode is full. Compact skips .feat_u8 and .rscale_f32 (34 GB). The server then computes
+the same features from .ca on demand. "minimal" is the old name for compact.
+--dry-run lists files and byte totals without copying.
 Sources: AFDB_ROOT, AFDB_PHYLO_DIR, AFDB_TAXONOMY_NPZ, AFDB_TAXDUMP_DIR.
 A live SQLite database is backed up consistently during an actual transfer.
 HELP
@@ -14,12 +16,14 @@ while (($#)); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --dry-run) dry=1; shift ;;
+    --compact) mode=compact; shift ;;
     --mode) (($# >= 2)) || { usage >&2; exit 2; }; mode=$2; shift 2 ;;
     --*) echo "Unknown option: $1" >&2; exit 2 ;;
     *) [[ -z $target ]] || { usage >&2; exit 2; }; target=$1; shift ;;
   esac
 done
-[[ $mode == full || $mode == minimal ]] && [[ -n $target ]] || { usage >&2; exit 2; }
+[[ $mode == minimal ]] && mode=compact
+[[ $mode == full || $mode == compact ]] && [[ -n $target ]] || { usage >&2; exit 2; }
 root=${AFDB_ROOT:-/data/ron/afdb_cluster_2m_0p_careflect}
 phylo=${AFDB_PHYLO_DIR:-/data/ron/afdb_phylo_atlas/prod_bidir3d}
 taxonomy=${AFDB_TAXONOMY_NPZ:-/data/ron/afdb_phylo_atlas/meta/afdb_2m_taxonomy.npz}
