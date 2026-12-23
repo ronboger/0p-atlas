@@ -8,6 +8,7 @@ import gzip
 import json
 import math
 import os
+import re
 import struct
 import sys
 import weakref
@@ -110,6 +111,30 @@ def _informative_title(title):
         ("uncharacterized protein", "uncharacterised protein", "hypothetical protein", "unknown protein")
     ))
 
+
+
+def _search_name(name):
+    return " ".join(re.sub(r"[_-]+", " ", name or "").casefold().split())
+
+
+def _name_specificity(name):
+    if not name or not name.strip():
+        return 0
+    text = _search_name(name)
+    if (not _informative_title(text) or text.startswith(("domain containing protein", "protein of unknown function"))):
+        return 0
+    if re.match(r"^(duf|upf)\d+\b", text):
+        return 1
+    words = text.split()
+    if (len(words) == 1 or re.match(r"^(rrxrr|hnh|aaa|tpr|tnpb c|zn ribbon|dde tnp|zf c2h2)\b", text)):
+        return 1
+    return 2 if len(words) <= 2 else 3
+
+
+def _choose_family_display_name(pfam_name, pgap_name, rep_title, fid):
+    names = (pfam_name, pgap_name, rep_title)
+    best = max(names, key=_name_specificity)
+    return best if _name_specificity(best) else f"Uncharacterized structural family #{fid}"
 
 def _load_ca_feat():
     """Load the on-the-fly Cα featurizer.
@@ -928,12 +953,13 @@ class _Profile:
             pfam_name = "Protein kinase (Pkinase)"
         counts = json.loads(row["superkingdom_counts"])
         rep = row["rep_accession"]
-        search_text = "\0".join((pfam_name, row["pfam39_top_acc"], pgap_name, row["pgap13_top_acc"], rep))
+        search_text = "\0".join(_search_name(value) for value in
+                                (pfam_name, row["pfam39_top_acc"], pgap_name, row["pgap13_top_acc"], rep))
         return cls(
             int(row["profile_idx"]), int(row["n_members"]), int(row["msa_width"]),
             int(row["n_human"]), _finite(row["dark_frac"], 0.0), _finite(row["mean_cc"], 0.0),
             {key: int(counts.get(key, 0)) for key in _SUPERKINGDOMS}, rep, row["novelty_tier"] or None,
-            pfam, pgap, pfam_name or pgap_name or None, search_text.casefold(),
+            pfam, pgap, max((pfam_name, pgap_name), key=_name_specificity) or None, search_text,
         )
 
 
@@ -1095,12 +1121,12 @@ class PhyloStore:
         return None
 
     def _display_name(self, fid, title=None):
-        return (self._catalog[fid].annotation_name
-                or (title if _informative_title(title) else f"Uncharacterized structural family #{fid}"))
+        p = self._catalog[fid]
+        return _choose_family_display_name(p.annotation_name, None, title, fid)
 
     def family_display_name(self, fid: str, s=None) -> str:
         p = self._catalog[fid]
-        if p.annotation_name or s is None:
+        if s is None or _name_specificity(p.annotation_name) >= 3:
             return self._display_name(fid)
         rep_id = s.base.lookup(p.rep)
         title = s.cached_meta([rep_id]).get(rep_id, {}).get("title") if rep_id is not None else None
@@ -1813,7 +1839,7 @@ class PhyloStore:
         ]
         if p.tier == "strict_novel":
             notes.append({"kind": "novel", "title": _BADGES["novel"], "detail": self._note("novel", fid)})
-        rep_id = s.base.lookup(p.rep) if p.rep and not p.annotation_name else None
+        rep_id = s.base.lookup(p.rep) if p.rep and _name_specificity(p.annotation_name) < 3 else None
         rep_title = cached.get(rep_id, {}).get("title")
         if rep_id is not None and rep_id not in ids:
             rep_title = s.cached_meta([rep_id]).get(rep_id, {}).get("title")
@@ -1924,7 +1950,7 @@ class PhyloStore:
 
     def search_families(self, query: str, limit: int = 25, s=None) -> list[dict]:
         query = query.strip()
-        needle = _clean_name(query).casefold()
+        needle = _search_name(query)
         if not query or limit <= 0:
             return []
         fid = self.resolve_family_id(query)
