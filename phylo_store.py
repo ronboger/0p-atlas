@@ -1340,12 +1340,16 @@ class PhyloStore:
 
     @staticmethod
     def _tm_row(dom_id, s):
-        if s.top_t is None:
+        top_t = getattr(s, "top_t", None)
+        n_proteins = getattr(getattr(s, "base", None), "N", None)
+        if top_t is None or n_proteins is None:
             return {}
-        scores = s.top_tm_q[dom_id] if s.top_tm_q is not None else [None] * len(s.top_t[dom_id])
+        top_tm_q = getattr(s, "top_tm_q", None)
+        targets = top_t[dom_id].tolist()
+        scores = top_tm_q[dom_id] if top_tm_q is not None else [None] * len(targets)
         row = {}
-        for target, score in zip(s.top_t[dom_id].tolist(), scores, strict=True):
-            if 0 <= target < s.base.N and target != dom_id:
+        for target, score in zip(targets, scores, strict=True):
+            if 0 <= target < n_proteins and target != dom_id:
                 tm = _finite(score)
                 if target not in row or (tm is not None and tm > (row[target] or 0)):
                     row[target] = tm
@@ -1874,9 +1878,10 @@ class PhyloStore:
         }
 
     def _items(self, fids, kind, s):
-        representatives = {fid: s.base.lookup(self._catalog[fid].rep) for fid in fids} if s is not None else {}
+        lookup = getattr(getattr(s, "base", None), "lookup", None)
+        representatives = {fid: lookup(self._catalog[fid].rep) for fid in fids} if lookup else {}
         ids = list(dict.fromkeys(i for i in representatives.values() if i is not None))
-        cached = s.cached_meta(ids) if ids else {}
+        cached = s.cached_meta(ids) if ids and hasattr(s, "cached_meta") else {}
         out = []
         for fid in fids:
             p = self._catalog[fid]
@@ -1966,28 +1971,87 @@ class PhyloStore:
         items = list(self._crispr_items(page, s)) if kind == "crispr" else self._items(page, kind, s)
         return {"kind": kind, "total": len(fids), "items": items}
 
+    def _live_protein_item(self, dom_id, acc, title, organism, s):
+        ids, _ = self._neighborhood_members(dom_id, s, 24)
+        counts = dict.fromkeys(_SUPERKINGDOMS, 0)
+        n_human = 0
+        taxonomy_brief = getattr(s.meta, "taxonomy_brief", None)
+        if taxonomy_brief is None:
+            counts["Unknown"] = len(ids)
+        else:
+            for i in ids:
+                tax = taxonomy_brief(i)
+                counts[tax["superkingdom_name"]] += 1
+                n_human += tax["is_human"]
+        return {
+            "family_id": f"nb:{acc}", "display_name": title or acc, "rep_uniprot": acc, "rep_title": title,
+            "n_members": len(ids), "novelty_tier": None, "badges": ["Live 3D tree"],
+            "superkingdom_counts": counts, "n_human": n_human,
+            "note": " · ".join(p for p in ("Live 3D tree", acc, organism) if p), "is_live": True,
+        }
+
     def search_families(self, query: str, limit: int = 25, s=None) -> list[dict]:
         query = query.strip()
-        needle = _search_name(query)
         if not query or limit <= 0:
             return []
-        fid = self.resolve_family_id(query)
-        fids = {fid: None} if fid is not None else {}
+        exact_family = self.resolve_family_id(query)
+        exact = [exact_family] if exact_family is not None else []
+        max_live = 10
+        direct, tiny = [], []
+        accession_substrings = set()
+        needle = _search_name(query)
         if needle:
-            for fid, text in self._search_index:
-                if len(fids) >= limit:
+            matches = ((fid, text) for fid, text in self._search_index if needle in text and fid != exact_family)
+            for fid, text in matches:
+                if self._catalog[fid].n_members >= 5:
+                    direct.append(fid)
+                    if len(direct) >= limit:
+                        break
+                else:
+                    tiny.append(fid)
+                    annotations, separator, rep = text.rpartition("\0")
+                    if separator and needle not in annotations and not rep.startswith(needle):
+                        accession_substrings.add(fid)
+
+        relevant, other_live = [], []
+        live = {}
+        live_accessions = set()
+        if getattr(s, "meta", None) is not None:
+            hits = s.meta.search(query, limit=30, allow_remote=False)
+            query_upper = query.upper()
+            exact_rep = self._catalog[exact_family].rep.upper() if exact_family is not None else ""
+            for hit in sorted(hits, key=lambda hit: (hit.get("uniprot") or "").upper() != query_upper):
+                acc = hit.get("uniprot") or ""
+                acc_upper = acc.upper()
+                is_exact = acc_upper == query_upper
+                if len(direct) >= limit and not is_exact:
                     break
-                if needle in text:
-                    fids[fid] = None
-        if len(fids) < limit and s is not None and s.meta is not None:
-            for hit in s.meta.search(query, limit=30, allow_remote=False):
                 dom_id = hit["dom_id"]
                 fid = self._atlas.family_id_for_protein(dom_id)
-                if fid is not None:
-                    fids[fid] = None
-                elif self._placement_class[dom_id]:
-                    for i in self._placement_indices(dom_id):
-                        fids[str(int(self._slots["family_id"][i]))] = None
-                if len(fids) >= limit:
-                    break
-        return self._items(list(fids)[:limit], "search", s)
+                if fid is not None and self._catalog[fid].n_members >= 5:
+                    (exact if is_exact else relevant).append(fid)
+                elif acc and acc_upper != exact_rep and len(live) < max_live:
+                    if acc_upper in live_accessions:
+                        continue
+                    item = self._live_protein_item(dom_id, acc, hit.get("title"), hit.get("organism"), s)
+                    key = item["family_id"]
+                    live[key] = item
+                    live_accessions.add(acc_upper)
+                    curated = hit.get("match_source") in ("crispr_curated", "cas13_curated", "curated")
+                    exact_gene = (hit.get("gene") or "").upper() == query_upper
+                    if is_exact:
+                        exact.append(key)
+                    elif curated or exact_gene or item["n_members"] >= 5:
+                        relevant.append(key)
+                    else:
+                        other_live.append(key)
+                elif fid is not None:
+                    tiny.append(fid)
+
+        if live:
+            # A name can also appear by chance inside an unrelated representative accession.
+            tiny = [fid for fid in tiny if fid not in accession_substrings
+                    and self._catalog[fid].rep.upper() not in live_accessions]
+        ordered = list(dict.fromkeys(exact + direct + relevant + other_live + tiny))[:limit]
+        strict = iter(self._items([fid for fid in ordered if fid not in live], "search", s))
+        return [live[fid] if fid in live else next(strict) for fid in ordered]
