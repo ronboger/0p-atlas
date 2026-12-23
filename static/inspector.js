@@ -218,6 +218,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     }
   }
   function page(name) {
+    cancelRegion();
     if (S.inspectionPage==='family') {
       $('family-help').open=false;
       closeAnalysis();
@@ -263,6 +264,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (q && was) $(was==='pair'?'inspect-pairs':'inspect-family').focus({preventScroll:true});
   }
   function clear() {
+    cancelRegion();
     if (q) q.checking=false;
     if (q?.prefetchTimer) clearTimeout(q.prefetchTimer);
     q?.request.abort(); q=null;
@@ -304,6 +306,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     return ctx.chainJob;
   }
   function select(p,route) {
+    cancelRegion();
     if (q) q.checking=false;
     if (q?.prefetchTimer) clearTimeout(q.prefetchTimer);
     q?.request.abort(); scene?.query(null);
@@ -682,6 +685,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (!q) return;
     const ctx=q, list=collection(ctx), rank=byId(list,id), h=list.hits[rank], mode=list.mode;
     if (!h) {openSuperpose(ctx.p.uniprot,id);return;}
+    cancelRegion();
     const opening=S.inspectionPage!=='pair';
     if (opening) {
       page('pair'); $('pair-view').scrollTop=0; document.querySelector('.pair-right').scrollTop=0;
@@ -754,6 +758,98 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const h=q.hits[q.rank];
     openSuperpose(q.p.uniprot,h.uniprot);
   };
+  // Regional views never replace cached hits or the neighborhood's alignment.
+  const regionActions=$('region-actions'), refit=$('refit-range'), realign=$('realign-range');
+  const restoreFit=$('restore-fit'), status=$('range-status');
+  function updateActions() {
+    const {fit,interval}=q;
+    const changed=!!fit.original;
+    const count=interval && fit.j.pairs.filter(([i])=>i>=interval[0] && i<=interval[1]).length;
+    refit.hidden=changed || !S.stats?.region_fit || !count || count<8;
+    realign.hidden=changed || !interval || interval[1]-interval[0]<7 ||
+      !globalThis.Worker || !globalThis.WebAssembly ||
+      ![q.ca,fit.j.b].every(c=>c && c.L<=2699 && c.ca.length===3*c.L &&
+        c.seq.length===c.L && /^[ARNDCQEGHILKMFPSTWYV]+$/.test(c.seq));
+    restoreFit.hidden=!changed;
+    regionActions.hidden=!changed && refit.hidden && realign.hidden;
+    refit.disabled=realign.disabled=!!q.regionJob;
+    status.textContent=fit.description || q.regionMessage || (interval ? 'Query '+(interval[0]+1)+'–'+(interval[1]+1) : '');
+  }
+  function showRegionalFit(fit) {
+    q.fit=fit;
+    q.preview=null; q.targetOnly=-1; q.checking=false;
+    q.windowShown=null;
+    scene?.overlay(points(fit.j.b,fit.j.query_frame),fit.a,fit.b,fit.j.b.breaks);
+    renderPair(fit);
+    if (fit.original) {
+      text('fit-name',fit.fresh?'Regional 0p alignment':'Regional fit');
+      text('fit-note',fit.fresh
+        ? '0p aligned the selected query residues against the full hit. Restore to see the original pairs.'
+        : 'Only selected pairs determine the orientation. Distances and summary statistics cover the full original path.');
+    }
+  }
+  restoreFit.onclick=()=>{if(q?.fit?.original) showRegionalFit(q.fit.original);};
+  function newPath(ctx,first,last,signal) {
+    const chains=[ctx.ca,ctx.fit.j.b].map(({seq,ca})=>({seq,ca}));
+    const worker=new Worker('/static/region-worker.js');
+    let timer, cancel;
+    return new Promise((resolve,reject)=>{
+      cancel=()=>reject(Error('Alignment unavailable'));
+      timer=setTimeout(cancel,20000);
+      signal.addEventListener('abort',cancel,{once:true});
+      worker.onmessage=({data})=>Array.isArray(data?.pairs)?resolve(data.pairs):cancel();
+      worker.onerror=worker.onmessageerror=cancel;
+      worker.postMessage({chains,first,last,side:0});
+    }).finally(()=>{
+      clearTimeout(timer);signal.removeEventListener('abort',cancel);worker.terminate();
+    });
+  }
+  function cancelRegion() {
+    if (!q) return;
+    q.regionJob?.abort();
+    q.regionJob=null; q.regionMessage='';
+  }
+  async function runRegion(fresh) {
+    if (!q?.interval || !q.fit || q.fit.original || q.regionJob) return;
+    const ctx=q, original=q.fit, {j}=original, [first,last]=q.interval;
+    const job=ctx.regionJob=new AbortController();
+    const current=()=>q===ctx && ctx.regionJob===job && ctx.fit===original;
+    ctx.regionMessage=fresh?'Aligning selection…':'Fitting selection…';
+    updateActions();
+    let message='Could not fit this range. The original alignment is unchanged.';
+    try {
+      const pairs=fresh ? await newPath(ctx,first,last,job.signal) : j.pairs;
+      if (!current()) return;
+      if (pairs.length<8) {
+        message='Fewer than eight pairs found. Try a longer range.';
+        return;
+      }
+      const a=buildMap(j.a.L,pairs,0), b=buildMap(j.b.L,pairs,1);
+      const body={target_index:Array.from(a),target_length:b.length};
+      if (!fresh) body.fit_indices=pairs.flatMap(([i],k)=>i>=first && i<=last?[k]:[]);
+      const response=await api(ctx.base+encodeURIComponent(j.b.uniprot),{
+        method:'POST',signal:job.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)
+      });
+      if (!current()) return;
+      if (response.a.uniprot!==j.a.uniprot || response.b.uniprot!==j.b.uniprot ||
+          response.a.seq!==j.a.seq || response.b.seq!==j.b.seq || !response.query_frame ||
+          JSON.stringify(response.pairs)!==JSON.stringify(pairs) ||
+          JSON.stringify(response.fit_indices)!==JSON.stringify(body.fit_indices) ||
+          response.pair_dist.length!==pairs.length || response.pair_dist.some(v=>!Number.isFinite(v) || v<0))
+        throw Error('Inconsistent regional fit');
+      const d=new Float32Array(a.length).fill(NaN);
+      pairs.forEach(([i],k)=>d[i]=response.pair_dist[k]);
+      const description=(fresh?'Realigned':'Fitted')+' query '+(first+1)+'–'+(last+1);
+      cancelRegion();
+      showRegionalFit({a,b,d,original,fresh,description,j:response});
+    } catch {
+      // Keep the previous fit when the worker or the server is unavailable.
+    } finally {
+      if (current()) {ctx.regionJob=null;ctx.regionMessage=message;updateActions();}
+    }
+  }
+  refit.onclick=()=>runRegion(false);
+  realign.onclick=()=>runRegion(true);
   const pairTracks=createPairTracks({$,trace,selectRange(side,from,to) {
     if (!q?.fit) return;
     // The existing pin, region search and shared URLs use query coordinates.
@@ -828,7 +924,29 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const t=$(id); t.tabIndex=0; t.setAttribute('role','slider'); t.setAttribute('aria-valuemin','1');
     const count=()=>side?q.fit.b.length:q.fit.a.length;
     const pos=e=>{ const r=t.getBoundingClientRect();return bound(Math.floor(count()*(e.clientX-r.left)/r.width),count()); };
-    t.onpointermove=e=>{ if (q?.fit && e.pointerType!=='touch') trace(pos(e),side,false); };
+    let start=null;
+    if (!side) {
+      t.onpointerdown=e=>{
+        if (e.button!==0 || !q?.fit || q.fit.original) return;
+        start={fit:q.fit,x:e.clientX,i:pos(e)};
+        t.setPointerCapture(e.pointerId);
+      };
+      t.onpointercancel=t.onlostpointercapture=()=>{start=null;};
+    }
+    t.onpointermove=e=>{
+      if (!q?.fit) return;
+      if (start && start.fit===q.fit && Math.abs(start.x-e.clientX)>3) {
+        text('pair-site','Query '+(Math.min(start.i,pos(e))+1)+'–'+(Math.max(start.i,pos(e))+1));
+      } else if (e.pointerType!=='touch') trace(pos(e),side,false);
+    };
+    t.onpointerup=e=>{
+      const drag=start;start=null;
+      if (!drag || drag.fit!==q?.fit || Math.abs(drag.x-e.clientX)<=3) return;
+      const end=pos(e);
+      if (end===drag.i) return;
+      q.interval=[Math.min(end,drag.i),Math.max(end,drag.i)];
+      trace(end,0,true);
+    };
     t.onpointerleave=()=>trace(-1,side,false);
     t.onclick=e=>{if (q?.fit) trace(pos(e),side,true);};
     t.onkeydown=e=>{
@@ -912,7 +1030,11 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (!q?.fit) return;
     const check=$('check-all'); check.hidden=true;
     $('show-partners').hidden=true;
-    let tip='Hover to trace a pair. Click to pin it across hits.';
+    if (q.fit.original) {
+      $('site-tip').querySelector('span').textContent='Temporary view. Stored alignments are unchanged.';
+      return;
+    }
+    let tip='Drag along the query to select a region.';
     if (q.pin==null && q.targetOnly>=0) tip='This hit residue has no query partner. Its pin applies only to this hit.';
     if (q.pin!=null) {
       const {paired:n,checked,total}=partnerSummary();
@@ -960,6 +1082,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const {j,a,d}=q.fit;
     const [i,k]=q.preview || [q.pin??-1,q.pin==null?q.targetOnly:a[q.pin]];
     const missing=i<0 && k<0, x=aa(j.a.seq,i), y=aa(j.b.seq,k);
+    updateActions();
     const range=q.interval;
     pairTracks.select(range && {id:range.join('-'),side:0,first:range[0],last:range[1]});
     pairTracks.mark(i,k,null,!!q.preview);
@@ -983,6 +1106,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (pos<0) { q.preview=null; renderSite();return; }
     const i=side?q.fit.b[pos]:pos, j=side?pos:q.fit.a[pos];
     if (commit) {
+      cancelRegion();
       if (q.projected && q.pin!==i) q.projected.filterAt=null;
       q.pin=i<0?null:i; q.targetOnly=i<0?j:-1; q.preview=null;
       if (q.interval && (i<q.interval[0] || i>q.interval[1])) q.interval=null;
@@ -993,6 +1117,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     renderSite();
   }
   function dropPin() {
+    cancelRegion();
     q.interval=null;
     q.pin=q.preview=null; q.targetOnly=-1; q.checking=false; $('query-site').value='';
     if (q.projected) q.projected.filterAt=null;
@@ -1233,6 +1358,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     if (S.inspectionPage==='family' && alignment.clearInterval()) return true;
     if (S.inspectionPage==='family' && q?.profile) { $('clear-profile').click();return true; }
     if (S.inspectionPage==='pair' && q?.interval && q.fit) {
+      cancelRegion();
       q.interval=null; q.focusWindow=false; focusWindow(); renderSite(); writeRoute();
       return true;
     }
