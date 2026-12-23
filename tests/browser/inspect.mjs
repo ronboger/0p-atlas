@@ -57,6 +57,12 @@ try {
   await click('#inspect-pairs');
   await shown('#pair-evidence');
   assert.equal(await el('#target-name').innerText(), firstHit);
+  assert.ok(await el('#pair-bands g').count()>0);
+  await click('#sequence-toggle');
+  await el('.pair-col.paired').first().waitFor({state:'visible'});
+  await el('#sequence-scroll').press('Home');
+  assert.ok(await el('.pair-col.marked').count());
+  await click('#sequence-toggle');
   await el('#query-site').fill('404');
   await el('#query-site').press('Enter');
   await contains('#a-val', 'T404');
