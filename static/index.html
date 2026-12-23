@@ -443,6 +443,12 @@ html, body { overflow: auto; height: auto; }
         </div>
         <div id="sequence-key">Bold letters match · Bright links are under 5 Å<span id="seq-gap-key"> · ? unresolved</span></div>
       </div>
+      <div id="region-actions" hidden>
+        <span id="range-status" role="status"></span>
+        <button id="refit-range" title="Keep the existing pairs and orient the structures using selected pairs">Fit selection</button>
+        <button id="realign-range" title="Find new 0p pairs against the entire hit">Realign selection</button>
+        <button id="restore-fit">Restore alignment</button>
+      </div>
       <div class="pair-focus"><div><small id="pin-state"></small><strong id="pair-site"></strong></div><button id="clear-pin">Clear pin</button></div>
       <form class="site-jump" id="jump-site">
         <label for="query-site">Query residue</label><input type="number" id="query-site" min="1" step="1" autocomplete="off" required>

@@ -631,3 +631,8 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
   #sequence-key { text-align:left; }
   .sequence-caption { font-size:12px; }
 }
+#region-actions:not([hidden]) { display:flex; align-items:center; flex-wrap:wrap; gap:6px 12px; margin:4px 0 10px; }
+#range-status { color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
+#region-actions button { color:var(--query); border:1px solid var(--edge); background:transparent; border-radius:7px; padding:6px 10px; min-height:34px; cursor:pointer; }
+#region-actions button:hover { background:var(--bright); }
+#region-actions button:disabled { opacity:.55; cursor:progress; }
