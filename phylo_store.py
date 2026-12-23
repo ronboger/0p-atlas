@@ -5,13 +5,16 @@ from __future__ import annotations
 import csv
 import ctypes
 import gzip
+import io
 import json
+import logging
 import math
 import os
 import re
 import struct
 import sys
 import weakref
+import zipfile
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
@@ -21,6 +24,11 @@ from pathlib import Path
 from threading import BoundedSemaphore, Lock
 
 import numpy as np
+
+try:
+    import zstandard as zstd
+except ImportError:  # pragma: no cover
+    zstd = None
 
 from atlas_export_reader import (
     AtlasPhyloLookup,
@@ -714,23 +722,29 @@ def _deep_tracks(query_aa, alignments):
         distinct += mapped[rows].any(axis=0)
 
     step = max(1, (width + 1199) // 1200)
-    tracks = {"msa_width": width, "step": step, "positions": list(range(1, width + 1, step)),
-              "support": support[::step].tolist(), "global_occ": _track(global_occ[::step], 3),
-              "core_loss_cols": []}
-    for key, values, valid in (
-        ("occ", occ, eligible > 0), ("cc", cc, support > 0),
-        ("aa_entropy", entropy, (support >= 2) & (aa_count[:, 0] > 0)),
-        ("mean_conf", mean_conf, support > 0),
-    ):
-        tracks[key] = [v if ok else None for v, ok in zip(_track(values[::step], 3), valid[::step], strict=True)]
     sites = np.flatnonzero((support >= 8) & (distinct >= 3) & (occ >= 0.70) & (cc >= 0.85) & (entropy >= 2.8))
     sites = sites[np.argsort(-(cc[sites] * entropy[sites]), kind="stable")[:12]]
-    tracks["invisible_sites"] = [
+    invisible_sites = [
         {"col": i + 1, "cc": round(float(cc[i]), 3), "aa_entropy": round(float(entropy[i]), 3),
          "occ": round(float(occ[i]), 3), "support": int(support[i]),
          "note": "Structure remains conserved despite amino-acid variation"}
         for i in sites.tolist()
     ]
+
+    def _pack_tracks(stride):
+        packed = {"msa_width": width, "step": stride, "positions": list(range(1, width + 1, stride)),
+                  "support": support[::stride].tolist(), "global_occ": _track(global_occ[::stride], 3),
+                  "core_loss_cols": [], "invisible_sites": invisible_sites}
+        for key, values, valid in (
+            ("occ", occ, eligible > 0), ("cc", cc, support > 0),
+            ("aa_entropy", entropy, (support >= 2) & (aa_count[:, 0] > 0)),
+            ("mean_conf", mean_conf, support > 0),
+        ):
+            packed[key] = [v if ok else None for v, ok in zip(_track(values[::stride], 3), valid[::stride], strict=True)]
+        return packed
+
+    tracks = _pack_tracks(step)
+    full_tracks = tracks if step == 1 else _pack_tracks(1)
     consensus, columns = [], []
     for i, ranked in enumerate(np.argsort(-counts, axis=1, kind="stable").tolist()):
         aas = [[AA_ORDER[j], round(float(freq[i, j]), 3)] for j in ranked if counts[i, j]] if support[i] >= 2 else []
@@ -741,7 +755,7 @@ def _deep_tracks(query_aa, alignments):
     chars = _AA_BYTES[np.maximum(aligned, 0)]
     chars[~mapped] = ord("-")
     sequences = [_AA_BYTES[query_aa].tobytes().decode("ascii"), *(row.tobytes().decode("ascii") for row in chars)]
-    return tracks, {"profile_len": width, "consensus": "".join(consensus), "columns": columns}, sequences
+    return tracks, full_tracks, {"profile_len": width, "consensus": "".join(consensus), "columns": columns}, sequences
 
 
 def _deep_domain_trees(query, alignments, names):
@@ -981,10 +995,235 @@ class _Profile:
         )
 
 
+class _StockholmArchive:
+    """Lazy O(1) reader for afdb_3d_novel.sto[.zst] and afdb_3d_bridge.sto[.zst]."""
+
+    _TIER_FILES = {
+        "novel": ("afdb_3d_novel.sto", "afdb_3d_novel.sto.zst"),
+        "bridge": ("afdb_3d_bridge.sto", "afdb_3d_bridge.sto.zst"),
+    }
+    _TIER_MAP = {
+        "strict_novel": "novel",
+        "novel": "novel",
+        "bridge": "bridge",
+    }
+    _GF_ID_RE = re.compile(rb"^#=GF ID\s+(?:AFDB3D_FAM_)?(\S+)", re.M)
+
+    def __init__(self, profile_drop_dir: Path) -> None:
+        self._dir = Path(profile_drop_dir)
+        self._lock = Lock()
+        self._closed = False
+        self._paths: dict[str, Path] = {}
+        for tier, candidates in self._TIER_FILES.items():
+            for fname in candidates:
+                path = self._dir / fname
+                if path.is_file():
+                    self._paths[tier] = path
+                    break
+        # tier -> (source_name, fd_or_None, bytes_or_None, {fid: (start, end)})
+        self._loaded: dict[str, tuple[str, int | None, bytes | None, dict[str, tuple[int, int]]]] = {}
+
+    def has_tier(self, novelty_tier: str | None) -> bool:
+        tier = self._TIER_MAP.get(novelty_tier or "")
+        if not tier or tier not in self._paths:
+            return False
+        path = self._paths[tier]
+        return path.suffix != ".zst" or zstd is not None
+
+    @classmethod
+    def _index_buffer(cls, raw: bytes) -> dict[str, tuple[int, int]]:
+        offsets: dict[str, tuple[int, int]] = {}
+        pos = 0
+        n = len(raw)
+        while True:
+            hdr = raw.find(b"# STOCKHOLM 1.0", pos)
+            if hdr < 0:
+                break
+            end = raw.find(b"\n//", hdr)
+            if end < 0:
+                rec_end = n
+            else:
+                rec_end = end + 3
+                if rec_end < n and raw[rec_end:rec_end + 1] == b"\n":
+                    rec_end += 1
+            m = cls._GF_ID_RE.search(raw, hdr, min(rec_end, hdr + 512))
+            if m:
+                offsets[m.group(1).decode("ascii")] = (hdr, rec_end)
+            pos = rec_end
+        return offsets
+
+    def _ensure_loaded_unlocked(self, tier: str):
+        if self._closed:
+            return None
+        entry = self._loaded.get(tier)
+        if entry is not None:
+            return entry
+        path = self._paths.get(tier)
+        if path is None:
+            return None
+        if path.suffix == ".zst":
+            if zstd is None:
+                return None
+            with path.open("rb") as fh:
+                raw = zstd.ZstdDecompressor().stream_reader(fh, read_across_frames=True).read()
+            offsets = self._index_buffer(raw)
+            entry = (path.name, None, raw, offsets)
+        else:
+            raw = path.read_bytes()
+            offsets = self._index_buffer(raw)
+            fd = os.open(path, os.O_RDONLY)
+            entry = (path.name, fd, None, offsets)
+        self._loaded[tier] = entry
+        return entry
+
+    def get(self, fid: str, novelty_tier: str | None = None) -> tuple[str | None, str | None]:
+        if novelty_tier is not None:
+            tier = self._TIER_MAP.get(novelty_tier)
+            if not tier:
+                return None, None
+            tiers = (tier,)
+        else:
+            tiers = ("novel", "bridge")
+        with self._lock:
+            if self._closed:
+                return None, None
+            for key in tiers:
+                entry = self._ensure_loaded_unlocked(key)
+                if entry is None:
+                    continue
+                source_name, fd, raw, offsets = entry
+                span = offsets.get(fid)
+                if span is None:
+                    continue
+                start, end = span
+                if raw is not None:
+                    chunk = raw[start:end]
+                else:
+                    size = end - start
+                    parts: list[bytes] = []
+                    got = 0
+                    while got < size:
+                        piece = os.pread(fd, size - got, start + got)
+                        if not piece:
+                            break
+                        parts.append(piece)
+                        got += len(piece)
+                    chunk = b"".join(parts)
+                return chunk.decode("utf-8", errors="replace"), source_name
+        return None, None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for _, fd, _, _ in self._loaded.values():
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self._loaded.clear()
+
+
+_EXPORT_ZIP_TIME = (2026, 12, 23, 0, 0, 0)
+_EXPORT_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_export_token(value: str) -> str:
+    cleaned = _EXPORT_SAFE_RE.sub("_", str(value).strip()).strip("._-")
+    return cleaned or "export"
+
+
+def _json_clean(obj):
+    if isinstance(obj, dict):
+        return {str(k): _json_clean(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_clean(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return _json_clean(obj.tolist())
+    if isinstance(obj, (np.floating, float)):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, (np.integer, int)) and not isinstance(obj, bool):
+        return int(obj)
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
+    return obj
+
+
+def _tsv_cell(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return "" if not math.isfinite(value) else f"{value:g}"
+    return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _tsv_bytes(headers: list[str], rows: list[list]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow([_tsv_cell(v) for v in row])
+    return buf.getvalue().encode("utf-8")
+
+
+def _wrap_fasta_seq(seq: str, width: int = 80) -> str:
+    return "\n".join(seq[i:i + width] for i in range(0, len(seq), width))
+
+
+def _format_fasta_header(acc: str, meta: dict | None = None, extra: list[str] | None = None) -> str:
+    parts = [_tsv_cell(acc)]
+    if meta:
+        title = _tsv_cell(meta.get("title") or "").strip()
+        if title:
+            parts.append(title)
+        organism = _tsv_cell(meta.get("organism") or "").strip()
+        if organism:
+            parts.append(f"[{organism}]")
+        plddt = _finite(meta.get("plddt"))
+        if plddt is not None:
+            parts.append(f"pLDDT={plddt:.1f}")
+    if extra:
+        parts.extend(_tsv_cell(item) for item in extra if item)
+    return ">" + " ".join(parts)
+
+
+def _stockholm_to_fasta(sto_text: str, member_by_acc: dict[str, dict]) -> str:
+    seqs: dict[str, list[str]] = {}
+    for line in sto_text.splitlines():
+        if not line or line.startswith("#") or line.strip() == "//":
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        acc, chunk = parts[0], parts[1].strip()
+        seqs.setdefault(acc, []).append(chunk)
+    lines: list[str] = []
+    for acc, chunks in seqs.items():
+        seq = "".join(chunks)
+        lines.append(_format_fasta_header(acc, member_by_acc.get(acc)))
+        lines.append(_wrap_fasta_seq(seq))
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _make_export_zip(files: list[tuple[str, bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for name, data in files:
+            info = zipfile.ZipInfo(name, date_time=_EXPORT_ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
 class PhyloStore:
     def __init__(self, prod_dir: Path | str = DEFAULT_PHYLO_DIR) -> None:
         root = Path(prod_dir)
         self._atlas = AtlasPhyloLookup(root / "atlas_export")
+        self._sto = _StockholmArchive(root / "profile_drop")
         self._profile_maps = ()
         self._residues = None
         self._gotoh = _load_gotoh()
@@ -1060,6 +1299,8 @@ class PhyloStore:
 
     def close(self) -> None:
         self._atlas.close()
+        if hasattr(self, "_sto") and self._sto is not None:
+            self._sto.close()
         # Payloads own their lists, so dropping the store's memmap references releases the mappings.
         self._profile_maps = ()
         self._align_pool.shutdown()
@@ -1307,14 +1548,14 @@ class PhyloStore:
         domains = " + ".join(name for name, count in p.counts.items() if count and name != "Unknown")
         return f"{domains} · {p.n_members:,} members" if domains else f"{p.n_members:,} members"
 
-    def _attached_members(self, fid, s):
+    def _attached_members(self, fid, s, limit: int | None = 50):
         slots = self._slots
         ranked = sorted(self._attached_by_fam.get(fid, ()),
                         key=lambda i: -_finite(slots["tm_core"][i], 0.0))
         best_by_protein = {}
         for i in ranked:
             best_by_protein.setdefault(int(self._slot_targets[i]), i)
-        selected = list(best_by_protein)[:50]
+        selected = list(best_by_protein) if limit is None else list(best_by_protein)[:limit]
         cached = s.cached_meta(selected)
         members = []
         for dom_id in selected:
@@ -1422,18 +1663,15 @@ class PhyloStore:
         entropy = -(freq * logs).sum(axis=1)
 
         step = max(1, (width + 1199) // 1200)
-        tracks = {"msa_width": width, "step": step, "positions": list(range(1, width + 1, step))}
-        for key, values in (("cc", cc), ("occ", occ), ("aa_entropy", entropy), ("mean_conf", mean_conf)):
-            tracks[key] = _track(values[::step], 3)
         candidates = np.flatnonzero((occ >= 0.70) & (cc >= 0.85) & (entropy >= 2.8))
         scores = cc[candidates] * entropy[candidates]
         top_sites = np.sort(candidates[np.argsort(-scores, kind="stable")[:12]])
-        tracks["invisible_sites"] = [
+        invisible_sites = [
             {"col": i + 1, "cc": round(float(cc[i]), 3), "aa_entropy": round(float(entropy[i]), 3),
              "occ": round(float(occ[i]), 3), "note": "Structure remains conserved despite amino-acid variation"}
             for i in top_sites.tolist()
         ]
-        tracks["core_loss_cols"] = []
+        core_loss_cols = []
         if self._core_loss_available and len(ids) >= 4 and width:
             tree = parse_newick(newick, unroot=False)
             fam = {"member_names": [m["uniprot"] for m in members], "member_ids": ids,
@@ -1441,10 +1679,20 @@ class PhyloStore:
                    "cols_Cc": cc, "cols_occ": occ, "cols_mean_conf": mean_conf}
             aa_codes = np.where(aligned < len(AA_ORDER), aligned, -1)
             leaves = build_leaf_table(tree, fam)
-            tracks["core_loss_cols"] = sorted({
+            core_loss_cols = sorted({
                 col + 1 for loss in core_site_loss(tree, leaves, fam, aa_codes)
                 if loss["status"] == "candidate" for col in loss["lost_cols"]
             })
+
+        def _pack_nb(stride):
+            packed = {"msa_width": width, "step": stride, "positions": list(range(1, width + 1, stride)),
+                      "invisible_sites": invisible_sites, "core_loss_cols": core_loss_cols}
+            for key, values in (("cc", cc), ("occ", occ), ("aa_entropy", entropy), ("mean_conf", mean_conf)):
+                packed[key] = _track(values[::stride], 3)
+            return packed
+
+        tracks = _pack_nb(step)
+        full_tracks = tracks if step == 1 else _pack_nb(1)
 
         consensus = "".join(AA_ORDER[row.argmax()] if row.any() else "X" for row in counts)
         bits = np.maximum(0, math.log2(len(AA_ORDER)) - entropy)
@@ -1457,7 +1705,7 @@ class PhyloStore:
         logo = {"profile_len": width, "consensus": consensus, "columns": columns}
         chars = _AA_BYTES[np.maximum(aligned, 0)]
         chars[aligned < 0] = ord("-")
-        return tracks, logo, [row.tobytes().decode("ascii") for row in chars], mappings
+        return tracks, full_tracks, logo, [row.tobytes().decode("ascii") for row in chars], mappings
 
     def _open_residues(self, n_proteins):
         """Open the residue store on first use. The caller holds _neighborhood_lock."""
@@ -1468,7 +1716,8 @@ class PhyloStore:
             except (OSError, ValueError, struct.error) as e:
                 raise DeepResiduesUnavailable("Residue features are unavailable") from e
 
-    def build_neighborhood_phylo(self, dom_id: int, s, max_members: int = 24) -> dict:
+    def build_neighborhood_phylo(self, dom_id: int, s, max_members: int = 24, *,
+                                 include_full_tracks: bool = False) -> dict:
         dom_id = int(dom_id)
         if not 0 <= dom_id < s.base.N:
             raise KeyError(dom_id)
@@ -1488,9 +1737,15 @@ class PhyloStore:
                 if owner:
                     future = self._neighborhood_inflight[inflight_key] = Future()
         if cached is not None:
-            return deepcopy(cached)
+            out = deepcopy(cached)
+            if not include_full_tracks:
+                out.pop("_full_tracks", None)
+            return out
         if not owner:
-            return deepcopy(future.result())
+            out = deepcopy(future.result())
+            if not include_full_tracks:
+                out.pop("_full_tracks", None)
+            return out
 
         try:
             with self._neighborhood_lock:
@@ -1510,7 +1765,10 @@ class PhyloStore:
         finally:
             with self._neighborhood_lock:
                 del self._neighborhood_inflight[inflight_key]
-        return deepcopy(result)
+        out = deepcopy(result)
+        if not include_full_tracks:
+            out.pop("_full_tracks", None)
+        return out
 
     def _compute_neighborhood_phylo(self, dom_id: int, s, limit: int) -> dict:
         ids, query_tms = self._neighborhood_members(dom_id, s, limit)
@@ -1531,7 +1789,7 @@ class PhyloStore:
         for m in members:
             m.update(tree_label=m["uniprot"], loo_anomaly=None, is_outlier=False)
         newick, order = _distance_tree(distances, [m["uniprot"] for m in members])
-        tracks, logo, sequences, mappings = self._neighborhood_msa(ids, members, newick)
+        tracks, full_tracks, logo, sequences, mappings = self._neighborhood_msa(ids, members, newick)
         aligned = [
             {**{key: members[i][key] for key in ("uniprot", "title", "organism", "superkingdom_name")},
              "is_query": i == 0, "tm_q": tm_q[i], "seq": sequences[i], "L": int(members[i]["L"]),
@@ -1550,7 +1808,8 @@ class PhyloStore:
             "n_human": sum(m["is_human"] for m in members),
             "dark_frac": sum(not _informative_title(m["title"]) for m in members) / len(members),
             "trees": {"joint_ml": None, "struct_ml": None, "struct_dist": newick, "default_tree": "struct_dist"},
-            "members": members, "msa_tracks": tracks, "logo": logo, "aligned_seqs": aligned,
+            "members": members, "msa_tracks": tracks, "_full_tracks": full_tracks, "logo": logo, "aligned_seqs": aligned,
+            "has_alignment_export": bool(aligned),
             "discovery_notes": [], "n_attached": 0, "attached_members": [],
         }
 
@@ -1722,7 +1981,7 @@ class PhyloStore:
         members = [self._member_brief(i, s, metadata) for i in ids]
         for member in members:
             member.update(tree_label=member["uniprot"], loo_anomaly=None, is_outlier=False)
-        tracks, logo, sequences = _deep_tracks(query_aa, alignments)
+        tracks, full_tracks, logo, sequences = _deep_tracks(query_aa, alignments)
         aligned = []
         counts = dict.fromkeys(_SUPERKINGDOMS, 0)
         for i, member in enumerate(members):
@@ -1759,7 +2018,8 @@ class PhyloStore:
             "dark_frac": sum(not _informative_title(m["title"]) for m in members) / len(members),
             "trees": dict.fromkeys(("joint_ml", "struct_ml", "struct_dist", "default_tree")),
             "domain_trees": _deep_domain_trees(query, alignments, [m["uniprot"] for m in members]),
-            "members": members, "msa_tracks": tracks, "logo": logo, "aligned_seqs": aligned,
+            "members": members, "msa_tracks": tracks, "_full_tracks": full_tracks, "logo": logo, "aligned_seqs": aligned,
+            "has_alignment_export": bool(aligned),
             "track_units": {"aa_entropy": "bits", "mean_conf": "clipped_plddt"},
             "retrieval": {"outgoing_available": outgoing_available, "incoming_available": incoming is not None,
                           "placements_available": True, "truncated": truncated,
@@ -1768,7 +2028,8 @@ class PhyloStore:
             "caveat": _DEEP_CAVEAT, "discovery_notes": notes, "n_attached": 0, "attached_members": [],
         }
 
-    def build_deep_phylo(self, dom_id, s, shards=None, incoming=None, ca_store=None, max_hits=24):
+    def build_deep_phylo(self, dom_id, s, shards=None, incoming=None, ca_store=None, max_hits=24, *,
+                         include_full_tracks: bool = False):
         dom_id, limit = int(dom_id), min(32, max(4, int(max_hits)))
         if not 0 <= dom_id < s.base.N:
             raise KeyError(dom_id)
@@ -1785,9 +2046,15 @@ class PhyloStore:
                 if owner:
                     future = self._deep_inflight[key] = Future()
         if cached is not None:
-            return deepcopy(cached[1])
+            out = deepcopy(cached[1])
+            if not include_full_tracks:
+                out.pop("_full_tracks", None)
+            return out
         if not owner:
-            return deepcopy(future.result())
+            out = deepcopy(future.result())
+            if not include_full_tracks:
+                out.pop("_full_tracks", None)
+            return out
 
         try:
             with self._neighborhood_lock:
@@ -1812,7 +2079,10 @@ class PhyloStore:
         finally:
             with self._deep_lock:
                 del self._deep_inflight[key]
-        return deepcopy(result)
+        out = deepcopy(result)
+        if not include_full_tracks:
+            out.pop("_full_tracks", None)
+        return out
 
     def get_family(self, fid: str | int, s, highlight_dom_id: int | None = None, *,
                    shards=None, incoming=None, ca_store=None, max_hits=24) -> dict:
@@ -1874,8 +2144,419 @@ class PhyloStore:
             "superkingdom_counts": p.counts.copy(), "n_human": p.n_human, "dark_frac": p.dark_frac,
             "trees": trees, "members": members, "msa_tracks": self._msa_tracks(fid, blob, p.width),
             "logo": self._logo(p), "discovery_notes": notes,
+            "has_alignment_export": self._sto.has_tier(p.tier),
             "n_attached": n_attached, "attached_members": attached,
         }
+
+    def build_family_export(self, fid: str | int, s, *, shards=None, incoming=None, ca_store=None,
+                            max_hits: int = 24) -> tuple[str, bytes]:
+        """Build a reproducible ZIP bundle of trees, alignments, per-column scores, and member metadata."""
+        raw_fid = fid.strip() if isinstance(fid, str) else str(fid)
+        if raw_fid.startswith("deep:"):
+            dom_id = s.base.lookup(raw_fid[5:])
+            if dom_id is None:
+                raise KeyError(fid)
+            family = self.build_deep_phylo(
+                dom_id, s, shards, incoming, ca_store, max_hits, include_full_tracks=True
+            )
+            return self._build_live_export(family)
+        if raw_fid.startswith("nb:"):
+            dom_id = s.base.lookup(raw_fid[3:])
+            if dom_id is None:
+                raise KeyError(fid)
+            family = self.build_neighborhood_phylo(dom_id, s, max_members=max_hits, include_full_tracks=True)
+            return self._build_live_export(family)
+        canonical = self.resolve_family_id(fid)
+        if canonical is None:
+            raise KeyError(fid)
+        family = self.get_family(canonical, s)
+        blob = self._atlas.family_payload(canonical)
+        p = self._catalog[canonical]
+        _, all_attached = self._attached_members(canonical, s, limit=None)
+        return self._build_core_export(canonical, family, blob, p, all_attached)
+
+    def _build_core_export(self, fid: str, family: dict, blob: dict, profile: _Profile,
+                           all_attached: list[dict] | None = None) -> tuple[str, bytes]:
+        files: list[tuple[str, bytes]] = []
+        trees_included: list[str] = []
+        for key in ("joint_ml", "struct_ml", "struct_dist"):
+            newick = (family["trees"] or {}).get(key)
+            if newick and str(newick).strip():
+                text = str(newick).strip()
+                if not text.endswith(";"):
+                    text += ";"
+                files.append((f"trees/{key}.nwk", (text + "\n").encode("utf-8")))
+                trees_included.append(key)
+
+        member_by_acc = {m["uniprot"]: m for m in family["members"]}
+        sto_text, sto_source = self._sto.get(fid, profile.tier)
+        alignment_files: list[str] = []
+        if sto_text:
+            files.append(("alignment.sto", sto_text.encode("utf-8")))
+            alignment_files.append("alignment.sto")
+            fasta = _stockholm_to_fasta(sto_text, member_by_acc)
+            if fasta:
+                files.append(("alignment.fasta", fasta.encode("utf-8")))
+                alignment_files.append("alignment.fasta")
+        elif profile.tier in ("strict_novel", "bridge"):
+            logging.getLogger("atlas").warning(
+                "Stockholm alignment missing for %s family %s (archive_present=%s)",
+                profile.tier, fid, self._sto.has_tier(profile.tier),
+            )
+        consensus = (family.get("logo") or {}).get("consensus")
+        if consensus:
+            cons_fasta = f">AFDB3D_FAM_{fid}_consensus {family['display_name']}\n{_wrap_fasta_seq(consensus)}\n"
+            files.append(("profile_consensus.fasta", cons_fasta.encode("utf-8")))
+
+        width = int(profile.width)
+        empty = np.empty(0, dtype=np.float64)
+        cc = np.asarray(blob["cols_Cc"], dtype=np.float64) if blob.get("cols_Cc") is not None else empty
+        occ = np.clip(np.asarray(blob["cols_occ"], dtype=np.float64), 0.0, 1.0) if blob.get("cols_occ") is not None else empty
+        ent = np.asarray(blob["cols_aa_entropy"], dtype=np.float64) if blob.get("cols_aa_entropy") is not None else empty
+        conf = np.asarray(blob["cols_mean_conf"], dtype=np.float64) if blob.get("cols_mean_conf") is not None else empty
+        n_cols = max(width, len(cc), len(occ), len(ent), len(conf))
+        inv_cols = {int(row["col"]) + 1 for row in self._events["invisible_sites"].get(fid, ())}
+        loss_cols = {
+            int(col) + 1
+            for row in self._events["core_loss"].get(fid, ())
+            for col in row["lost_cols"].split(",")
+            if col
+        }
+        col_rows: list[list] = []
+        inv_ln2 = 1.0 / math.log(2.0)
+        for idx in range(n_cols):
+            col = idx + 1
+            cc_v = _finite(cc[idx]) if idx < len(cc) else None
+            occ_v = _finite(occ[idx]) if idx < len(occ) else None
+            ent_v = _finite(ent[idx]) if idx < len(ent) else None
+            ent_bits = round(ent_v * inv_ln2, 4) if ent_v is not None else None
+            conf_v = _finite(conf[idx]) if idx < len(conf) else None
+            clipped_plddt = (
+                round(50.0 + 30.0 * conf_v, 2)
+                if conf_v is not None and (occ_v is None or occ_v > 0.0)
+                else None
+            )
+            col_rows.append([
+                col,
+                round(cc_v, 4) if cc_v is not None else None,
+                round(occ_v, 4) if occ_v is not None else None,
+                round(ent_v, 4) if ent_v is not None else None,
+                ent_bits,
+                round(conf_v, 4) if conf_v is not None else None,
+                clipped_plddt,
+                1 if col in inv_cols else 0,
+                1 if col in loss_cols else 0,
+            ])
+        files.append((
+            "columns.tsv",
+            _tsv_bytes(
+                ["col", "cc", "occ", "aa_entropy_nats", "aa_entropy_bits",
+                 "mean_conf_norm", "mean_clipped_plddt", "is_invisible_site", "is_core_loss_col"],
+                col_rows,
+            ),
+        ))
+
+        member_rows = [
+            [
+                m.get("uniprot"), m.get("dom_id"), m.get("tree_label"), m.get("L"),
+                round(m["plddt"], 2) if _finite(m.get("plddt")) is not None else None,
+                round(m["loo_anomaly"], 4) if _finite(m.get("loo_anomaly")) is not None else None,
+                1 if m.get("is_outlier") else 0,
+                m.get("superkingdom_name"), m.get("organism"), m.get("title"),
+                1 if m.get("is_human") else 0,
+            ]
+            for m in family["members"]
+        ]
+        files.append((
+            "members.tsv",
+            _tsv_bytes(
+                ["uniprot", "dom_id", "tree_label", "length_aa", "plddt", "loo_anomaly",
+                 "is_outlier", "superkingdom", "organism", "title", "is_human"],
+                member_rows,
+            ),
+        ))
+
+        attached = family.get("attached_members") or [] if all_attached is None else all_attached
+        if attached:
+            att_rows = [
+                [
+                    m.get("uniprot"), m.get("dom_id"), m.get("p_start"), m.get("p_end"),
+                    round(m["tm_core"], 4) if _finite(m.get("tm_core")) is not None else None,
+                    round(m["lrlddt_core"], 4) if _finite(m.get("lrlddt_core")) is not None else None,
+                    m.get("L"),
+                    round(m["plddt"], 2) if _finite(m.get("plddt")) is not None else None,
+                    m.get("superkingdom_name"), m.get("organism"), m.get("title"),
+                ]
+                for m in attached
+            ]
+            files.append((
+                "attached_members.tsv",
+                _tsv_bytes(
+                    ["uniprot", "dom_id", "p_start", "p_end", "tm_core", "lrlddt_core",
+                     "length_aa", "plddt", "superkingdom", "organism", "title"],
+                    att_rows,
+                ),
+            ))
+
+        meta = _json_clean({
+            "export_schema": "0p_atlas_family_export_v1",
+            "mode": "core_family",
+            "family_id": fid,
+            "display_name": family["display_name"],
+            "novelty_tier": family["novelty_tier"],
+            "n_members": family["n_members"],
+            "n_attached": family["n_attached"],
+            "msa_width": n_cols,
+            "superkingdom_counts": family["superkingdom_counts"],
+            "n_human": family["n_human"],
+            "dark_frac": family["dark_frac"],
+            "pfam39": family["pfam39"],
+            "pgap13": family["pgap13"],
+            "badges": family["badges"],
+            "discovery_notes": family["discovery_notes"],
+            "trees_included": trees_included,
+            "default_tree": family["trees"].get("default_tree"),
+            "has_branch_supports": False,
+            "branch_support_note": (
+                "0p-Atlas v1 Newick trees carry branch lengths only (no bootstrap or aLRT internal node support values)."
+            ),
+            "alignment_included": bool(sto_text),
+            "alignment_files": alignment_files,
+            "alignment_source": sto_source,
+            "branch_stats": blob.get("branch_stats") or {},
+            "discovery": blob.get("discovery") or {},
+            "citation": {
+                "dataset_doi": "10.5281/zenodo.25535517",
+                "method_doi": "10.64898/2026.12.03.771265",
+                "url": "https://atlas.0psearch.com",
+            },
+        })
+        files.append(("metadata.json", (json.dumps(meta, indent=2, allow_nan=False) + "\n").encode("utf-8")))
+
+        if sto_text:
+            alignment_readme = [
+                "  - alignment.sto : Full 0p-MSA structural alignment (Stockholm 1.0 with #=GC RF & Cc_cons)",
+                "  - alignment.fasta : Aligned sequences in standard FASTA format",
+            ]
+        elif profile.tier == "known":
+            alignment_readme = [
+                "  - (Per-sequence Stockholm MSA is not bundled for annotated 'known' families in v1; "
+                "profile_consensus.fasta and full column tracks are provided.)"
+            ]
+        elif profile.tier in ("strict_novel", "bridge"):
+            alignment_readme = [
+                f"  - (Per-sequence Stockholm MSA for this '{profile.tier}' family was unavailable on this server; "
+                "see Zenodo 10.5281/zenodo.25535517. profile_consensus.fasta and full column tracks are provided.)"
+            ]
+        else:
+            alignment_readme = [
+                f"  - (Per-sequence Stockholm MSA is not bundled for tier '{profile.tier or 'unknown'}' in v1; "
+                "profile_consensus.fasta and full column tracks are provided.)"
+            ]
+        readme_lines = [
+            f"0p-Atlas v1 Export — Family #{fid} ({family['display_name']})",
+            "=" * 72,
+            "",
+            f"Novelty tier: {family['novelty_tier'] or 'unknown'}",
+            f"Core members: {family['n_members']}  |  Attached domains: {family['n_attached']}  |  MSA columns: {n_cols}",
+            "",
+            "Files included:",
+            *[f"  - trees/{k}.nwk : Newick tree ({k})" for k in trees_included],
+            *alignment_readme,
+            *(["  - profile_consensus.fasta : Consensus sequence from the family AA frequency profile"] if consensus else []),
+            "  - columns.tsv : Full-resolution per-column 3D conservation (Cc), occupancy, sequence entropy, and mean clipped pLDDT",
+            "  - members.tsv : Core member accessions, taxonomy, length, AlphaFold pLDDT, and leave-one-out anomaly scores",
+            *(["  - attached_members.tsv : Single-structure / multi-domain placements onto this family"] if attached else []),
+            "  - metadata.json : Full family metadata, ML model fit / column-masking stats (branch_stats), and discovery records",
+            "",
+            "Notes on confidence scores:",
+            "  - AlphaFold pLDDT: per-member mean pLDDT is in members.tsv; per-column mean_conf_norm averages",
+            "    clamp((pLDDT - 50) / 30, 0, 1) across aligned residues, with mean_clipped_plddt = 50 + 30 * mean_conf_norm.",
+            "  - 3D conservation (Cc): continuous geometric conservation per alignment column (in columns.tsv and #=GC Cc_cons).",
+            "  - Leave-one-out anomaly (loo_anomaly): structural outlier score per member in members.tsv.",
+            "  - Branch support: 0p-Atlas v1 Newick trees carry branch lengths only; bootstrap / aLRT node supports are not yet included.",
+            "",
+            "Citation:",
+            "  Boger, R. S. & Doudna, J. A. 0p-Atlas v1 (Zenodo, 2026) doi:10.5281/zenodo.25535517",
+            "  Boger, R. S. & Doudna, J. A. bioRxiv (2026) doi:10.64898/2026.12.03.771265",
+            "  Portal: https://atlas.0psearch.com",
+            "",
+        ]
+        files.insert(0, ("README.txt", "\n".join(readme_lines).encode("utf-8")))
+        return f"0p-atlas-family-{_safe_export_token(fid)}.zip", _make_export_zip(files)
+
+    def _build_live_export(self, family: dict) -> tuple[str, bytes]:
+        deep = family.get("source") == "deep_3d"
+        acc = _safe_export_token(family.get("query_uniprot") or family.get("family_id") or "query")
+        files: list[tuple[str, bytes]] = []
+        trees_included: list[str] = []
+        if deep:
+            for tree in family.get("domain_trees") or []:
+                newick = (tree.get("newick") or "").strip()
+                if not newick:
+                    continue
+                if not newick.endswith(";"):
+                    newick += ";"
+                tid = _safe_export_token(tree.get("id") or tree.get("label") or str(len(trees_included) + 1))
+                fname = f"trees/region_{tid}.nwk"
+                files.append((fname, (newick + "\n").encode("utf-8")))
+                trees_included.append(fname)
+        else:
+            for key in ("joint_ml", "struct_ml", "struct_dist"):
+                newick = ((family.get("trees") or {}).get(key) or "").strip()
+                if not newick:
+                    continue
+                if not newick.endswith(";"):
+                    newick += ";"
+                fname = f"trees/{key}.nwk"
+                files.append((fname, (newick + "\n").encode("utf-8")))
+                trees_included.append(fname)
+
+        member_by_acc = {m["uniprot"]: m for m in family.get("members") or []}
+        aligned_seqs = family.get("aligned_seqs") or []
+        alignment_files: list[str] = []
+        if aligned_seqs:
+            fasta_lines: list[str] = []
+            for row in aligned_seqs:
+                extra = []
+                if row.get("is_query"):
+                    extra.append("query")
+                if row.get("role"):
+                    extra.append(f"role={row['role']}")
+                tm_q = _finite(row.get("tm_q"))
+                if tm_q is not None:
+                    extra.append(f"TM_q={tm_q:.3f}")
+                fasta_lines.append(_format_fasta_header(row["uniprot"], member_by_acc.get(row["uniprot"]) or row, extra))
+                fasta_lines.append(_wrap_fasta_seq(row["seq"]))
+            files.append(("alignment.fasta", ("\n".join(fasta_lines) + "\n").encode("utf-8")))
+            alignment_files.append("alignment.fasta")
+
+        tracks = family.get("_full_tracks") or family.get("msa_tracks") or {}
+        positions = tracks.get("positions") or []
+        cc = tracks.get("cc") or []
+        occ = tracks.get("occ") or []
+        ent = tracks.get("aa_entropy") or []
+        conf = tracks.get("mean_conf") or []
+        support = tracks.get("support") or []
+        global_occ = tracks.get("global_occ") or []
+        inv_cols = {int(s["col"]) for s in tracks.get("invisible_sites") or [] if "col" in s}
+        loss_cols = {int(c) for c in tracks.get("core_loss_cols") or []}
+        col_headers = ["col", "cc", "occ", "aa_entropy_bits", "mean_clipped_plddt"]
+        if deep:
+            col_headers.extend(["support", "global_occ"])
+        col_headers.extend(["is_invisible_site", "is_core_loss_col"])
+        col_rows: list[list] = []
+        for idx, pos in enumerate(positions):
+            row = [
+                int(pos),
+                cc[idx] if idx < len(cc) else None,
+                occ[idx] if idx < len(occ) else None,
+                ent[idx] if idx < len(ent) else None,
+                conf[idx] if idx < len(conf) else None,
+            ]
+            if deep:
+                row.extend([
+                    support[idx] if idx < len(support) else None,
+                    global_occ[idx] if idx < len(global_occ) else None,
+                ])
+            row.extend([1 if int(pos) in inv_cols else 0, 1 if int(pos) in loss_cols else 0])
+            col_rows.append(row)
+        files.append(("columns.tsv", _tsv_bytes(col_headers, col_rows)))
+
+        if deep:
+            mem_headers = [
+                "uniprot", "dom_id", "is_query", "role", "direction", "family_id",
+                "tm_q", "tm_t", "lrlddt_q", "lrlddt_t", "k", "kh",
+                "length_aa", "plddt", "superkingdom", "organism", "title", "blocks",
+            ]
+            mem_rows = [
+                [
+                    m.get("uniprot"), m.get("dom_id"), 1 if m.get("is_query") else 0,
+                    m.get("role"), m.get("direction"), m.get("family_id"),
+                    m.get("tm_q"), m.get("tm_t"), m.get("lrlddt_q"), m.get("lrlddt_t"),
+                    m.get("k"), m.get("kh"), m.get("L"),
+                    round(m["plddt"], 2) if _finite(m.get("plddt")) is not None else None,
+                    m.get("superkingdom_name"), m.get("organism"), m.get("title"),
+                    ";".join(f"q{b['q_start']}-{b['q_end']}:t{b['t_start']}-{b['t_end']}" for b in (m.get("blocks") or [])),
+                ]
+                for m in family.get("members") or []
+            ]
+        else:
+            tm_by_acc = {row["uniprot"]: row.get("tm_q") for row in aligned_seqs}
+            mem_headers = [
+                "uniprot", "dom_id", "is_query", "tm_q", "length_aa", "plddt",
+                "superkingdom", "organism", "title", "is_human",
+            ]
+            mem_rows = [
+                [
+                    m.get("uniprot"), m.get("dom_id"),
+                    1 if m.get("uniprot") == family.get("query_uniprot") else 0,
+                    tm_by_acc.get(m.get("uniprot")), m.get("L"),
+                    round(m["plddt"], 2) if _finite(m.get("plddt")) is not None else None,
+                    m.get("superkingdom_name"), m.get("organism"), m.get("title"),
+                    1 if m.get("is_human") else 0,
+                ]
+                for m in family.get("members") or []
+            ]
+        files.append(("members.tsv", _tsv_bytes(mem_headers, mem_rows)))
+
+        meta = _json_clean({
+            "export_schema": "0p_atlas_family_export_v1",
+            "mode": "deep_3d" if deep else "neighborhood_3d",
+            "family_id": family.get("family_id"),
+            "query_uniprot": family.get("query_uniprot"),
+            "display_name": family.get("display_name"),
+            "n_members": family.get("n_members"),
+            "msa_width": tracks.get("msa_width"),
+            "track_step": tracks.get("step", 1),
+            "superkingdom_counts": family.get("superkingdom_counts"),
+            "n_human": family.get("n_human"),
+            "dark_frac": family.get("dark_frac"),
+            "trees_included": trees_included,
+            "domain_trees": [
+                {k: v for k, v in t.items() if k != "newick"} for t in (family.get("domain_trees") or [])
+            ] if deep else None,
+            "has_branch_supports": False,
+            "branch_support_note": (
+                "On-the-fly BME structural distance trees carry branch lengths only (no bootstrap support values)."
+            ),
+            "alignment_included": bool(alignment_files),
+            "alignment_files": alignment_files,
+            "retrieval": family.get("retrieval"),
+            "caveat": family.get("caveat"),
+            "discovery_notes": family.get("discovery_notes") or [],
+            "citation": {
+                "dataset_doi": "10.5281/zenodo.25535517",
+                "method_doi": "10.64898/2026.12.03.771265",
+                "url": "https://atlas.0psearch.com",
+            },
+        })
+        files.append(("metadata.json", (json.dumps(meta, indent=2, allow_nan=False) + "\n").encode("utf-8")))
+
+        mode_label = "Shared Domains (deep_3d)" if deep else "3D Homologs (neighborhood_3d)"
+        readme_lines = [
+            f"0p-Atlas v1 Export — {family.get('display_name')} ({mode_label})",
+            "=" * 72,
+            "",
+            f"Query: {family.get('query_uniprot')}  |  Members: {family.get('n_members')}  |  Columns: {tracks.get('msa_width')}",
+            "",
+            "Files included:",
+            *([f"  - {name} : Newick BME structural distance tree" for name in trees_included]
+              or ["  - (No single shared-region tree met the overlap threshold.)"]),
+            *(["  - alignment.fasta : Query-projected structural MSA in FASTA format"] if alignment_files else []),
+            "  - columns.tsv : Per-column 3D conservation (Cc), occupancy, sequence entropy (bits), and mean clipped pLDDT",
+            "  - members.tsv : Member accessions, structural similarity metrics, taxonomy, length, and AlphaFold pLDDT",
+            "  - metadata.json : Retrieval diagnostics, region tree spans, and provenance",
+            "",
+            "Citation:",
+            "  Boger, R. S. & Doudna, J. A. 0p-Atlas v1 (Zenodo, 2026) doi:10.5281/zenodo.25535517",
+            "  Boger, R. S. & Doudna, J. A. bioRxiv (2026) doi:10.64898/2026.12.03.771265",
+            "  Portal: https://atlas.0psearch.com",
+            "",
+        ]
+        files.insert(0, ("README.txt", "\n".join(readme_lines).encode("utf-8")))
+        prefix = "0p-atlas-domains" if deep else "0p-atlas-homologs"
+        return f"{prefix}-{acc}.zip", _make_export_zip(files)
 
     def _items(self, fids, kind, s):
         lookup = getattr(getattr(s, "base", None), "lookup", None)

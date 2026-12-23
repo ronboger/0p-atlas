@@ -2749,6 +2749,15 @@ self.onmessage = async (e) => {
     const deepSubtitle = deep
       ? '<p class="phylo-source-note">Cross-architecture shared domains &amp; remote structural relatives across AFDB-2M (evolutionary direction unresolved).</p>'
       : '';
+    const exportUrl = `/api/phylo/family/${encodeURIComponent(String(f.family_id))}/export`;
+    const exportScope = deep || neighborhood ? (f.query_uniprot || String(f.family_id)) : `Family #${f.family_id}`;
+    const exportTitle = deep
+      ? 'Download ZIP: region Newick tree(s), FASTA alignment, column conservation & pLDDT, and member scores'
+      : neighborhood
+        ? 'Download ZIP: BME Newick tree, FASTA alignment, column conservation & pLDDT, and member scores'
+        : f.has_alignment_export
+          ? 'Download ZIP: Newick trees, Stockholm & FASTA alignment, full-resolution column conservation & pLDDT, and member scores'
+          : 'Download ZIP: Newick trees, consensus profile, full-resolution column conservation & pLDDT, and member scores';
     main.innerHTML = `<header class="phylo-hero">
       <div class="phylo-hero-meta">
         <span class="phylo-badge mono">${deep ? 'Domain-level' : neighborhood ? 'Full-length homologs' : `Family #${esc(f.family_id)}`}</span>
@@ -2757,12 +2766,15 @@ self.onmessage = async (e) => {
       <h1>${esc(heroTitle)}</h1>
       <div class="phylo-hero-toolbar">
         ${modes}
-        ${deepEmpty ? '' : `<nav class="phylo-jump" aria-label="Jump to section">
-          <button type="button" data-phylo-jump="phylo-tree-sec">Tree</button>
-          ${deep ? '<button type="button" data-phylo-jump="phylo-domains-sec">Domains</button>' : ''}
-          <button type="button" data-phylo-jump="phylo-msa-sec">MSA &amp; Logo</button>
-          <button type="button" data-phylo-jump="phylo-members-sec">Members</button>
-        </nav>`}
+        ${deepEmpty ? '' : `<div class="phylo-toolbar-right">
+          <nav class="phylo-jump" aria-label="Jump to section">
+            <button type="button" data-phylo-jump="phylo-tree-sec">Tree</button>
+            ${deep ? '<button type="button" data-phylo-jump="phylo-domains-sec">Domains</button>' : ''}
+            <button type="button" data-phylo-jump="phylo-msa-sec">MSA &amp; Logo</button>
+            <button type="button" data-phylo-jump="phylo-members-sec">Members</button>
+          </nav>
+          <a class="phylo-export-btn" href="${exportUrl}" download aria-label="${esc(`Export bundle (ZIP) for ${exportScope}`)}" title="${esc(exportTitle)}">Export bundle <span aria-hidden="true">↓</span></a>
+        </div>`}
       </div>
       ${deepSubtitle}
       ${deepEmpty ? '<p class="phylo-empty deep-empty">' + esc(f.discovery_notes?.[0]?.detail || (f.retrieval?.truncated ? 'The search reached its compute limit.' : 'No shared domains met the alignment criteria.')) + '</p>' : ''}

@@ -1032,7 +1032,62 @@ class _CachedJsonResponse:
                 del self._pending[key]
 
 
+class _CachedExportResponse:
+    """Byte-bounded LRU of binary export payloads with single-producer request coalescing."""
+
+    def __init__(self, max_bytes: int = 32 << 20) -> None:
+        self.max_bytes = max_bytes
+        self._bytes = 0
+        self._entries: OrderedDict[tuple, tuple[str, bytes, str]] = OrderedDict()
+        self._pending: dict[tuple, Future] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> tuple[str, bytes, str] | None:
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key]
+        return None
+
+    def get_or_build(self, key: tuple, build, sem: threading.Semaphore | None = None) -> tuple[str, bytes, str]:
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key]
+            pending = self._pending.get(key)
+            owner = pending is None
+            if owner:
+                pending = self._pending[key] = Future()
+        if not owner:
+            return pending.result()
+        try:
+            if sem is None:
+                filename, payload = build()
+            else:
+                with sem:
+                    filename, payload = build()
+            etag = f'"{hashlib.sha256(payload).hexdigest()[:16]}"'
+            entry = (filename, payload, etag)
+            size = len(payload)
+            if size <= self.max_bytes:
+                with self._lock:
+                    while self._bytes + size > self.max_bytes and self._entries:
+                        _, old = self._entries.popitem(last=False)
+                        self._bytes -= len(old[1])
+                    self._entries[key] = entry
+                    self._bytes += size
+            pending.set_result(entry)
+            return entry
+        except BaseException as e:
+            pending.set_exception(e)
+            raise
+        finally:
+            with self._lock:
+                del self._pending[key]
+
+
 _json_cache = _CachedJsonResponse()
+_export_cache = _CachedExportResponse(max_bytes=32 << 20)
 _superpose_cache = _CachedJsonResponse(max_bytes=32 << 20)
 _superpose_fixed_cache = _CachedJsonResponse(max_bytes=16 << 20)
 
@@ -2749,6 +2804,46 @@ async def phylo_family(request: Request, family_id: str, highlight: str | None =
         return await _cached_phylo_response(request, ("family", s.version, family_key, dom_id, limit), build, align=aligned)
     except KeyError:
         raise HTTPException(404, "Structural family not found") from None
+
+
+@app.get("/api/phylo/family/{family_id}/export")
+async def phylo_family_export(request: Request, family_id: str, limit: int = 24):
+    """Download a reproducible ZIP bundle (Newick trees, MSA when available, column tracks, member scores)."""
+    store = phylo_store()
+    s = state()
+    family_key = family_id.strip()
+    is_deep = family_key.startswith("deep:")
+    is_nb = family_key.startswith("nb:")
+    aligned = is_deep or is_nb
+    effective_limit = min(max(limit, 4), 32) if is_deep else (min(max(limit, 2), 24) if is_nb else None)
+    cache_key = ("export", s.version, family_key, effective_limit)
+    entry = _export_cache.get(cache_key)
+    if entry is None:
+        build = partial(store.build_family_export, family_id, s)
+        if is_deep:
+            build = partial(build, shards=SHARD3D, incoming=INCOMING_DOMAIN, ca_store=CA, max_hits=effective_limit)
+        elif is_nb:
+            build = partial(build, max_hits=effective_limit)
+        sem = getattr(request.app.state, "phylo_build_sem", None) if aligned else None
+        try:
+            entry = await to_thread.run_sync(_export_cache.get_or_build, cache_key, build, sem)
+        except KeyError:
+            raise HTTPException(404, "Structural family not found") from None
+        except DeepResiduesUnavailable as e:
+            raise HTTPException(503, str(e)) from e
+
+    filename, payload, etag = entry
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "ETag": etag,
+        "Content-Encoding": "identity",
+    }
+    inm = request.headers.get("if-none-match")
+    if inm:
+        tags = {t.strip().removeprefix("W/") for t in inm.split(",")}
+        if "*" in tags or etag in tags:
+            return Response(status_code=304, headers=headers)
+    return Response(content=payload, media_type="application/zip", headers=headers)
 
 
 @app.get("/api/phylo/protein/{query}")

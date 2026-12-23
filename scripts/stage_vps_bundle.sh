@@ -42,6 +42,15 @@ extensions=(meta plddt_stats.f32 ca conf_u8 aa)
 [[ $mode == full ]] && extensions+=(feat_u8 rscale_f32)
 for ext in "${extensions[@]}"; do [[ -f $root/db/$prefix.$ext ]] || { echo "Missing required file: $root/db/$prefix.$ext" >&2; exit 1; }; printf '%s\n' "$prefix.$ext" >> "$tmp/lists/db"; done
 for name in catalog.tsv.gz manifest.json offsets.u64 lengths.u32 aa_freq.f32 cols_cc_m50.f32; do [[ -f $phylo/profile_drop/afdb_0p_profiles/$name ]] || { echo "Missing profile: $name" >&2; exit 1; }; printf '%s\n' "$name" >> "$tmp/lists/profiles"; done
+for name in afdb_3d_novel.sto.zst afdb_3d_bridge.sto.zst; do
+  if [[ -f $phylo/profile_drop/$name ]]; then
+    printf '%s\n' "$name" >> "$tmp/lists/sto"
+  elif [[ -f $phylo/profile_drop/${name%.zst} ]]; then
+    printf '%s\n' "${name%.zst}" >> "$tmp/lists/sto"
+  else
+    echo "Warning: optional Stockholm alignment archive missing: $phylo/profile_drop/$name" >&2
+  fi
+done
 [[ -f $root/atlas_data/protein_meta.sqlite && -f $taxonomy && -f $taxdump/names.dmp ]] || { echo 'Missing database or taxonomy source' >&2; exit 1; }
 for name in atlas_export placements discovery; do [[ -d $phylo/$name ]] || { echo "Missing directory: $phylo/$name" >&2; exit 1; }; done
 # Dry-run to an empty temporary tree for a complete inventory, even if TARGET does not exist.
@@ -63,6 +72,7 @@ sync_group "$root/atlas_data" atlas_data --files-from="$tmp/lists/atlas"
 sync_group "$root/db" db --files-from="$tmp/lists/db"
 for name in atlas_export placements discovery; do sync_group "$phylo/$name" "phylo/$name"; done
 sync_group "$phylo/profile_drop/afdb_0p_profiles" phylo/profile_drop/afdb_0p_profiles --files-from="$tmp/lists/profiles"
+[[ -s $tmp/lists/sto ]] && sync_group "$phylo/profile_drop" phylo/profile_drop --files-from="$tmp/lists/sto"
 printf '%s\n' "${taxonomy##*/}" > "$tmp/lists/taxonomy"
 # Force the required output name even if the input has a different basename.
 mkdir -p "$tmp/meta" "$tmp/taxdump" "$tmp/sqlite"
