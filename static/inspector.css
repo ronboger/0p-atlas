@@ -170,14 +170,18 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 #protein-card .hits-title { margin-top:13px; font-size:13.5px; border-bottom:1px solid var(--edge); }
 .hits-title strong { font-weight:550; }
 #all-hits { min-height:34px; padding:0 0 0 14px; }
+.sk-dot { display:inline-block; flex:none; inline-size:8px; block-size:8px; border-radius:50%; background:var(--sk-color); }
+.sk-dot.is-human { box-shadow:0 0 0 1.5px var(--accent); }
 .hit-row { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:11px; padding:9px 3px;
-  text-align:left; width:100%; border-bottom:1px solid var(--line); min-height:54px; outline-offset:-2px; }
+  text-align:left; width:100%; border-bottom:1px solid var(--line); min-height:54px; }
+.hit-row:focus-visible { outline-offset:-2px; }
 .hit-row:last-child { border-bottom:0; }
 .hit-row[aria-current=true],.hit-row:hover { background:var(--bright); border-radius:6px; }
 .hit-row .hit-rank { color:var(--muted); font-size:12px; }
 .hit-row .hit-info { min-inline-size:0; }
 .hit-row .hit-name { display:block; color:var(--fg); font-size:13px; font-weight:550; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .hit-row .hit-sub { display:flex; align-items:baseline; gap:5px; min-inline-size:0; margin-top:2px; }
+.hit-row .sk-dot { align-self:center; margin-inline:2px; }
 .hit-row .hit-sub b { flex:none; font-size:11.5px; font-weight:500; color:var(--muted); }
 .hit-row .hit-name[hidden] + .hit-sub { margin-top:0; }
 .hit-row .hit-name[hidden] + .hit-sub b { font-size:13px; font-weight:550; color:var(--fg); }
@@ -304,8 +308,8 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 
 /* The neighborhood stays in query coordinates. More detailed analyses open below it. */
 #family-view {
-  --rail: clamp(260px,28vw,405px);
-  --row-name: minmax(0,1.35fr);
+  --row-name:clamp(248px,23vw,320px);
+  --rail:calc(var(--row-name) + clamp(105px,11vw,165px));
   padding: clamp(14px,2.4vh,26px) clamp(18px,3vw,54px);
   overflow: auto;
   scrollbar-gutter: stable;
@@ -314,7 +318,9 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 .family-top { justify-content:space-between; margin-bottom:clamp(12px,2.3vh,25px); }
 #family-title { font-weight:550; text-wrap:balance; outline:none; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 #family-caption { margin-top:5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.family-top > div { min-width:0; }
+.family-top > div { min-inline-size:0; }
+#family-legend { display:flex; flex-wrap:wrap; gap:3px 13px; margin:4px 0 0; padding:0 2px; list-style:none; color:var(--muted); font-size:12px; }
+#family-legend li { display:flex; align-items:center; gap:6px; white-space:nowrap; }
 #back-match, #find-site { border:1px solid var(--edge); border-radius:8px; }
 #back-match { min-height:38px; padding:6px 14px; color:var(--accent); flex-shrink:0; }
 #back-match:hover { background:var(--shade); }
@@ -344,6 +350,7 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
   display:grid; grid-template-columns:var(--rail) var(--track-w); grid-template-rows:32px max-content;
   position:relative; isolation:isolate; max-height:max(190px,calc(100dvh - 362px));
   overflow:auto; overscroll-behavior-inline:contain; border-bottom:1px solid var(--edge);
+  scroll-padding-block-start:calc(32px + var(--row));
   scrollbar-color:var(--muted) var(--shade); scrollbar-width:thin;
 }
 #family-corner, #family-rail, #query-ruler { position:sticky; background:var(--plate); }
@@ -360,12 +367,13 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 #family-tree { min-width:0; height:calc(var(--members) * var(--row)); }
 #family-tree svg { display:block; width:100%; height:100%; fill:none; stroke:var(--muted); }
 #family-tree path { vector-effect:non-scaling-stroke; stroke-width:1.1px; }
-#family-names { min-width:0; }
-.family-row { display:flex; align-items:center; gap:10px; padding:0 9px; width:100%; height:var(--row); text-align:left; }
-.family-row b { flex:none; font-size:12.5px; font-weight:500; }
-.family-row small { font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#family-names { min-inline-size:0; }
+.family-row { display:flex; align-items:center; gap:7px; padding:0 9px; min-inline-size:0; width:100%; height:var(--row); text-align:left; }
+.family-row b, .family-row .row-desc { min-inline-size:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.family-row b { flex:0 1 auto; max-inline-size:55%; font-size:12.5px; font-weight:500; }
+.family-row .row-desc { flex:1; font-size:12px; color:color-mix(in srgb,var(--fg) 76%,var(--muted)); }
 #family-rail button:hover, .family-row.active-row { background:var(--bright); }
-#family-rail button:focus-visible, #family-seqs:focus-visible { outline-offset:-2px; }
+#family-rail .family-row:focus-visible, #family-seqs:focus-visible { outline-offset:-2px; }
 #family-seqs { min-width:0; cursor:crosshair; user-select:none; -webkit-user-select:none; color:var(--muted); }
 #family-seqs:active { cursor:grabbing; }
 .msa-line { display:flex; width:max-content; font:13.5px/var(--row) var(--mono); }
@@ -383,7 +391,8 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 #family-site { color:var(--accent); font:600 15px var(--mono); min-height:34px; }
 #family-site:hover { text-decoration:underline; }
 #family-summary { color:var(--muted); }
-#family-cell { margin-left:auto; color:var(--query); white-space:nowrap; font-size:13px; overflow:hidden; text-overflow:ellipsis; max-width:50%; }
+#family-cell { margin-left:auto; color:var(--query); white-space:nowrap; font-size:13px; overflow:hidden; text-overflow:ellipsis; min-inline-size:0; max-width:50%; }
+#family-cell.row-identity { max-width:100%; color:var(--fg); white-space:normal; overflow-wrap:anywhere; }
 #family-tools { position:sticky; top:0; background:var(--plate); z-index:4; border-top:1px solid var(--edge); gap:3px 20px; flex-wrap:wrap; }
 #family-tools button, #family-help summary { min-height:40px; padding:9px 0; font-size:13.5px; color:var(--muted); }
 #family-tools button:hover, #family-tools button[aria-expanded=true], #family-help summary:hover { color:var(--accent); }
@@ -405,17 +414,16 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 #family-extra #phylo-main > .phylo-hero { background:transparent; border:0; padding-inline:0; }
 #family-extra #phylo-main .phylo-hero h1 { font:550 18px/1.3 var(--sans); }
 @media (max-width:1050px) {
-  #family-view { --rail:225px; --row-name:102px; padding:18px; }
-  .family-row small { display:none; }
+  #family-view { --row-name:clamp(160px,24vw,245px); --rail:calc(var(--row-name) + 90px); padding:18px; }
   .family-row { padding-inline:7px; }
 }
 @media (max-width:760px) {
-  #family-view { --rail:clamp(141px,36vw,200px); --row-name:90px; padding:14px; scrollbar-gutter:auto; }
+  #family-view { --row-name:clamp(142px,30vw,220px); --rail:calc(var(--row-name) + clamp(48px,12vw,75px)); padding:14px; scrollbar-gutter:auto; }
   #family-title { font-size:20px; }
   #family-caption { font-size:12px; }
   #family-corner { font-size:11.5px; }
   .family-row b { font-size:11.5px; }
-  .family-row { padding-inline:5px; }
+  .family-row { gap:5px; padding-inline:5px; }
   .family-top { flex-wrap:wrap; gap:8px; }
   #back-match { min-height:34px; font-size:13px; padding:5px 9px; }
   .msa-line { font-size:12.5px; }

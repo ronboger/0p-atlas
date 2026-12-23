@@ -1,10 +1,28 @@
 /* Query-projected neighborhood alignment. One scroller owns the tree and all
  * rows. The tree stays on the left while the browser pans a strip of letters. */
 'use strict';
+const inspectorSuperkingdoms = [
+  ['Unknown', '#64748b'], ['Bacteria', '#4db6ac'], ['Archaea', '#f6ad55'],
+  ['Eukaryota', '#9b8afb'], ['Viruses', '#e889b5'],
+];
+function skMeta({ superkingdom, superkingdom_name, is_human }) {
+  const human = Boolean(is_human);
+  const [name, color] = inspectorSuperkingdoms[human ? 3 : superkingdom] || inspectorSuperkingdoms[0];
+  return { color, name: superkingdom_name || name, human };
+}
+function skDot({ color, human }) {
+  const dot = document.createElement('i');
+  dot.className = human ? 'sk-dot is-human' : 'sk-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  dot.style.setProperty('--sk-color', color);
+  return dot;
+}
+
 function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa, fmt, rangeLink }) {
   const scroller = $('family-scroll'), grid = $('family-seqs'), rail = $('family-rail');
   const ruler = $('query-ruler'), overview = $('family-overview'), site = $('family-site');
   const search = $('residue-search'), note = $('find-note');
+  const cellDetail = $('family-cell'), legend = $('family-legend');
   let view, frame, drag;
   const clamp = (i, n) => Math.max(0, Math.min(n - 1, i));
   const cellId = (row, col) => 'res-' + row + '-' + col;
@@ -95,30 +113,54 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
   function outsideLabel() {
     return 'outside the ' + view.profile.fits.size + ' ' + view.profile.anchor + ' fits';
   }
+  function setCellDetail(text, identity = false) {
+    cellDetail.textContent = text;
+    cellDetail.classList.toggle('row-identity', identity);
+  }
   function names() {
     $('family-names').replaceChildren(...view.rows.map((row, r) => {
+      const sk = skMeta(row);
       const el = document.createElement(r ? 'button' : 'div');
       el.className = 'family-row ' + rowClass(row);
-      el.innerHTML = '<b class="mono"></b><small></small>';
+      el.innerHTML = '<b class="mono"></b><span class="row-desc"></span>';
       el.firstChild.textContent = label(row);
       el.lastChild.textContent = row.title || row.organism || '';
-      el.title = [row.uniprot, row.title, row.organism].filter(Boolean).join(' · ');
-      const suffix = el.classList.contains('outside-fit') ? ' · ' + outsideLabel() : '';
-      el.title += suffix;
-      const identify = () => {
-        $('family-cell').textContent = [row.uniprot, row.title, row.organism].filter(Boolean).join(' · ') + suffix;
-      };
-      el.onpointerenter = el.onfocus = identify;
-      el.onpointerleave = el.onblur = () => {
+      el.prepend(skDot(sk));
+      const outside = el.classList.contains('outside-fit') ? outsideLabel() : '';
+      el.title = [row.uniprot, row.title, row.organism, sk.name, outside].filter(Boolean).join(' · ');
+      el.onpointerenter = el.onfocus = () => setCellDetail(el.title, true);
+      const restoreDetail = () => {
         if (view?.pin != null && view.row) showCell(view.row, view.pin);
-        else $('family-cell').textContent = '';
+        else setCellDetail('');
+      };
+      el.onblur = restoreDetail;
+      el.onpointerleave = () => {
+        if (document.activeElement !== el) restoreDetail();
       };
       if (r) {
-        el.setAttribute('aria-label', 'Compare ' + label(view.rows[0]) + ' with ' + row.uniprot + suffix);
+        el.setAttribute('aria-label', 'Compare ' + label(view.rows[0]) + ' with ' + el.title);
         el.onclick = () => view.compare(row);
+      } else {
+        el.tabIndex = 0;
       }
       return el;
     }));
+  }
+  function showLegend(rows) {
+    const groups = new Map();
+    for (const row of rows) {
+      const sk = skMeta(row);
+      const name = sk.human ? 'Human' : sk.name;
+      if (!groups.has(name)) groups.set(name, { sk, count: 0 });
+      groups.get(name).count++;
+    }
+    const entries = [...groups].sort(([, a], [, b]) => Number(a.sk.human) - Number(b.sk.human));
+    legend.replaceChildren(...entries.map(([name, { sk, count }]) => {
+      const item = document.createElement('li');
+      item.append(skDot(sk), name + ' ' + fmt(count));
+      return item;
+    }));
+    legend.hidden = false;
   }
 
   // A hit can skip arbitrary target residues. Only the server's original mapping
@@ -188,7 +230,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
   function showCell(row, col) {
     const item = view.rows[row];
     const lead = aa(view.rows[0].seq, col);
-    $('family-cell').textContent = row ? lead + ' · ' + item.uniprot + ' ' + describe(item, col) : lead;
+    setCellDetail(row ? lead + ' · ' + item.uniprot + ' ' + describe(item, col) : lead);
   }
   function markRuler() {
     const pin = view.pin;
@@ -323,13 +365,14 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     site.hidden = $('overview-pin').hidden = pin == null;
     if (pin == null) {
       $('family-summary').textContent = 'Click to pin a residue. Shift-click to select a range.';
-      $('family-cell').textContent = '';
     } else {
       site.textContent = aa(rows[0].seq, pin);
       $('overview-pin').style.left = 100 * (pin + .5) / view.length + '%';
       summary(pin);
-      if (row) showCell(row, pin);
-      else $('family-cell').textContent = '';
+    }
+    if (!cellDetail.classList.contains('row-identity')) {
+      if (row && pin != null) showCell(row, pin);
+      else setCellDetail('');
     }
     for (const col of grid.querySelectorAll('.pinned')) col.classList.remove('pinned');
     if (pin != null) {
@@ -477,7 +520,7 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     $(cellId(0, col))?.classList.add('over');
     if (row != null) showCell(row, col);
     else if (view.pin != null && view.row) showCell(view.row, view.pin);
-    else $('family-cell').textContent = '';
+    else setCellDetail('');
   }
   grid.onpointermove = e => {
     if (!view) return;
@@ -680,10 +723,14 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
     if (pin == null && data.span && state.left == null) reveal(Math.floor((data.span[0] + data.span[1]) / 2) - 1, true);
     state.last = pin;
     paint(true);
+    showLegend(rows);
     return rows.length;
   }
   function close() {
     view = null;
+    legend.hidden = true;
+    legend.replaceChildren();
+    setCellDetail('');
     $('interval-status').textContent = '';
     $('clear-profile').hidden = true;
     $('family-tree').onclick = null;
