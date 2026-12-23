@@ -101,12 +101,12 @@ function createNeighborhoodAlignment({ $, parseNewick, leadWithQuery, label, aa,
       el.className = 'family-row ' + rowClass(row);
       el.innerHTML = '<b class="mono"></b><small></small>';
       el.firstChild.textContent = label(row);
-      el.lastChild.textContent = row.organism || row.title || '';
+      el.lastChild.textContent = row.title || row.organism || '';
       el.title = [row.uniprot, row.title, row.organism].filter(Boolean).join(' · ');
       const suffix = el.classList.contains('outside-fit') ? ' · ' + outsideLabel() : '';
       el.title += suffix;
       const identify = () => {
-        $('family-cell').textContent = [row.uniprot, row.organism || row.title].filter(Boolean).join(' · ') + suffix;
+        $('family-cell').textContent = [row.uniprot, row.title, row.organism].filter(Boolean).join(' · ') + suffix;
       };
       el.onpointerenter = el.onfocus = identify;
       el.onpointerleave = el.onblur = () => {

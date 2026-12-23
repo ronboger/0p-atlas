@@ -229,10 +229,13 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   function hitButton(h) {
     const el=document.createElement('button');
     el.className='hit-row';
-    el.innerHTML='<span class="hit-rank mono"></span><span><b class="mono"></b><em></em></span><small>Compare →</small>';
+    el.innerHTML='<span class="hit-rank mono"></span><span class="hit-info"><span class="hit-name"></span><span class="hit-sub"><b class="mono"></b><em></em></span></span><small>Compare →</small>';
     el.firstChild.textContent=h.rank;
+    const nameEl=el.querySelector('.hit-name');
+    nameEl.textContent=h.title || '';
+    nameEl.hidden=!h.title;
     el.querySelector('b').textContent=h.uniprot;
-    el.querySelector('em').textContent=h.organism || h.title || fmt(h.L)+' aa';
+    el.querySelector('em').textContent=h.organism || fmt(h.L)+' aa';
     el.title=[h.title,h.organism,fmt(h.L)+' aa'].filter(Boolean).join(' · ');
     el.setAttribute('aria-label','Compare '+label(q.p)+' with '+h.uniprot+' · '+el.title);
     const highlight=on=>{ S.previewHit=on?h.uniprot:null; S.ovDirty=true; };

@@ -171,14 +171,20 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 .hits-title strong { font-weight:550; }
 #all-hits { min-height:34px; padding:0 0 0 14px; }
 .hit-row { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:11px; padding:9px 3px;
-  text-align:left; width:100%; border-bottom:1px solid var(--line); min-height:54px; }
+  text-align:left; width:100%; border-bottom:1px solid var(--line); min-height:54px; outline-offset:-2px; }
 .hit-row:last-child { border-bottom:0; }
 .hit-row[aria-current=true],.hit-row:hover { background:var(--bright); border-radius:6px; }
 .hit-row .hit-rank { color:var(--muted); font-size:12px; }
-.hit-row b,.hit-row em,.hit-row small { display:block; }
-.hit-row b { font-size:13px; font-weight:550; }
-.hit-row em { color:var(--muted); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-style:normal; font-size:12.5px; }
-.hit-row small { color:var(--accent); font-size:13px; }
+.hit-row .hit-info { min-inline-size:0; }
+.hit-row .hit-name { display:block; color:var(--fg); font-size:13px; font-weight:550; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.hit-row .hit-sub { display:flex; align-items:baseline; gap:5px; min-inline-size:0; margin-top:2px; }
+.hit-row .hit-sub b { flex:none; font-size:11.5px; font-weight:500; color:var(--muted); }
+.hit-row .hit-name[hidden] + .hit-sub { margin-top:0; }
+.hit-row .hit-name[hidden] + .hit-sub b { font-size:13px; font-weight:550; color:var(--fg); }
+.hit-row em { min-inline-size:0; color:var(--muted); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-style:normal; font-size:12px; }
+.hit-row .hit-sub em::before { content:"· "; }
+.hit-row .hit-sub em:empty { display:none; }
+.hit-row small { display:block; color:var(--accent); font-size:13px; }
 #hit-picker { width:min(540px,94vw); max-height:90dvh; padding:21px; background:var(--plate); border:1px solid var(--edge); border-radius:15px; overflow:auto; box-shadow:var(--ui-shadow); }
 #hit-picker::backdrop { background:#04070c9c; backdrop-filter:blur(5px); }
 #close-hits { height:38px; width:38px; font-size:23px; line-height:1; border-radius:7px; }
