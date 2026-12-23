@@ -68,4 +68,3 @@ self.onmessage=async({data})=>{
     self.postMessage({id:data.id,error:true});
   }
 };
-
