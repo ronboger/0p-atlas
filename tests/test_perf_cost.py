@@ -16,6 +16,8 @@ sys.path.insert(0, str(ROOT))
 import phylo_store as P  # noqa: E402
 import server as S  # noqa: E402
 
+import scripts.warm_edge_cache as WARM  # noqa: E402
+
 PREFIX = os.environ.get("AFDB_CA_DB", P._RESIDUE_DB)
 N = 2_026_453
 native = pytest.mark.skipif(P._load_ca_feat() is None, reason="run `make fast_ca_feat`")
@@ -125,7 +127,7 @@ def cache_client(monkeypatch):
 @pytest.mark.parametrize("path, browser, edge", [
     ("/api/phylo/deep/U2UMQ6?limit=24", 300, 86400), ("/api/protein/Q99ZW2", 300, 86400),
     ("/api/ca/Q99ZW2", 300, 86400), ("/api/superpose/Q99ZW2/U2UMQ6", 300, 86400),
-    ("/api/search?q=Cas9", 60, 600), ("/api/phylo/search?q=kinase", 60, 600), ("/api/stats?compact=1", 0, 60)])
+    ("/api/search?q=Cas9", 60, 86400), ("/api/phylo/search?q=kinase", 60, 86400), ("/api/stats?compact=1", 0, 86400)])
 def test_public_lifetimes(cache_client, monkeypatch, path, browser, edge):
     public = cache_client.get(path).headers
     assert public["cache-control"] == f"public, max-age={browser}, s-maxage={edge}"
@@ -214,3 +216,135 @@ def test_pdb_fallback_synthesizes_ca_pdb(monkeypatch, tmp_path):
     assert "ATOM      1  CA  ALA A   1" in text
     assert "ATOM      3  CA  ASP A   3" in text
     assert text.rstrip().endswith("END")
+
+
+def test_edge_warmer_extracts_hashed_static_assets():
+    html = """
+    <meta property="og:image" content="https://atlas.0psearch.com/static/og-preview.png?v=og123">
+    <link rel="icon" href="/static/favicon.png">
+    <link rel="stylesheet" href="/static/style.css?v=css123">
+    <script defer src="/static/app.js?v=js123"></script>
+    <meta property="og:image" content="https://atlas.0psearch.com/static/og-preview.png?v=og123">
+    <script src="/static/unversioned.js"></script>
+    """
+    assert WARM.extract_static_asset_paths(html) == [
+        "/static/og-preview.png?v=og123",
+        "/static/style.css?v=css123",
+        "/static/app.js?v=js123",
+    ]
+
+
+def test_edge_warmer_parses_bookmark_accessions():
+    payload = {"bookmarks": [
+        {"group": "Examples", "uniprot": "Q99ZW2"},
+        {"group": "Galaxy landmarks", "uniprot": "A0A5B8XTI0"},
+        {"group": "Most common fold hubs", "uniprot": "Q99ZW2"},
+        {"group": "Galaxy landmarks", "uniprot": "not an accession!"},
+        {"group": "Examples", "uniprot": "u2umq6"},
+    ]}
+    assert WARM.bookmark_accessions(payload) == ["Q99ZW2", "A0A5B8XTI0", "U2UMQ6"]
+    with pytest.raises(ValueError, match="bookmarks"):
+        WARM.bookmark_accessions({"version": 1})
+
+
+def test_edge_warmer_combines_bookmark_and_stats_landmarks():
+    stats = {"continents": [
+        {"landmarks": [{"uniprot": "A0A388TCA3"}, {"uniprot": "Q99ZW2"}, {"uniprot": "bad acc!"}]},
+        {"landmarks": [{"uniprot": "u5q7j3"}]},
+    ]}
+    bookmarks = {"bookmarks": [{"group": "Examples", "uniprot": "Q99ZW2"}]}
+    assert WARM.continent_landmark_accessions(stats) == ["A0A388TCA3", "Q99ZW2", "U5Q7J3"]
+    assert WARM.featured_accessions(bookmarks, stats) == ["Q99ZW2", "A0A388TCA3", "U5Q7J3"]
+    assert WARM.featured_accessions({"version": 1}, stats) == ["A0A388TCA3", "Q99ZW2", "U5Q7J3"]
+
+
+def test_edge_warmer_point_cloud_urls_use_live_signatures():
+    stats = {
+        "content_sig": "content123",
+        "kingdom_sig": "kingdom456",
+        "roles_sig": "roles789",
+        "roles_available": True,
+    }
+    assert WARM.point_cloud_paths(stats) == [
+        "/api/points/preview_v2?v=content123",
+        "/api/points/full_v2?v=content123",
+        "/api/points/kingdom_v2?v=kingdom456",
+        "/api/points/roles_v2?v=roles789",
+    ]
+
+
+def test_edge_warmer_builds_complete_url_list():
+    html = '<link href="/static/style.css?v=css123"><script src="/static/app.js?v=js123"></script>'
+    stats = {
+        "content_sig": "content123",
+        "kingdom_sig": "kingdom456",
+        "roles_sig": "roles789",
+        "roles_available": True,
+        "continent_network_available": True,
+        "continents": [{"landmarks": [{"uniprot": "A0A388TCA3"}]}],
+    }
+    bookmarks = {"bookmarks": [{"group": "Examples", "uniprot": "Q99ZW2"}]}
+    paths = WARM.build_warm_paths(html, stats, bookmarks)
+    assert paths[:3] == ["/", "/api/stats?compact=1", "/api/bookmarks"]
+    assert "/static/style.css?v=css123" in paths
+    assert "/static/app.js?v=js123" in paths
+    assert "/api/points/full_v2?v=content123" in paths
+    assert "/api/continent_network" in paths
+    assert "/sitemap.xml" in paths
+    for endpoint in ("protein", "phylo/protein", "phylo/deep", "phylo/neighborhood", "pdb"):
+        assert f"/api/{endpoint}/Q99ZW2" in paths
+        assert f"/api/{endpoint}/A0A388TCA3" in paths
+    assert "/api/phylo/discoveries?kind=largest&offset=0" in paths
+    assert "/api/search?q=Cas9&limit=12" in paths
+    assert len(paths) == len(set(paths))
+
+
+def test_uniprot_conditional_cache_headers(monkeypatch):
+    monkeypatch.delenv("ATLAS_PASSWORD", raising=False)
+    fake_base = type("Base", (), {"lookup": lambda self, acc: 0 if acc == "Q99ZW2" else None})()
+    ok_meta = type("Meta", (), {"fetch_uniprot_entry": lambda self, i, acc, timeout_s=2.5: {
+        "title": "Cas9", "gene": "cas9", "organism": "S. pyogenes", "function_note": "Endonuclease", "source": "uniprot"
+    }})()
+    err_meta = type("Meta", (), {"fetch_uniprot_entry": lambda self, i, acc, timeout_s=2.5: {
+        "title": None, "gene": None, "organism": None, "function_note": None, "source": "unavailable"
+    }})()
+    monkeypatch.setattr(S, "STATE", type("State", (), {"base": fake_base, "meta": ok_meta})())
+    r_ok = TestClient(S.app).get("/api/uniprot/Q99ZW2")
+    assert r_ok.status_code == 200
+    assert r_ok.headers["cache-control"] == "public, max-age=300, s-maxage=86400"
+    monkeypatch.setattr(S, "STATE", type("State", (), {"base": fake_base, "meta": err_meta})())
+    r_err = TestClient(S.app).get("/api/uniprot/Q99ZW2")
+    assert r_err.status_code == 200
+    assert r_err.headers["cache-control"] == "no-store"
+
+
+def test_edge_warmer_pass_reporting_with_mocked_fetch():
+    calls = []
+
+    def fake_fetch(url, timeout, accept_encoding):
+        calls.append((url, timeout, accept_encoding))
+        path = url.removeprefix("https://edge.test")
+        if path == "/api/bad":
+            return WARM.FetchResult(path, 500, 17, 4.2, "-", "br")
+        if path == "/api/error":
+            return WARM.FetchResult(path, 0, 0, 1.2, "-", "-", error="connection failed")
+        if path == "/api/miss":
+            return WARM.FetchResult(path, 200, 101, 3.0, "MISS", "gzip")
+        return WARM.FetchResult(path, 200, 99, 2.5, "HIT", "br")
+
+    paths = ["/api/hit", "/api/miss", "/api/bad", "/api/error"]
+    results = WARM.warm_paths("https://edge.test", paths, 2, 30, fetch=fake_fetch)
+    assert [result.path for result in results] == paths
+    assert calls == [("https://edge.test" + path, 30, "br, gzip") for path in paths]
+    assert [result.status for result in results] == [200, 200, 500, 0]
+    assert [result.path for result in results if WARM.result_failed(result)] == ["/api/bad", "/api/error"]
+    assert WARM.cache_status_counts(results) == {"HIT": 1, "MISS": 1, "-": 2}
+
+    report = WARM.format_pass_report(2, 2, results)
+    assert report.startswith("pass 2/2\n")
+    assert "path" in report and "status" in report and "size" in report
+    assert "latency_ms" in report and "cf-cache-status" in report and "content-encoding" in report
+    assert "/api/hit" in report and "HIT" in report and "br" in report
+    assert "summary: 2/4 ok, 2 failed" in report
+    assert "HIT=1" in report and "MISS=1" in report
+    assert "error /api/error: connection failed" in report

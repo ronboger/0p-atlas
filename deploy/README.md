@@ -89,13 +89,29 @@ The edge lifetimes are sent as `s-maxage` and as `Cloudflare-CDN-Cache-Control`,
 
 Turn on **Tiered Cache → Smart Tiered Caching** and **Speed → Early Hints**. The page sends the `Link` headers that Early Hints needs.
 
-The HTML page itself is not cached, so `/api/usage` counts page views correctly. During a traffic spike, set `ATLAS_HTML_EDGE_TTL=60` in `deploy/.env` and recreate the service. The edge then answers most page loads, and `/api/usage` undercounts page views. API counters in `/api/usage` always count origin requests only.
+### Post-deploy cache warm-up
 
-With Brotli enabled at Cloudflare, set `ASSET_URL` to the full deployed `https://atlas.0psearch.com/static/app.js?v=<hash>` URL from the page source. Run both commands again if the first requests return `MISS`. Expect `CF-Cache-Status: HIT`, `Vary: Accept-Encoding`, and `Content-Encoding: br` or `gzip` for the corresponding client. [Cloudflare compression](https://developers.cloudflare.com/speed/optimization/content/compression/)
+As soon as the public deployment is healthy, and immediately after every Cloudflare hostname purge, run the cache warmer from the repository root:
+
+```sh
+./scripts/warm_edge_cache.py --url https://atlas.0psearch.com
+```
+
+The Python-standard-library-only script discovers cache-busted static assets, Fold Map blob signatures, compact stats, bookmarks and curated continent landmarks, featured-protein routes, the continent network, and the sitemap from the live deployment. It makes two passes with `Accept-Encoding: br, gzip`: pass 1 populates Smart Tiered Cache and pass 2 verifies the edge. Versioned static assets and point blobs should report `CF-Cache-Status: HIT` on the second pass; `/` may remain `DYNAMIC` unless the HTML edge TTL below is enabled. The script exits non-zero if any required endpoint returns HTTP 400 or higher. Do not run it while Basic Auth is enabled: those responses are private and unauthenticated warm-up requests should fail.
+
+The HTML page itself is not cached by default, so `/api/usage` counts page views correctly. To serve `/` from Cloudflare's edge (recommended once Cloudflare Web Analytics is enabled, since you purge the hostname on every deploy), add this line to `deploy/.env` and recreate the service:
+
+```sh
+ATLAS_HTML_EDGE_TTL=86400
+```
+
+Run `docker compose up -d` from the `deploy/` directory after editing `.env`. The edge then answers page loads globally in ~50 ms (while `/api/usage` only counts origin hits). Remove the setting if you ever need exact origin-side page-view counts.
+
+With Brotli enabled at Cloudflare, the warmer checks the negotiated compressed variant automatically. To debug one asset manually, set `ASSET_URL` to the full deployed `https://atlas.0psearch.com/static/app.js?v=<hash>` URL from the page source. Run both commands again if the first requests return `MISS`. Expect `CF-Cache-Status: HIT`, `Vary: Accept-Encoding`, and `Content-Encoding: br` or `gzip` for the corresponding client. [Cloudflare compression](https://developers.cloudflare.com/speed/optimization/content/compression/)
 
 ```sh
 curl -fsS -D - -o /dev/null -H 'Accept-Encoding: br' "$ASSET_URL" | grep -iE '^(cf-cache-status|content-encoding|vary):'
 curl -fsS -D - -o /dev/null -H 'Accept-Encoding: gzip' "$ASSET_URL" | grep -iE '^(cf-cache-status|content-encoding|vary):'
 ```
 
-A `cx33` (8 GB RAM, 80 GB NVMe) fits the compact bundle. Check current pricing and availability before resizing. Hetzner cannot shrink a disk, so moving to a smaller plan means a new server and a DNS change. [Hetzner cost-optimized servers](https://www.hetzner.com/cloud/cost-optimized/)
+A `cx33` (8 GB RAM, 80 GB NVMe, €9.99/mo at the time of writing) fits the compact bundle with launch-day headroom. Once the Cloudflare edge hit rate has stabilized and origin CPU, RAM, latency, and bandwidth are consistently low, optional post-launch downsizing to a `cx23` (€6.49/mo at the time of writing) can reduce cost. Treat that move as a measured migration, not a default: the smaller server has less memory, disk, and burst headroom. Check current pricing and availability before resizing. Hetzner cannot shrink a disk, so moving to a smaller plan means staging a new server, checking its memory headroom under the compact bundle, warming its deployment, and then changing DNS. [Hetzner cost-optimized servers](https://www.hetzner.com/cloud/cost-optimized/)

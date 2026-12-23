@@ -346,8 +346,8 @@ class SeoHeadersMiddleware:
 
 # (browser, edge, stale-while-revalidate) seconds. The data changes only on deployment, when the edge is purged.
 _CACHE_DATASET = (300, 86400, 604800)
-_CACHE_SHORT = (60, 600, 3600)
-_CACHE_STATS = (0, 60, 300)
+_CACHE_SHORT = (60, 86400, 604800)
+_CACHE_STATS = (0, 86400, 604800)
 
 
 def edge_cache_policy(path: str, query: str) -> tuple[int, int, int] | None:
@@ -993,7 +993,7 @@ class _CachedJsonResponse:
                 return self._entries[key]
         return None
 
-    def get_or_build(self, key: tuple, build) -> tuple[bytes, bytes]:
+    def get_or_build(self, key: tuple, build, sem: threading.Semaphore | None = None) -> tuple[bytes, bytes]:
         with self._lock:
             if key in self._entries:
                 self._entries.move_to_end(key)
@@ -1006,7 +1006,12 @@ class _CachedJsonResponse:
             return pending.result()
 
         try:
-            raw = json.dumps(build(), separators=(",", ":"), allow_nan=False).encode("utf-8")
+            if sem is not None:
+                with sem:
+                    payload = build()
+            else:
+                payload = build()
+            raw = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
             bodies = raw, gzip.compress(raw, compresslevel=5)
             size = sum(map(len, bodies))
             if size <= self.max_bytes:
@@ -1994,6 +1999,9 @@ from contextlib import asynccontextmanager
 @asynccontextmanager
 async def _lifespan(app):
     app.state.phylo_request_limiter = CapacityLimiter(6)
+    app.state.phylo_build_sem = threading.Semaphore(6)
+    app.state.superpose_build_sem = threading.Semaphore(2)
+    app.state.search_request_limiter = CapacityLimiter(2)
     _startup()
     yield
 
@@ -2549,12 +2557,12 @@ def phylo_store() -> PhyloStore:
 
 
 async def _cached_phylo_response(request: Request, key: tuple, build, *, align: bool = True) -> Response:
-    """Serve a serialized payload. Requests that may align structures share a small concurrency limit."""
+    """Serve a serialized payload. Duplicate cold requests wait without consuming extra build slots."""
     bodies = _json_cache.get(key)
     if bodies is None:
-        limiter = request.app.state.phylo_request_limiter if align else None
+        sem = getattr(request.app.state, "phylo_build_sem", None) if align else None
         try:
-            bodies = await to_thread.run_sync(_json_cache.get_or_build, key, build, limiter=limiter)
+            bodies = await to_thread.run_sync(_json_cache.get_or_build, key, build, sem)
         except DeepResiduesUnavailable as e:
             raise HTTPException(503, str(e)) from e
     return _json_cached_response(request, *bodies)
@@ -2714,12 +2722,17 @@ def uniprot_entry(uniprot: str):
     if i is None:
         raise HTTPException(404, "protein not found in the atlas")
     if s.meta is None:
-        return {"title": None, "gene": None, "organism": None, "function_note": None, "source": None}
-    return s.meta.fetch_uniprot_entry(i, acc, timeout_s=2.5)
+        return JSONResponse(
+            {"title": None, "gene": None, "organism": None, "function_note": None, "source": None},
+            headers={"Cache-Control": "no-store"},
+        )
+    data = s.meta.fetch_uniprot_entry(i, acc, timeout_s=2.5)
+    src = data.get("source") if isinstance(data, dict) else None
+    headers = cache_headers(_CACHE_DATASET) if src not in (None, "unavailable") else {"Cache-Control": "no-store"}
+    return JSONResponse(data, headers=headers)
 
 
-@app.get("/api/search")
-def search(q: str = Query(..., min_length=1), limit: int = 20):
+def _run_search(q: str, limit: int) -> dict:
     s = state()
     limit = int(min(max(limit, 1), 200))
     t0 = time.perf_counter()
@@ -2737,6 +2750,12 @@ def search(q: str = Query(..., min_length=1), limit: int = 20):
     else:
         results = s.briefs(BASE.prefix(term, limit).tolist())
     return {"q": q, "results": results, "ms": round((time.perf_counter() - t0) * 1000, 3)}
+
+
+@app.get("/api/search")
+async def search(request: Request, q: str = Query(..., min_length=1), limit: int = 20):
+    limiter = getattr(request.app.state, "search_request_limiter", None)
+    return await to_thread.run_sync(_run_search, q, limit, limiter=limiter)
 
 
 @app.get("/api/bookmarks")
@@ -2829,8 +2848,14 @@ def ca_trace(uniprot: str, exact: bool = False):
 
 
 @app.get("/api/superpose/{u1}/{u2}")
-def superpose_ep(u1: str, u2: str, exact: bool = False):
-    return superpose(u1, u2, exact)
+async def superpose_ep(request: Request, u1: str, u2: str, exact: bool = False):
+    a1, a2 = safe_acc(u1), safe_acc(u2)
+    key = ("superpose", a1, a2, bool(exact))
+    bodies = _json_cache.get(key)
+    if bodies is None:
+        sem = getattr(request.app.state, "superpose_build_sem", None)
+        bodies = await to_thread.run_sync(_json_cache.get_or_build, key, lambda: superpose(a1, a2, exact), sem)
+    return _json_cached_response(request, *bodies)
 
 
 _MAX_SUPERPOSE_BODY_BYTES = 256 * 1024
@@ -2842,6 +2867,25 @@ def _is_nondegenerate_3d(pts: np.ndarray) -> bool:
     centered = pts - pts.mean(0)
     s = np.linalg.svd(centered, compute_uv=False)
     return len(s) >= 2 and float(s[1]) > 1e-6
+
+
+def _compute_superpose_fixed(u1: str, u2: str, target_index: list[int], target_length: int) -> dict:
+    t0 = time.time()
+    p1, p2 = load_chain(u1), load_chain(u2)
+    X, Y = p1["ca"], p2["ca"]
+    if len(target_index) != len(X) or target_length != len(Y):
+        raise HTTPException(422, "Alignment and structure lengths differ")
+    if any(j < -1 or j >= len(Y) for j in target_index):
+        raise HTTPException(422, "Invalid target residue")
+    pairs = np.array([(i, j) for i, j in enumerate(target_index) if j >= 0], dtype=np.int64)
+    if len(pairs) < 3 or np.any(np.diff(pairs[:, 1]) <= 0):
+        raise HTTPException(422, "Expected at least three ordered residue pairs")
+    A, B = X[pairs[:, 0]], Y[pairs[:, 1]]
+    if not (_is_nondegenerate_3d(A) and _is_nondegenerate_3d(B)):
+        raise HTTPException(422, "Degenerate coordinates for 3D superposition")
+    length = min(len(X), len(Y))
+    tm, R, t = tm_superpose(A, B, d0_of(length), length)
+    return _superposition_result(p1, p2, pairs, tm, R, t, t0, "TM-style fit on fixed residue pairs")
 
 
 @app.post("/api/superpose/{u1}/{u2}")
@@ -2876,23 +2920,7 @@ async def superpose_fixed(request: Request, u1: str, u2: str):
         or type(target_length) is not int
     ):
         raise HTTPException(422, "Invalid alignment payload")
-
-    t0 = time.time()
-    p1, p2 = load_chain(u1), load_chain(u2)
-    X, Y = p1["ca"], p2["ca"]
-    if len(target_index) != len(X) or target_length != len(Y):
-        raise HTTPException(422, "Alignment and structure lengths differ")
-    if any(j < -1 or j >= len(Y) for j in target_index):
-        raise HTTPException(422, "Invalid target residue")
-    pairs = np.array([(i, j) for i, j in enumerate(target_index) if j >= 0], dtype=np.int64)
-    if len(pairs) < 3 or np.any(np.diff(pairs[:, 1]) <= 0):
-        raise HTTPException(422, "Expected at least three ordered residue pairs")
-    A, B = X[pairs[:, 0]], Y[pairs[:, 1]]
-    if not (_is_nondegenerate_3d(A) and _is_nondegenerate_3d(B)):
-        raise HTTPException(422, "Degenerate coordinates for 3D superposition")
-    length = min(len(X), len(Y))
-    tm, R, t = tm_superpose(A, B, d0_of(length), length)
-    return _superposition_result(p1, p2, pairs, tm, R, t, t0, "TM-style fit on fixed residue pairs")
+    return await to_thread.run_sync(_compute_superpose_fixed, u1, u2, target_index, target_length)
 
 
 def conf_progress() -> str | None:

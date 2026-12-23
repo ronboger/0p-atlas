@@ -1024,16 +1024,35 @@ class MetaIndex:
             titled = set(self._fetch_rows(cand))
             for i in sorted(cand, key=lambda x: x not in titled):
                 add(i, "organism")
-        # 2) FTS5 title/gene/organism
+        # 2) FTS5 title/gene/organism — guard against huge common tokens ('pro', 'protein' -> 1.66M rows)
+        #    by probing up to 25k rowids first: rank inside a subquery for normal queries, and skip full
+        #    BM25 scoring on giant match sets so common-word keystrokes stay <150 ms instead of >2 s.
         fts = _fts_query(q)
         cand = []
         if fts:
+            k_cand = max(100, limit * 5)
             try:
                 with self._read_con() as con:
-                    cand = con.execute(
-                        "SELECT p.dom_id, p.gene, p.source, bm25(proteins_fts, 10.0, 5.0, 8.0, 1.0) AS r, p.title "
-                        "FROM proteins_fts JOIN proteins p ON p.dom_id = proteins_fts.rowid "
-                        "WHERE proteins_fts MATCH ? ORDER BY r LIMIT ?", (fts, max(100, limit * 5))).fetchall()
+                    probe = con.execute(
+                        "SELECT rowid FROM proteins_fts WHERE proteins_fts MATCH ? LIMIT 25001",
+                        (fts,),
+                    ).fetchall()
+                    if len(probe) > 25000:
+                        sample_ids = [r[0] for r in probe[:max(500, limit * 10)]]
+                        placeholders = ",".join("?" * len(sample_ids))
+                        cand = con.execute(
+                            f"SELECT dom_id, gene, source, 0.0 AS r, title FROM proteins WHERE dom_id IN ({placeholders})",
+                            sample_ids,
+                        ).fetchall()
+                    elif probe:
+                        cand = con.execute(
+                            "SELECT p.dom_id, p.gene, p.source, m.r, p.title "
+                            "FROM ("
+                            "  SELECT rowid, bm25(proteins_fts, 10.0, 5.0, 8.0, 1.0) AS r "
+                            "  FROM proteins_fts WHERE proteins_fts MATCH ? ORDER BY r LIMIT ?"
+                            ") m JOIN proteins p ON p.dom_id = m.rowid",
+                            (fts, k_cand),
+                        ).fetchall()
             except sqlite3.Error:
                 cand = []
             cand.sort(key=lambda r: (0 if (r[1] or "").lower() == ql else 1,

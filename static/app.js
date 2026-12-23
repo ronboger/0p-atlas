@@ -1335,8 +1335,9 @@ self.onmessage = async (e) => {
     hubTimer = setTimeout(async () => {
       if (S.toView !== 0 || S.zoom < 2 || S.morphT < 1) { if (S.hubLabels.length) { S.hubLabels = []; S.ovDirty = true; } return; }
       const [x0, y1] = toWorld(0, 0), [x1, y0] = toWorld(S.W, S.H);
+      const snap = (v) => Math.round(v * 100) / 100;
       try {
-        const j = await api(`/api/labels?view=0&x0=${x0}&y0=${y0}&x1=${x1}&y1=${y1}&limit=${S.zoom > 6 ? 40 : 18}&${filterQS()}`);
+        const j = await api(`/api/labels?view=0&x0=${snap(x0)}&y0=${snap(y0)}&x1=${snap(x1)}&y1=${snap(y0 === y1 ? y1 + 0.01 : y1)}&limit=${S.zoom > 6 ? 40 : 18}&${filterQS()}`);
         if (my === hubSeq) { S.hubLabels = j.labels || []; S.ovDirty = true; }
       } catch (e) { /* ignore */ }
     }, 220);
@@ -2342,7 +2343,7 @@ self.onmessage = async (e) => {
     const status = $('phylo-main').querySelector('.phylo-mode-status');
     status.textContent = deep ? 'Finding shared 3D domains…' : 'Aligning 3D homologs…';
     try {
-      const family = await phyloFetch(`${mode}/${encodeURIComponent(context.protein.uniprot)}${deep ? '?limit=24' : ''}`, request.signal);
+      const family = await phyloFetch(`${mode}/${encodeURIComponent(context.protein.uniprot)}`, request.signal);
       if (request.signal.aborted) return;
       if (!family) throw new Error('404');
       context[mode] = phylo.family = family;
