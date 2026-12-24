@@ -2172,10 +2172,12 @@ self.onmessage = async (e) => {
   const TREE_METHOD_DESCRIPTIONS = {
     joint_ml: 'Maximum-likelihood tree using both 3D structure and amino-acid sequence — best balance of deep fold and fine divergence.',
     struct_ml: 'Maximum-likelihood tree from 3D structural states alone (ignores sequence; ideal below 15% sequence identity).',
-    struct_dist: 'Fast balanced minimum-evolution (BME) tree built directly from pairwise 3D structural distances.',
-    neighborhood_3d: 'Balanced minimum-evolution (BME) tree built from pairwise 0p 3D structural distances across the closest homologs.',
-    deep_3d: 'Domain-level BME tree computed over the shared aligned structural core for the selected region.',
   };
+  const DISTANCE_TREE_BUILDERS = new Map([
+    ['bionj', 'BioNJ'],
+    ['bme', 'Balanced Minimum Evolution (BME)'],
+    ['nj', 'Neighbor-Joining (NJ)'],
+  ]);
   const TREE_SOURCES = [['joint_ml', 'Structure + Seq ML'], ['struct_ml', 'Structure ML'], ['struct_dist', '3D Distance']];
   const phylo = {
     kind: 'largest', items: [], query: '', total: 0, next: 0, listRequest: null, familyRequest: null,
@@ -2241,7 +2243,7 @@ self.onmessage = async (e) => {
       ? 'Live MSAs & trees for all 2.03M proteins'
       : 'Phylogeny data unavailable';
     $('phylo-stats').title = stats
-      ? `${fmt(stats.n_placed_total)} proteins in ${fmt(stats.n_families)} strict full-length families; live 3D MSAs, BME trees, and Shared Domains on demand for all ${fmt(S.stats.n_proteins)} proteins.`
+      ? `${fmt(stats.n_placed_total)} proteins in ${fmt(stats.n_families)} strict full-length families; live 3D MSAs, structural distance trees, and Shared Domains on demand for all ${fmt(S.stats.n_proteins)} proteins.`
       : '';
     renderPhyloExamples();
     renderPhyloFeeds();
@@ -2754,7 +2756,7 @@ self.onmessage = async (e) => {
     let exportTitle = deep
       ? 'Download ZIP: region Newick tree(s), FASTA alignment, column conservation & pLDDT, and member scores'
       : neighborhood
-        ? 'Download ZIP: BME Newick tree, FASTA alignment, column conservation & pLDDT, and member scores'
+        ? `Download ZIP: ${DISTANCE_TREE_BUILDERS.get(f.builder) || 'distance'} Newick tree, FASTA alignment, column conservation & pLDDT, and member scores`
         : f.has_alignment_export
           ? 'Download ZIP: Newick trees, Stockholm & FASTA alignment, full-resolution column conservation & pLDDT, and member scores'
           : 'Download ZIP: Newick trees, consensus profile, full-resolution column conservation & pLDDT, and member scores';
@@ -2966,10 +2968,10 @@ self.onmessage = async (e) => {
     const panel = $('phylo-tree-panel');
     const neighborhood = f.source === 'neighborhood_3d', deep = f.source === 'deep_3d';
     const preferred = f.trees?.default_tree;
-    const globalSources = neighborhood && f.trees?.[preferred]?.trim() ? [[preferred, 'BME']] : TREE_SOURCES;
+    const regions = new Map((f.domain_trees || []).map((region) => [region.id, region]));
     const sources = (deep
       ? (f.domain_trees || []).map((tree) => [tree.id, `Region ${tree.label} (${fmt(tree.n_members)})`, tree.newick])
-      : globalSources.map(([key, label]) => [key, label, f.trees?.[key]]))
+      : TREE_SOURCES.map(([key, label]) => [key, label, f.trees?.[key]]))
       .filter(([, , newick]) => newick?.trim());
     if (!sources.length) {
       panel.innerHTML = deep
@@ -2979,9 +2981,18 @@ self.onmessage = async (e) => {
     }
     const newickBySource = new Map(sources.map(([key, , newick]) => [key, newick]));
     let source = newickBySource.has(preferred) ? preferred : sources[0][0];
-    const methodDescription = (key) => deep ? TREE_METHOD_DESCRIPTIONS.deep_3d
-      : neighborhood ? TREE_METHOD_DESCRIPTIONS.neighborhood_3d
-        : TREE_METHOD_DESCRIPTIONS[key] || '';
+    const methodDescription = (key) => {
+      if (deep) {
+        const builder = DISTANCE_TREE_BUILDERS.get(regions.get(key)?.builder) || 'Distance';
+        return `${builder} tree computed over the shared aligned structural core for this region.`;
+      }
+      if (key === 'struct_dist') {
+        const builder = DISTANCE_TREE_BUILDERS.get(neighborhood ? f.builder : f.tree_builders?.[key]) || 'Distance';
+        const scope = neighborhood ? ' across the closest homologs' : '';
+        return `${builder} tree built from pairwise 3D structural distances${scope}.`;
+      }
+      return TREE_METHOD_DESCRIPTIONS[key] || '';
+    };
     panel.innerHTML = `<div class="phylo-tree-controls">
       ${deep ? `<div class="deep-domain-trees" role="group" aria-label="Domain structural similarity trees">${sources.map(([key, name]) =>
         `<button type="button" class="phylo-badge" data-source="${esc(key)}" title="${esc(methodDescription(key))}">${esc(name)}</button>`).join('')}</div>`
@@ -3066,7 +3077,7 @@ self.onmessage = async (e) => {
       }
     };
     function drawTree(center = false) {
-      const supportMeta = deep ? f.domain_trees?.find((region) => region.id === source)?.branch_supports
+      const supportMeta = deep ? regions.get(source)?.branch_supports
         : f.branch_supports?.[source];
       let tree;
       try {
@@ -3087,6 +3098,10 @@ self.onmessage = async (e) => {
       const branchWidth = Math.round(clamp(width * 0.36, 215, 490));
       const left = 16, labelX = left + branchWidth + 11, rowHeight = 22, top = 14;
       const { root, nodes } = tree;
+      // A midpoint split has one marker. A midpoint on a terminal edge has none.
+      const midpointChildren = deep && root.children.length === 2 ? root.children : [];
+      const midpointSupport = midpointChildren.every((child) => child.children.length)
+        ? midpointChildren.find((child) => child.label.trim()) : null;
       treeHasLengths = nodes.some((n) => n !== root && n.length);
       phylogram = phylo.treeMode === 'phylogram' && treeHasLengths;
       syncControls();
@@ -3119,7 +3134,8 @@ self.onmessage = async (e) => {
           const y0 = n.children[0].y, y1 = n.children.at(-1).y;
           n.y = (y0 + y1) / 2;
           branches.push(`M${n.x},${y0}V${y1}`, ...n.children.map((c) => `M${n.x},${c.y}H${c.x}`));
-          if (n !== root && supportMeta && n.label !== '') {
+          if (n === root || (midpointChildren.includes(n) && n !== midpointSupport)) continue;
+          if (supportMeta && n.label.trim()) {
             const raw = Number(n.label);
             const pct = supportMeta.newick_scale === 'fraction' ? raw * 100 : raw;
             if (Number.isFinite(raw) && pct >= 0 && pct <= 100) {
@@ -3129,7 +3145,7 @@ self.onmessage = async (e) => {
                 ? ` · ${fmt(supportMeta.reps)} ${supportMeta.circular ? 'circular ' : ''}block replicates · block length ${supportMeta.block}` : '');
               supports.push(`<circle cx="${n.x}" cy="${n.y}" r="2.8" class="phylo-support phylo-support-${tier}" role="img" aria-label="${esc(tip)}"><title>${esc(tip)}</title></circle>`);
             }
-          } else if (n !== root && !supportMeta && n.label) {
+          } else if (!supportMeta && n.label) {
             supports.push(`<circle cx="${n.x}" cy="${n.y}" r="2.3" class="phylo-support"><title>Internal node ${esc(n.label)}</title></circle>`);
           }
         } else guides.push(`M${n.x},${n.y}H${labelX}`);

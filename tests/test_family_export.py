@@ -174,6 +174,13 @@ def test_missing_core_tracks_emit_blank_cells_not_zeros():
     ),
     ("((A,B):0.1,(C,D)[0.9]:0.2,(E,F)NaN,(G,H)'',(I,J)1e999,(K,L)inf,(M,N)clade)0.8;", (0, 7)),
     ("(A:0.2,B:0.2,C:0.2)0.9520;", (0, 0)),
+    ("((A,B)0.8,(C,D));", (1, 1)),
+    ("((A,B),(C,D)[x]0.8);", (1, 1)),
+    ("((A,B)0.8,(C,D)0.80);", (1, 1)),
+    ("((A,B)0.8,(C,D)0.9);", (0, 1)),
+    ("((A,B)0.8,(C,D)NaN);", (0, 1)),
+    ("((A,B),(C,D));", (0, 1)),
+    ("(A,((B,C)0.8,D));", (1, 1)),
     (None, (0, 0)),
 ])
 def test_inspect_newick_supports(newick, counts):
@@ -207,6 +214,7 @@ def synthetic_core(tmp_path):
         readme = files["README.txt"].decode("utf-8")
         assert family["has_branch_supports"] is meta["has_branch_supports"]
         assert family["branch_supports"] == meta["branch_supports"]
+        assert family["tree_builders"] == meta["tree_builders"]
         assert set(family["trees"]) == {"default_tree", *NO_BRANCH_SUPPORTS}
         for key in meta["trees_included"]:
             assert files[f"trees/{key}.nwk"].decode().strip() == family["trees"][key]
@@ -249,13 +257,14 @@ def test_core_export_with_tbe_supports(synthetic_core, mixed):
             "sh_alrt": {"newick_scale": "percent", "reps": 1000, "block": 5,
                         "circular": False, "trees": {"struct_ml": {}}},
             "distance_bootstrap": {
-                "method": "Block bootstrap", "newick_scale": "percent", "reps": 100, "block": 20,
+                "method": "TBE", "reps": 100, "block": 20,
                 "circular": True, "builder": "BME+NNI", "seed": 17,
                 "trees": {"struct_dist": {"method": "TBE", "newick_scale": "fraction", "block": 10}},
             },
         },
     )
     assert meta["has_branch_supports"] is True
+    assert meta["tree_builders"] == {"struct_dist": "bme"}
     assert meta["branch_supports"]["struct_dist"] == {
         "method": "TBE", "newick_scale": "fraction", "reps": 100, "block": 10, "circular": True,
         "builder": "BME+NNI", "seed": 17, "n_supported": 1, "n_internal": 1,
@@ -316,12 +325,46 @@ def test_distance_supports_reject_out_of_range_and_partial_labels(scale, label):
     assert P._branch_support_summary(trees, stats) == (False, NO_BRANCH_SUPPORTS)
 
 
+@pytest.mark.parametrize(("group", "tree_key"), [("distance_bootstrap", "struct_dist"), ("sh_alrt", "joint_ml")])
+@pytest.mark.parametrize("override", [
+    {"method": "SH-aLRT"}, {"newick_scale": "percent"}, {"reps": 0}, {"block": -1},
+    {"circular": "yes"}, {"reps": True}, {"block": 10.0}, {"newick_scale": []},
+])
+def test_branch_support_summary_rejects_invalid_overrides(group, tree_key, override):
+    trees = {tree_key: "((A,B)0.84:0.1,C,D);"}
+    stats = {group: {
+        "method": "TBE", "newick_scale": "fraction", "reps": 100, "block": 10,
+        "circular": True, "trees": {tree_key: override},
+    }}
+    assert P._branch_support_summary(trees, stats) == (False, NO_BRANCH_SUPPORTS)
+
+
+@pytest.mark.parametrize("newick", [
+    "((A,B)[x]1.25:0,C,D);",
+    "((A,B)[x]0.84:0,(C,D));",
+])
+def test_core_support_checks_comment_labels_and_unrooted_root(newick):
+    trees = {"struct_dist": newick}
+    stats = {"distance_bootstrap": {"trees": {"struct_dist": {}}}}
+    assert P._branch_support_summary(trees, stats) == (False, NO_BRANCH_SUPPORTS)
+
+
+@pytest.mark.parametrize(("stats", "builder"), [
+    ({"builder": "bionj", "distance_bootstrap": {"builder": "BME+NNI"}}, "bionj"),
+    ({"distance_bootstrap": {"builder": "NJ"}}, "nj"),
+    ({}, "bme"),
+])
+def test_core_export_distance_builder(synthetic_core, stats, builder):
+    meta, _ = synthetic_core(4, newick_0p_tree="((P1,P2),P3,P4);", branch_stats=stats)
+    assert meta["tree_builders"] == {"struct_dist": builder}
+
+
 def test_neighborhood_export_has_no_branch_supports():
     store = object.__new__(P.PhyloStore)
     state = SimpleNamespace(base=SimpleNamespace(lookup=lambda _: 1))
     newick = "((P1:0.1,P2:0.1):0.2,P3:0.1,P4:0.1);"
     trees = {"joint_ml": None, "struct_ml": None, "struct_dist": newick, "default_tree": "struct_dist"}
-    live = {"source": "neighborhood_3d", "query_uniprot": "P1", "trees": trees,
+    live = {"source": "neighborhood_3d", "query_uniprot": "P1", "trees": trees, "builder": "nj",
             "has_branch_supports": False, "branch_supports": NO_BRANCH_SUPPORTS}
     with patch.object(store, "build_neighborhood_phylo", side_effect=lambda *args, **kwargs: live.copy()):
         family = store.get_family("nb:P1", state)
@@ -330,6 +373,7 @@ def test_neighborhood_export_has_no_branch_supports():
     assert family["has_branch_supports"] is False
     assert family["branch_supports"] == NO_BRANCH_SUPPORTS
     meta = json.loads(_read_zip(payload)["metadata.json"])
+    assert family["builder"] == meta["builder"] == "nj"
     assert meta["has_branch_supports"] is False
     assert "branch lengths only" in meta["branch_support_note"]
 
@@ -364,13 +408,14 @@ def test_deep_region_supports_and_export(monkeypatch):
     region, short = family["domain_trees"]
     assert region["q_span"] == [1, 60] and region["members"] == names[:4]
     assert short["q_span"] == [81, 140] and short["members"] == ["Q", "D", "E"]
+    assert region["builder"] == short["builder"] == "nj"
     assert short["branch_supports"] is None
     assert region["branch_supports"] == {
         "method": "Block bootstrap", "newick_scale": "fraction", "reps": 100, "block": 10, "circular": True,
         "n_supported": 1, "n_internal": 1, "builder": "NJ", "column_grid": "query",
     }
     # Both children of the midpoint root represent the same unrooted quartet split.
-    assert P._inspect_newick_supports(region["newick"]) == (1, 2)
+    assert P._inspect_newick_supports(region["newick"], 1.0) == (1, 1)
     assert re.findall(r"\)([\d.]+):", region["newick"]) == ["1.0000"]
     assert P._inspect_newick_supports(short["newick"])[0] == 0
 
@@ -584,6 +629,7 @@ def test_live_homolog_and_deep_exports_full_resolution(client):
     assert fam_nb["msa_tracks"]["step"] == 2
     assert fam_nb["has_branch_supports"] is False
     assert fam_nb["branch_supports"] == NO_BRANCH_SUPPORTS
+    assert fam_nb["builder"] in ("bme", "nj")
 
     r_nb = client.get("/api/phylo/family/nb:Q99ZW2/export")
     assert r_nb.status_code == 200
@@ -600,6 +646,7 @@ def test_live_homolog_and_deep_exports_full_resolution(client):
     nb_meta = json.loads(f_nb["metadata.json"])
     assert nb_meta["track_step"] == 1
     assert nb_meta["has_branch_supports"] is False
+    assert nb_meta["builder"] == fam_nb["builder"]
 
     # U2UMQ6 (AsCas12a) is >1,200 aa too: deep export MUST keep all query columns
     fam_deep = client.get("/api/phylo/family/deep:U2UMQ6").json()
@@ -618,7 +665,10 @@ def test_live_homolog_and_deep_exports_full_resolution(client):
     assert deep_meta["track_step"] == 1
     assert deep_meta["has_branch_supports"] is True
     for tree, region in zip(fam_deep["domain_trees"], deep_meta["domain_trees"], strict=True):
+        assert region["builder"] == tree["builder"] in ("bme", "nj")
         assert region["branch_supports"] == tree["branch_supports"]
+        if support := tree["branch_supports"]:
+            assert P._inspect_newick_supports(tree["newick"], 1.0) == (support["n_supported"], support["n_internal"])
         assert f_deep[f"trees/region_{tree['id']}.nwk"].decode().strip() == tree["newick"]
 
 
