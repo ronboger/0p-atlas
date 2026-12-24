@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import ctypes
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -109,8 +110,8 @@ _NEWICK_TOKEN = re.compile(r"""\s+|'(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s()\[\],:;'"
 _NEWICK_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
-def _inspect_newick_supports(newick: str | None) -> tuple[int, int]:
-    """Count finite numeric labels and total internal nodes below the Newick root."""
+def _inspect_newick_supports(newick: str | None, upper: float | None = None) -> tuple[int, int]:
+    """Count valid support labels and total internal nodes below the Newick root."""
     newick = newick or ""
     n_supported = n_internal = depth = pos = 0
     label_pending = False
@@ -150,32 +151,85 @@ def _inspect_newick_supports(newick: str | None) -> tuple[int, int]:
             continue
         elif label_pending:
             label = token[1:-1].strip() if token.startswith(("'", '"')) else token
-            if _NEWICK_NUMBER.fullmatch(label) and math.isfinite(float(label)):
-                n_supported += 1
+            if _NEWICK_NUMBER.fullmatch(label):
+                value = float(label)
+                if math.isfinite(value) and (upper is None or 0.0 <= value <= upper):
+                    n_supported += 1
         label_pending = False
     return (n_supported, n_internal) if depth == 0 else (0, 0)
 
 
 def _branch_support_summary(trees: dict, branch_stats: dict | None) -> tuple[bool, dict]:
     sh_meta = (branch_stats or {}).get("sh_alrt") or {}
-    sh_trees = sh_meta.get("trees") or {}
+    dist_meta = (branch_stats or {}).get("distance_bootstrap") or {}
     branch_supports = dict.fromkeys(_BRANCH_SUPPORT_TREE_KEYS)
     for key in _BRANCH_SUPPORT_TREE_KEYS:
         newick = trees.get(key)
-        if not newick:
+        meta = dist_meta if key == "struct_dist" else sh_meta
+        tree_meta = (meta.get("trees") or {}).get(key)
+        if not newick or tree_meta is None:
             continue
-        n_supported, n_internal = _inspect_newick_supports(newick)
-        if sh_trees.get(key) is not None and n_internal > 0 and n_supported == n_internal:
+        if key == "struct_dist" and isinstance(tree_meta, dict):
+            meta = {**meta, **tree_meta}
+        method = meta.get("method", "Block bootstrap" if key == "struct_dist" else "SH-aLRT")
+        scale = meta.get("newick_scale", "fraction")
+        upper = {"fraction": 1.0, "percent": 100.0}.get(scale)
+        if upper is None or method not in ("SH-aLRT", "Block bootstrap", "TBE"):
+            continue
+        n_supported, n_internal = _inspect_newick_supports(newick, upper)
+        if n_internal > 0 and n_supported == n_internal:
             branch_supports[key] = {
-                "method": sh_meta.get("method", "SH-aLRT"),
-                "newick_scale": sh_meta.get("newick_scale", "fraction"),
-                "reps": sh_meta.get("reps"),
-                "block": sh_meta.get("block"),
-                "circular": sh_meta.get("circular"),
+                "method": method,
+                "newick_scale": scale,
+                "reps": meta.get("reps"),
+                "block": meta.get("block"),
+                "circular": meta.get("circular"),
                 "n_supported": n_supported,
                 "n_internal": n_internal,
             }
+            if key == "struct_dist":
+                branch_supports[key].update({field: meta[field] for field in ("builder", "seed") if field in meta})
     return any(v is not None for v in branch_supports.values()), branch_supports
+
+
+def _branch_support_note(tree_supports, fallback):
+    groups = defaultdict(list)
+    unsupported = []
+    for tree, support in tree_supports.items():
+        if support is None:
+            unsupported.append(tree)
+            continue
+        method = support["method"]
+        notes = [
+            "Values are on the fraction scale (0.0000–1.0000). Multiply by 100 for %."
+            if support["newick_scale"] == "fraction" else "Values are on the percent scale (0–100)."
+        ]
+        run_details = []
+        if support["reps"] is not None:
+            reps = support["reps"]
+            rep_count = f"{reps:,}" if isinstance(reps, Integral) else str(reps)
+            circular = "circular " if support["circular"] else ""
+            run_details.append(f"{rep_count} {circular}block replicates")
+        if support["block"] is not None:
+            run_details.append(f"block length {support['block']}")
+        if run_details:
+            notes.append("Support settings were " + ", ".join(run_details) + ".")
+        if support.get("builder"):
+            notes.append(f"Tree builder used for replicates was {support['builder']}.")
+        if support.get("column_grid") == "query":
+            notes.append("Each replicate resamples the full query grid with one shared block draw across all pairs. "
+                         "Draws missing mapped overlap for any pair are discarded. "
+                         "Support is the fraction of valid replicates recovering each unrooted split. "
+                         "A split at the midpoint root is labeled once.")
+        groups[method, " ".join(notes)].append(tree)
+    if not groups:
+        return fallback
+    parts = [f"{method} branch supports are included in {', '.join(trees)}. {notes}"
+             for (method, notes), trees in groups.items()]
+    if unsupported:
+        verb = "carries" if len(unsupported) == 1 else "carry"
+        parts.append(f"{', '.join(unsupported)} {verb} branch lengths only.")
+    return " ".join(parts)
 
 
 def _track(values, digits):
@@ -833,7 +887,7 @@ def _deep_tracks(query_aa, alignments):
 
 
 def _deep_domain_trees(query, alignments, names):
-    if len(alignments) < 3:
+    if len(alignments) < 2:
         return []
     mappings = np.stack([np.arange(len(query)), *(a.mapping for a in alignments)])
     features = [query, *(a.target for a in alignments)]
@@ -855,7 +909,7 @@ def _deep_domain_trees(query, alignments, names):
             if i != seed and overlap[i, group].all():
                 group.append(i)
         members = frozenset(group)
-        if len(members) >= 4 and members not in cliques:
+        if len(members) >= 3 and members not in cliques:
             cliques.append(members)
 
     candidates = []
@@ -890,21 +944,100 @@ def _deep_domain_trees(query, alignments, names):
     kept.sort(key=lambda k: (-len(k[3]), k[1], k[2]))
 
     trees = []
-    distances = {}
+    pair_cosines = {}
     for _, lo, hi, group, _ in kept:
-        matrix = np.zeros((len(group), len(group)))
-        for a, i in enumerate(group):
-            for b, j in enumerate(group[:a]):
-                if (i, j) not in distances:
-                    columns = (mapped[i] & mapped[j]).astype(bool)
-                    cos = np.einsum("ij,ij->i", features[i][mappings[i, columns]], features[j][mappings[j, columns]])
-                    distances[i, j] = -math.log(max(0.05, min(1.0, float(cos.mean()))))
-                matrix[a, b] = matrix[b, a] = distances[i, j]
+        n, width = len(group), len(query)
+        rows, cols = np.tril_indices(n, k=-1)
+        left, right = np.asarray(group)[rows], np.asarray(group)[cols]
+        valid = (mapped[left] & mapped[right]).astype(bool)
+        matrix = np.zeros((n, n))
+        cosines = np.zeros(valid.shape)
+        for p, (i, j, columns) in enumerate(zip(left, right, valid, strict=True)):
+            if (i, j) not in pair_cosines:
+                cos = np.einsum("ij,ij->i", features[i][mappings[i, columns]], features[j][mappings[j, columns]])
+                distance = -math.log(max(0.05, min(1.0, float(cos.mean()))))
+                pair_cosines[i, j] = cos, distance
+            cos, distance = pair_cosines[i, j]
+            matrix[rows[p], cols[p]] = matrix[cols[p], rows[p]] = distance
+            cosines[p, columns] = cos
         members = [names[i] for i in group]
-        newick, _ = _distance_tree(matrix, members)
-        trees.append({"id": f"dom_{len(trees) + 1}", "label": f"aa {lo}–{hi}", "q_span": [lo, hi],
-                      "n_members": len(group), "members": members, "newick": newick})
+        (newick, _), build_tree, builder = _distance_tree_with_builder(matrix, members)
+        region_id = f"dom_{len(trees) + 1}"
+        support = None
+        if n >= 4 and width >= 10:
+            seed = int.from_bytes(hashlib.sha256(f"{names[0]}\0{region_id}".encode()).digest()[:8], "big")
+            newick, support = _deep_tree_support(newick, members, build_tree, builder, cosines, valid, seed)
+        trees.append({"id": region_id, "label": f"aa {lo}–{hi}", "q_span": [lo, hi],
+                      "n_members": n, "members": members, "newick": newick, "branch_supports": support})
     return trees
+
+
+def _distance_tree_splits(newick, leaf_bits):
+    """Map unrooted splits to insertion offsets in a generated distance-tree Newick."""
+    n = len(leaf_bits)
+    full = (1 << n) - 1
+    splits, clades = {}, []
+    expecting_leaf = False
+    for match in _NEWICK_TOKEN.finditer(newick):
+        token = match.group()
+        if token == "(":
+            clades.append(0)
+        elif token == ")":
+            side = clades.pop()
+            if clades:
+                clades[-1] |= side
+                if 2 <= side.bit_count() <= n - 2:
+                    # Canonicalize away the query. The two sides of a split at the
+                    # midpoint root encode the same edge, so label only the first.
+                    splits.setdefault(full ^ side if side & 1 else side, match.end())
+        elif expecting_leaf:
+            clades[-1] |= leaf_bits[token]
+        expecting_leaf = token in ("(", ",")
+    return splits
+
+
+def _deep_tree_support(newick, members, build_tree, builder, cosines, valid, seed):
+    reps, block, extra_draws = 100, 10, 25
+    n, width = len(members), cosines.shape[1]
+    leaf_bits = {name: 1 << i for i, name in enumerate(members)}
+    if len(leaf_bits) != n:
+        return newick, None
+    splits = _distance_tree_splits(newick, leaf_bits)
+    if not splits:
+        return newick, None
+
+    rng = np.random.default_rng(seed)
+    weights = np.empty((reps + extra_draws, width))
+    offsets = np.arange(block)
+    for row in weights:
+        starts = rng.integers(0, width, size=(width + block - 1) // block)
+        columns = ((starts[:, None] + offsets) % width).ravel()[:width]
+        row[:] = np.bincount(columns, minlength=width)
+    # Every pair uses the same resampled columns. Draws with zero mapped
+    # overlap in any pair cannot estimate all entries of the distance matrix.
+    overlap = np.einsum("rq,pq->rp", weights, valid.astype(np.float64))
+    keep = np.flatnonzero((overlap > 0).all(axis=1))[:reps]
+    if len(keep) < reps:
+        return newick, None
+    means = np.einsum("rq,pq->rp", weights[keep], cosines) / overlap[keep]
+    distances = -np.log(np.clip(means, 0.05, 1.0))
+    rows, cols = np.tril_indices(n, k=-1)
+    matrix = np.zeros((n, n))
+    counts = dict.fromkeys(splits, 0)
+    for draw in distances:
+        matrix[rows, cols] = matrix[cols, rows] = draw
+        replicate, _ = build_tree(matrix, members)
+        for split in splits.keys() & _distance_tree_splits(replicate, leaf_bits).keys():
+            counts[split] += 1
+
+    annotated = newick
+    for split, offset in sorted(splits.items(), key=lambda item: item[1], reverse=True):
+        annotated = annotated[:offset] + f"{counts[split] / reps:.4f}" + annotated[offset:]
+    return annotated, {
+        "method": "Block bootstrap", "newick_scale": "fraction", "reps": reps, "block": block,
+        "circular": True, "n_supported": len(splits), "n_internal": len(splits),
+        "builder": builder, "column_grid": "query",
+    }
 
 
 def _midpoint_root_graph(graph, names):
@@ -1018,14 +1151,20 @@ def _bmel_tree(distances, names, *, spr: bool = True):
     return _midpoint_root_graph(graph, names)
 
 
-def _distance_tree(distances, names):
-    """Build a midpoint-rooted structural tree: exact BME+NNI+SPR via ``bmel`` when installed, else NJ."""
+def _distance_tree_with_builder(distances, names):
     if len(names) >= 3:
         try:
-            return _bmel_tree(distances, names, spr=True)
+            tree = _bmel_tree(distances, names, spr=True)
+            return tree, _bmel_tree, "BME+NNI+SPR" if len(names) <= 64 else "BME+NNI"
         except ImportError:
             pass
-    return _neighbor_joining(distances, names)
+    return _neighbor_joining(distances, names), _neighbor_joining, "NJ"
+
+
+def _distance_tree(distances, names):
+    """Build a midpoint-rooted structural tree: exact BME+NNI+SPR via ``bmel`` when installed, else NJ."""
+    tree, _, _ = _distance_tree_with_builder(distances, names)
+    return tree
 
 
 @dataclass(slots=True)
@@ -1882,6 +2021,7 @@ class PhyloStore:
             "n_human": sum(m["is_human"] for m in members),
             "dark_frac": sum(not _informative_title(m["title"]) for m in members) / len(members),
             "trees": {"joint_ml": None, "struct_ml": None, "struct_dist": newick, "default_tree": "struct_dist"},
+            "has_branch_supports": False, "branch_supports": dict.fromkeys(_BRANCH_SUPPORT_TREE_KEYS),
             "members": members, "msa_tracks": tracks, "_full_tracks": full_tracks, "logo": logo, "aligned_seqs": aligned,
             "has_alignment_export": bool(aligned),
             "discovery_notes": [], "n_attached": 0, "attached_members": [],
@@ -2135,6 +2275,8 @@ class PhyloStore:
                 self._open_residues(s.base.N)
             with self._alignment_slots:
                 result = self._compute_deep_phylo(dom_id, s, shards, incoming, ca_store, limit)
+            result["has_branch_supports"] = any(tree.get("branch_supports") is not None for tree in result["domain_trees"])
+            result["branch_supports"] = dict.fromkeys(_BRANCH_SUPPORT_TREE_KEYS)
             try:
                 state_ref = weakref.ref(s)
             except TypeError:
@@ -2172,8 +2314,6 @@ class PhyloStore:
                 result = self.build_neighborhood_phylo(dom_id, s)
             if highlight_dom_id is not None:
                 result["highlight_dom_id"] = int(highlight_dom_id)
-            result["has_branch_supports"] = False
-            result["branch_supports"] = dict.fromkeys(_BRANCH_SUPPORT_TREE_KEYS)
             return result
         canonical = self.resolve_family_id(fid)
         if canonical is None:
@@ -2375,37 +2515,11 @@ class PhyloStore:
 
         branch_stats = blob.get("branch_stats")
         has_supports, branch_supports = _branch_support_summary(family["trees"] or {}, branch_stats)
-        if has_supports:
-            supported = [key for key in trees_included if branch_supports[key] is not None]
-            support = branch_supports[supported[0]]
-            scale = support["newick_scale"]
-            scale_note = (
-                "Values are on the fraction scale (0.0000–1.0000). Multiply by 100 for %."
-                if scale == "fraction" else f"Values are on the {scale} scale."
-            )
-            note_parts = [
-                f"{support['method']} branch supports are included in {', '.join(supported)}.",
-                scale_note,
-            ]
-            run_details = []
-            if support["reps"] is not None:
-                reps = support["reps"]
-                rep_count = f"{reps:,}" if isinstance(reps, Integral) else str(reps)
-                circular = "circular " if support["circular"] else ""
-                run_details.append(f"{rep_count} {circular}block replicates")
-            if support["block"] is not None:
-                run_details.append(f"block length {support['block']}")
-            if run_details:
-                note_parts.append("Support settings were " + ", ".join(run_details) + ".")
-            unsupported = [key for key in trees_included if branch_supports[key] is None]
-            if unsupported:
-                verb = "carries" if len(unsupported) == 1 else "carry"
-                note_parts.append(f"{', '.join(unsupported)} {verb} branch lengths only.")
-            branch_support_note = " ".join(note_parts)
-        elif family["n_members"] < 4:
-            branch_support_note = "Families with fewer than 4 members have no nontrivial internal unrooted splits to test."
-        else:
-            branch_support_note = "Newick trees for this family carry branch lengths only."
+        branch_support_note = _branch_support_note(
+            {key: branch_supports[key] for key in trees_included},
+            "Families with fewer than 4 members have no nontrivial internal unrooted splits to test."
+            if family["n_members"] < 4 else "Newick trees for this family carry branch lengths only.",
+        )
 
         meta = _json_clean({
             "export_schema": "0p_atlas_family_export_v1",
@@ -2475,7 +2589,7 @@ class PhyloStore:
             "  - columns.tsv : Full-resolution per-column 3D conservation (Cc), occupancy, sequence entropy, and mean clipped pLDDT",
             "  - members.tsv : Core member accessions, taxonomy, length, AlphaFold pLDDT, and leave-one-out anomaly scores",
             *(["  - attached_members.tsv : Single-structure / multi-domain placements onto this family"] if attached else []),
-            "  - metadata.json : Full family metadata, ML model fit / column-masking stats (branch_stats), and discovery records",
+            "  - metadata.json : Family metadata, branch support and model fit statistics, and discovery records",
             "",
             "Notes on confidence scores:",
             "  - AlphaFold pLDDT: per-member mean pLDDT is in members.tsv; per-column mean_conf_norm averages",
@@ -2497,7 +2611,8 @@ class PhyloStore:
         deep = family.get("source") == "deep_3d"
         acc = _safe_export_token(family.get("query_uniprot") or family.get("family_id") or "query")
         files: list[tuple[str, bytes]] = []
-        trees_included: list[str] = []
+        tree_supports = {}
+        domain_trees = []
         if deep:
             for tree in family.get("domain_trees") or []:
                 newick = (tree.get("newick") or "").strip()
@@ -2505,10 +2620,11 @@ class PhyloStore:
                     continue
                 if not newick.endswith(";"):
                     newick += ";"
-                tid = _safe_export_token(tree.get("id") or tree.get("label") or str(len(trees_included) + 1))
+                tid = _safe_export_token(tree.get("id") or tree.get("label") or str(len(tree_supports) + 1))
                 fname = f"trees/region_{tid}.nwk"
                 files.append((fname, (newick + "\n").encode("utf-8")))
-                trees_included.append(fname)
+                tree_supports[fname] = tree.get("branch_supports")
+                domain_trees.append({k: v for k, v in tree.items() if k != "newick"})
         else:
             for key in ("joint_ml", "struct_ml", "struct_dist"):
                 newick = ((family.get("trees") or {}).get(key) or "").strip()
@@ -2518,7 +2634,7 @@ class PhyloStore:
                     newick += ";"
                 fname = f"trees/{key}.nwk"
                 files.append((fname, (newick + "\n").encode("utf-8")))
-                trees_included.append(fname)
+                tree_supports[fname] = None
 
         member_by_acc = {m["uniprot"]: m for m in family.get("members") or []}
         aligned_seqs = family.get("aligned_seqs") or []
@@ -2608,6 +2724,10 @@ class PhyloStore:
             ]
         files.append(("members.tsv", _tsv_bytes(mem_headers, mem_rows)))
 
+        branch_support_note = _branch_support_note(
+            tree_supports, "Newick trees for this family carry branch lengths only." if tree_supports else
+            "No region tree met the overlap threshold.",
+        )
         meta = _json_clean({
             "export_schema": "0p_atlas_family_export_v1",
             "mode": "deep_3d" if deep else "neighborhood_3d",
@@ -2620,14 +2740,10 @@ class PhyloStore:
             "superkingdom_counts": family.get("superkingdom_counts"),
             "n_human": family.get("n_human"),
             "dark_frac": family.get("dark_frac"),
-            "trees_included": trees_included,
-            "domain_trees": [
-                {k: v for k, v in t.items() if k != "newick"} for t in (family.get("domain_trees") or [])
-            ] if deep else None,
-            "has_branch_supports": False,
-            "branch_support_note": (
-                "On-the-fly BME structural distance trees carry branch lengths only (no bootstrap support values)."
-            ),
+            "trees_included": list(tree_supports),
+            "domain_trees": domain_trees if deep else None,
+            "has_branch_supports": any(support is not None for support in tree_supports.values()),
+            "branch_support_note": branch_support_note,
             "alignment_included": bool(alignment_files),
             "alignment_files": alignment_files,
             "retrieval": family.get("retrieval"),
@@ -2649,12 +2765,13 @@ class PhyloStore:
             f"Query: {family.get('query_uniprot')}  |  Members: {family.get('n_members')}  |  Columns: {tracks.get('msa_width')}",
             "",
             "Files included:",
-            *([f"  - {name} : Newick BME structural distance tree" for name in trees_included]
-              or ["  - (No single shared-region tree met the overlap threshold.)"]),
+            *[f"  - {name} : Newick structural distance tree" for name in tree_supports],
             *(["  - alignment.fasta : Query-projected structural MSA in FASTA format"] if alignment_files else []),
             "  - columns.tsv : Per-column 3D conservation (Cc), occupancy, sequence entropy (bits), and mean clipped pLDDT",
             "  - members.tsv : Member accessions, structural similarity metrics, taxonomy, length, and AlphaFold pLDDT",
-            "  - metadata.json : Retrieval diagnostics, region tree spans, and provenance",
+            "  - metadata.json : Retrieval diagnostics, region tree spans, branch supports, and provenance",
+            "",
+            f"  - {branch_support_note}",
             "",
             "Citation:",
             "  Boger, R. S. & Doudna, J. A. 0p-Atlas v1 (Zenodo, 2026) doi:10.5281/zenodo.25535517",

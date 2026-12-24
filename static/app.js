@@ -2758,7 +2758,10 @@ self.onmessage = async (e) => {
         : f.has_alignment_export
           ? 'Download ZIP: Newick trees, Stockholm & FASTA alignment, full-resolution column conservation & pLDDT, and member scores'
           : 'Download ZIP: Newick trees, consensus profile, full-resolution column conservation & pLDDT, and member scores';
-    if (!deep && !neighborhood && f.has_branch_supports) exportTitle += ' · SH-aLRT branch supports';
+    const supports = deep ? (f.domain_trees || []).map((region) => region.branch_supports)
+      : Object.values(f.branch_supports || {});
+    const supportMethods = [...new Set(supports.map((support) => support?.method).filter(Boolean))];
+    if (supportMethods.length) exportTitle += ` · ${supportMethods.join(', ')} branch supports`;
     main.innerHTML = `<header class="phylo-hero">
       <div class="phylo-hero-meta">
         <span class="phylo-badge mono">${deep ? 'Domain-level' : neighborhood ? 'Full-length homologs' : `Family #${esc(f.family_id)}`}</span>
@@ -3063,7 +3066,8 @@ self.onmessage = async (e) => {
       }
     };
     function drawTree(center = false) {
-      const supportMeta = !deep && !neighborhood ? f.branch_supports?.[source] : null;
+      const supportMeta = deep ? f.domain_trees?.find((region) => region.id === source)?.branch_supports
+        : f.branch_supports?.[source];
       let tree;
       try {
         if (!cache.has(source)) {
@@ -3117,12 +3121,11 @@ self.onmessage = async (e) => {
           branches.push(`M${n.x},${y0}V${y1}`, ...n.children.map((c) => `M${n.x},${c.y}H${c.x}`));
           if (n !== root && supportMeta && n.label !== '') {
             const raw = Number(n.label);
-            let pct = supportMeta.newick_scale === 'fraction' ? raw * 100 : raw;
-            if (Number.isFinite(raw) && pct >= 0 && pct <= 100.001) {
-              pct = clamp(pct, 0, 100);
-              const pctText = `${pct.toFixed(1)}%`;
+            const pct = supportMeta.newick_scale === 'fraction' ? raw * 100 : raw;
+            if (Number.isFinite(raw) && pct >= 0 && pct <= 100) {
+              const pctText = `${Number(pct.toFixed(2))}%`;
               const tier = pct >= 80 ? 'hi' : pct >= 50 ? 'mid' : 'lo';
-              const tip = `SH-aLRT ${pctText}` + (supportMeta.reps && supportMeta.block
+              const tip = `${supportMeta.method}: ${pctText}` + (supportMeta.reps && supportMeta.block
                 ? ` · ${fmt(supportMeta.reps)} ${supportMeta.circular ? 'circular ' : ''}block replicates · block length ${supportMeta.block}` : '');
               supports.push(`<circle cx="${n.x}" cy="${n.y}" r="2.8" class="phylo-support phylo-support-${tier}" role="img" aria-label="${esc(tip)}"><title>${esc(tip)}</title></circle>`);
             }
@@ -3181,10 +3184,10 @@ self.onmessage = async (e) => {
       } else scale.textContent = `${fmt(leaves.length)} tips · Branching order`;
       if (highlight && !leaves.some((n) => isHighlighted(n.member))) scale.append(' · Selected protein is outside this tree.');
       if (supportMeta) {
-        const detail = `${supportMeta.circular ? 'Circular block-resampled' : 'Block-resampled'} SH-aLRT` +
-          (supportMeta.reps && supportMeta.block ? ` (${fmt(supportMeta.reps)} reps, block ${supportMeta.block})` : '');
+        const detail = supportMeta.method + (supportMeta.reps && supportMeta.block
+          ? ` · ${fmt(supportMeta.reps)} ${supportMeta.circular ? 'circular ' : ''}block replicates · block length ${supportMeta.block}` : '');
         scale.insertAdjacentHTML('beforeend', `<span class="phylo-support-legend" title="${esc(detail)}">
-          <span>SH-aLRT:</span><span><i class="phylo-support-hi" aria-hidden="true"></i>≥80%</span><span><i class="phylo-support-mid" aria-hidden="true"></i>50–&lt;80%</span><span><i class="phylo-support-lo" aria-hidden="true"></i>&lt;50%</span></span>`);
+          <span>${esc(supportMeta.method)}:</span><span><i class="phylo-support-hi" aria-hidden="true"></i>≥80%</span><span><i class="phylo-support-mid" aria-hidden="true"></i>50–&lt;80%</span><span><i class="phylo-support-lo" aria-hidden="true"></i>&lt;50%</span></span>`);
       }
       if (selected) showActions(selected);
       matchLeaves();
