@@ -754,10 +754,22 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const h=q.hits[q.rank];
     openSuperpose(q.p.uniprot,h.uniprot);
   };
+  const pairTracks=createPairTracks({$,trace,selectRange(side,from,to) {
+    if (!q?.fit) return;
+    // The existing pin, region search and shared URLs use query coordinates.
+    const lo=Math.min(from,to), hi=Math.max(from,to);
+    const indices=side ? q.fit.b.slice(lo,hi+1).filter(i=>i>=0) : [lo,hi];
+    if (!indices.length) { trace(to,side,true); return; }
+    const first=indices[0], last=indices.at(-1);
+    q.interval=last>first ? [first,last] : null;
+    pairTracks.forgetScroll();
+    trace(from<to ? first : last,0,true);
+  }});
   function renderPair({j,a,b}) {
     const graph=q.mode==='graph', n=j.pairs.length;
     const pct=L=>(100*n/L).toFixed(1)+'%';
     drawTrack('track-a',a,label(q.p)); drawTrack('track-b',b,j.b.uniprot);
+    pairTracks.attach(q.fit);
     text('coverage-text',pct(j.a.L)+' of query · '+pct(j.b.L)+' of hit' +
       (q.projected?' · '+(100*j.seq_identity).toFixed(1)+'% identity':''));
     text('pair-count',fmt(n)+' pairs'); text('fit-name',q.domain?'All aligned pairs':q.projected?'Alignment fit':graph?'Stored 0p alignment':'Full-chain fit');
@@ -948,6 +960,9 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const {j,a,d}=q.fit;
     const [i,k]=q.preview || [q.pin??-1,q.pin==null?q.targetOnly:a[q.pin]];
     const missing=i<0 && k<0, x=aa(j.a.seq,i), y=aa(j.b.seq,k);
+    const range=q.interval;
+    pairTracks.select(range && {id:range.join('-'),side:0,first:range[0],last:range[1]});
+    pairTracks.mark(i,k,null,!!q.preview);
     marker('track-a',i,a.length,j.a.seq); marker('track-b',k,j.b.L,j.b.seq);
     text('a-val',missing?fmt(j.a.L):x); text('b-val',missing?fmt(j.b.L):y);
     text('pin-state',q.preview?'Preview':missing?'':'Pinned');
@@ -972,6 +987,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       q.pin=i<0?null:i; q.targetOnly=i<0?j:-1; q.preview=null;
       if (q.interval && (i<q.interval[0] || i>q.interval[1])) q.interval=null;
       updateSteps(); focusWindow();
+      pairTracks.reveal(side,pos);
       $('query-site').value=i<0?'':i+1; writeRoute();
     } else q.preview=[i,j];
     renderSite();

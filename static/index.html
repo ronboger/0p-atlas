@@ -426,8 +426,23 @@ html, body { overflow: auto; height: auto; }
     <div class="loading" id="pair-loading" role="status"></div>
     <div id="pair-evidence" hidden>
       <div class="track-row ref"><b id="query-name"></b><div class="res-track" id="track-a"></div><span id="a-val"></span></div>
+      <div class="track-row band-row">
+        <svg id="pair-bands" viewBox="0 0 10000 1000" preserveAspectRatio="none" role="img"></svg>
+      </div>
       <div class="track-row hit"><b id="target-name"></b><div class="res-track" id="track-b"></div><span id="b-val"></span></div>
-      <p id="coverage-text"></p>
+      <div class="sequence-caption">
+        <span id="coverage-text"></span>
+        <button type="button" class="link" id="sequence-toggle" aria-expanded="false" aria-controls="sequences">Show sequences</button>
+      </div>
+      <div id="sequences" hidden>
+        <div class="sequence-rows">
+          <div id="sequence-names"><b id="seq-name-a"></b><b id="seq-name-b"></b></div>
+          <div id="sequence-scroll" tabindex="0" role="region" aria-label="Aligned sequences. Scroll horizontally or use the arrow keys.">
+            <div id="sequence-strip"></div>
+          </div>
+        </div>
+        <div id="sequence-key">Bold letters match · Bright links are under 5 Å<span id="seq-gap-key"> · ? unresolved</span></div>
+      </div>
       <div class="pair-focus"><div><small id="pin-state"></small><strong id="pair-site"></strong></div><button id="clear-pin">Clear pin</button></div>
       <form class="site-jump" id="jump-site">
         <label for="query-site">Query residue</label><input type="number" id="query-site" min="1" step="1" autocomplete="off" required>
@@ -547,6 +562,7 @@ html, body { overflow: auto; height: auto; }
 <div id="tooltip" class="glass mono hidden"></div>
 <script src="/static/ribbon.js"></script>
 <script src="/static/alignment.js"></script>
+<script src="/static/correspondence.js"></script>
 <script src="/static/inspector.js"></script>
 <script src="/static/app.js"></script>
 </body>
