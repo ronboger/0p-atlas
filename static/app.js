@@ -1548,6 +1548,10 @@ self.onmessage = async (e) => {
     const bridgeRole = p.bridge_p === 0 ? 'Fold specialist' : 'Inter-galaxy';
     const nTm05 = p.n_tm_ge_05 ?? (nb.length && nb.every(n => n.tm_q != null)
       ? nb.filter(n => n.tm_q >= 0.5).length : null);
+    const limitedBrowse = p.deep_browse_available === false;
+    const sameFoldText = nTm05 == null ? '' : limitedBrowse
+      ? `${fmt(nTm05)} same-fold in top ${fmt(nb.length)} (TM ≥ 0.5)`
+      : `${fmt(nTm05)} same-fold matches (TM ≥ 0.5)`;
     const quality = p.plddt >= 90 ? 'Very high' : p.plddt >= 70 ? 'Confident' : p.plddt >= 50 ? 'Low' : 'Very low';
     const confidence = p.plddt == null ? '—'
       : `${p.plddt.toFixed(1)} <span class="quality">${quality}</span>`;
@@ -1576,8 +1580,9 @@ self.onmessage = async (e) => {
       <div class="neighbor-header">
         <h3 class="neighbor-heading" id="nb-heading">Top ${fmt(nb.length)} closest structures</h3>
         <div class="neighbor-sub">
-          <span ${nTm05 == null ? 'hidden' : ''} class="tm-badge${nTm05 > 0 ? ' hi' : ''}" title="Matches whose 3D shapes meet the same-fold threshold">${fmt(nTm05)} same-fold matches (TM ≥ 0.5)</span>
+          <span ${nTm05 == null ? 'hidden' : ''} class="tm-badge${nTm05 > 0 ? ' hi' : ''}" title="Matches whose 3D shapes meet the same-fold threshold">${sameFoldText}</span>
           <span class="muted">Ranked across all ${universe} proteins</span>
+          ${limitedBrowse ? `<span class="muted">· top ${fmt(nb.length)} only on this server</span>` : ''}
           <span class="muted">· dashed arc = one-way</span>
         </div>
       </div>

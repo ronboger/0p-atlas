@@ -36,7 +36,17 @@ for name in coords_6f32.bin spectral_cluster16.u8 deg_snorm8.u32 u32_full2m_wnor
   printf '%s\n' "$name" >> "$tmp/lists/atlas"
 done
 shopt -s nullglob
-for f in "$root"/atlas_data/top32_*.u32 "$root"/atlas_data/top32_*.f32 "$root"/atlas_data/top32_*.u16 "$root"/atlas_data/incoming_domain.*; do printf '%s\n' "${f##*/}" >> "$tmp/lists/atlas"; done
+for f in "$root"/atlas_data/top32_*.u32 "$root"/atlas_data/top32_*.f32 "$root"/atlas_data/top32_*.u16 \
+  "$root"/atlas_data/incoming_domain.*; do
+  printf '%s\n' "${f##*/}" >> "$tmp/lists/atlas"
+done
+missing_neighbor_browse=0
+if [[ -f $root/atlas_data/neighbor_browse.bin ]]; then
+  printf '%s\n' neighbor_browse.bin >> "$tmp/lists/atlas"
+else
+  missing_neighbor_browse=1
+  echo "Warning: optional neighbor_browse.bin missing in $root/atlas_data; VPS will only serve top-32 hits" >&2
+fi
 prefix=afdb_cluster_2m_0p_careflect
 extensions=(meta plddt_stats.f32 ca conf_u8 aa)
 [[ $mode == full ]] && extensions+=(feat_u8 rscale_f32)
@@ -95,4 +105,11 @@ fi
 sync_group "$tmp/sqlite" atlas_data
 sync_group "$tmp/meta" meta
 sync_group "$tmp/taxdump" taxdump
+if ((missing_neighbor_browse)); then
+  mkdir "$tmp/empty_neighbor_browse"
+  sync_group "$tmp/empty_neighbor_browse" atlas_data --delete \
+    --include='/neighbor_browse.bin' --include='/neighbor_browse.json' \
+    --include='/neighbor_browse.offsets.u64' --include='/neighbor_browse.summary.bin' \
+    --include='/neighbor_browse.edges.bin' --exclude='*'
+fi
 echo "Destination: $target (mode: $mode; dry-run: $dry). Total source file bytes: $total_bytes (see per-group totals above)."

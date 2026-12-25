@@ -623,7 +623,6 @@ class UsageStatsMiddleware:
                 self.stats.record_page_view(headers.get("referer"))
 
 K_TOP = 32
-MAX_NEIGHBORS_BROWSE = 100
 GRID = 256
 ROLES_GRID = 64
 COORD_LIM = 1.25          # all projections live in [-1.25, 1.25]
@@ -661,6 +660,18 @@ ICONIC_PROTEINS = {
 
 def log(msg: str) -> None:
     print(f"[atlas {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _max_neighbors_browse() -> int:
+    value = os.environ.get("ATLAS_MAX_NEIGHBORS_BROWSE", "100")
+    try:
+        return max(K_TOP, int(value))
+    except ValueError:
+        log(f"Warning: invalid ATLAS_MAX_NEIGHBORS_BROWSE={value!r}; using 100")
+        return 100
+
+
+MAX_NEIGHBORS_BROWSE = _max_neighbors_browse()
 
 
 def file_ready(path: Path, nbytes: int) -> bool:
@@ -2281,6 +2292,7 @@ META_IDX: MetaIndex | None = None
 STATE: State | None = None
 CA: "CaStore | None" = None
 SHARD3D: "Shard3DStore | None" = None
+NEIGHBOR_BROWSE: "CompactNeighborBrowseStore | None" = None
 INCOMING_DOMAIN: "IncomingDomainStore | None" = None
 PHYLO: PhyloStore | None = None
 _state_lock = threading.Lock()
@@ -2488,6 +2500,110 @@ class Shard3DStore:
             })
         return out, cnt
 
+
+class CompactNeighborBrowseStore:
+    """Full per-protein summaries and capped neighbor rows for random-access browsing."""
+
+    _header = struct.Struct("<8sQQQQQQQ")
+    _summary_record = struct.Struct("<II64H")
+    _edge_record = struct.Struct("<IfHHHH")
+    _metric_scale = 10000
+    _profile_scale = 1000
+
+    def __init__(self, atlas_dir: Path, expected_n: int | None = None):
+        fd = os.open(atlas_dir / "neighbor_browse.bin", os.O_RDONLY)
+        self._fd: int | None = fd
+        try:
+            header = os.pread(fd, self._header.size, 0)
+            if len(header) != self._header.size:
+                raise ValueError("truncated compact neighbor browse header")
+            (magic, self.n_proteins, self.max_k, self.total_edges, self.stored_edges,
+             offsets_off, self._summary_off, self._edges_off) = self._header.unpack(header)
+            if magic != b"0PNB01\0\0":
+                raise ValueError("invalid compact neighbor browse magic")
+            if expected_n is not None and self.n_proteins != expected_n:
+                raise ValueError("compact neighbor browse protein count does not match atlas")
+            if self.stored_edges > self.total_edges:
+                raise ValueError("compact neighbor browse stored edge count exceeds total edge count")
+
+            offset_count = self.n_proteins + 1
+            offsets_bytes = offset_count * 8
+            if (offsets_off != self._header.size or self._summary_off != offsets_off + offsets_bytes
+                    or self._edges_off != self._summary_off + self.n_proteins * self._summary_record.size):
+                raise ValueError("invalid compact neighbor browse section offsets")
+            file_size = self._edges_off + self.stored_edges * self._edge_record.size
+            if os.fstat(fd).st_size != file_size:
+                raise ValueError("incorrect file size for neighbor_browse.bin")
+
+            offsets = os.pread(fd, offsets_bytes, offsets_off)
+            if len(offsets) != offsets_bytes:
+                raise ValueError("truncated compact neighbor browse offsets")
+            self.offsets = np.frombuffer(offsets, dtype="<u8")
+            if (self.offsets[0] != 0 or int(self.offsets[-1]) != self.stored_edges
+                    or np.any(self.offsets[1:] < self.offsets[:-1])):
+                raise ValueError("invalid compact neighbor browse offsets")
+            if self.n_proteins and int(np.diff(self.offsets).max()) > self.max_k:
+                raise ValueError("compact neighbor browse query edge count exceeds max_k")
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def _read(self, size: int, offset: int) -> bytes:
+        fd = self._fd
+        if fd is None:
+            raise OSError("compact neighbor browse store is closed")
+        raw = os.pread(fd, size, offset)
+        if len(raw) != size:
+            raise OSError(f"short read of neighbor_browse.bin at byte {offset}")
+        return raw
+
+    def _read_summary(self, dom_id: int) -> bytes:
+        if not 0 <= dom_id < self.n_proteins:
+            raise IndexError(dom_id)
+        size = self._summary_record.size
+        return self._read(size, self._summary_off + dom_id * size)
+
+    def summary(self, dom_id: int) -> tuple[int, int, list[float]]:
+        cnt, n_tm05, *profile = self._summary_record.unpack(self._read_summary(dom_id))
+        if cnt == 0:
+            return 0, 0, []
+        return cnt, n_tm05, [round(value / self._profile_scale, 3) for value in profile[:cnt]]
+
+    def slice_neighbors(self, dom_id: int, offset: int, limit: int, base: Base, s: "State") -> tuple[list[dict], int]:
+        cnt, = struct.unpack_from("<I", self._read_summary(dom_id))
+        start, end = map(int, self.offsets[dom_id:dom_id + 2])
+        stored_count = end - start
+        first = max(0, min(offset, stored_count))
+        page_count = max(0, min(limit, stored_count - first))
+        if page_count == 0:
+            return [], cnt
+        size = self._edge_record.size
+        raw = self._read(page_count * size, self._edges_off + (start + first) * size)
+        lq = float(base.L[dom_id])
+        out = []
+        for idx, (tid, sc, tm_q, tm_t, ld_q, k_aln) in enumerate(self._edge_record.iter_unpack(raw)):
+            if not 0 <= tid < len(base.L):
+                continue
+            if not math.isfinite(sc):
+                sc = 0.0
+            lt = float(base.L[tid])
+            out.append({
+                "rank": first + idx + 1, "dom_id": tid, "score": sc,
+                "s_norm": round(sc / (max(lq * lt, 1.0) ** 0.5), 3),
+                "tm_q": round(tm_q / self._metric_scale, 3),
+                "tm_t": round(tm_t / self._metric_scale, 3),
+                "lrlddt_q": round(ld_q / self._metric_scale, 3),
+                "k_aln": k_aln,
+                "reciprocal": bool(s.top_t is not None and dom_id in s.top_t[tid]),
+            })
+        return out, cnt
+
+
 def _open_shard3d_store() -> None:
     global SHARD3D
     if SHARD3D_IDX.exists() and (SHARDS_3D / "shard_00.tm.f32").exists():
@@ -2497,6 +2613,30 @@ def _open_shard3d_store() -> None:
         except Exception as e:
             log(f"shard3d store unavailable: {e!r}")
             SHARD3D = None
+
+
+def _open_neighbor_browse_store() -> None:
+    global NEIGHBOR_BROWSE
+    if NEIGHBOR_BROWSE is not None:
+        NEIGHBOR_BROWSE.close()
+        NEIGHBOR_BROWSE = None
+    try:
+        if (ATLAS / "neighbor_browse.bin").exists():
+            NEIGHBOR_BROWSE = CompactNeighborBrowseStore(ATLAS, BASE.N)
+            log(f"compact neighbor browse store: up to {NEIGHBOR_BROWSE.max_k:,} hits per protein, "
+                f"{NEIGHBOR_BROWSE.stored_edges:,} stored alignments of {NEIGHBOR_BROWSE.total_edges:,} total")
+    except (OSError, ValueError) as e:
+        log(f"compact neighbor browse store unavailable: {e!r}")
+    if _browse_store() is None:
+        log(f"deep neighbor browsing (>{K_TOP} hits) is unavailable; only top-{K_TOP} tables are loaded")
+
+
+def _browse_store() -> Shard3DStore | CompactNeighborBrowseStore | None:
+    return SHARD3D if SHARD3D is not None else NEIGHBOR_BROWSE
+
+
+def _browse_cap(store: Shard3DStore | CompactNeighborBrowseStore | None) -> int:
+    return min(MAX_NEIGHBORS_BROWSE, int(getattr(store, "max_k", MAX_NEIGHBORS_BROWSE)))
 
 
 def _open_incoming_domain_store() -> None:
@@ -2524,6 +2664,7 @@ def _startup() -> None:
             log(f"protein metadata unavailable: {e!r}")
     _open_ca_store()
     _open_shard3d_store()
+    _open_neighbor_browse_store()
     _open_incoming_domain_store()
     PHYLO = None
     if PhyloStore is not None:
@@ -2734,8 +2875,11 @@ def protein(query: str, background_tasks: BackgroundTasks):
         "has_pdb": (PDB_DIR / f"{acc}.pdb").exists(),
         "phylo": phylo_summary,
     })
-    if SHARD3D is not None:
-        tot3d, n_tm05, tm_prof = SHARD3D.summary(i)
+    browse = _browse_store()
+    cap = _browse_cap(browse)
+    deep_browse_available = browse is not None and cap > 0
+    if deep_browse_available:
+        tot3d, n_tm05, tm_prof = browse.summary(i)
         out["total_3d_alignments"] = tot3d
         out["n_tm_ge_05"] = n_tm05
         out["tm_profile"] = tm_prof
@@ -2743,8 +2887,9 @@ def protein(query: str, background_tasks: BackgroundTasks):
         out["total_3d_alignments"] = len(nb)
         out["n_tm_ge_05"] = sum(1 for d in nb if (d.get("tm_q") or 0) >= 0.5)
         out["tm_profile"] = [round(float(d["tm_q"]), 3) for d in nb if d.get("tm_q") is not None]
-    out["browse_cap"] = MAX_NEIGHBORS_BROWSE
-    out["has_more"] = SHARD3D is not None and len(nb) < min(out["total_3d_alignments"], MAX_NEIGHBORS_BROWSE)
+    out["deep_browse_available"] = deep_browse_available
+    out["browse_cap"] = cap
+    out["has_more"] = deep_browse_available and len(nb) < min(out["total_3d_alignments"], cap)
     if CA is not None:
         background_tasks.add_task(_queue_ca_warm, CA, ids)
     out["ms"] = round((time.perf_counter() - t0) * 1000, 2)
@@ -2900,14 +3045,21 @@ async def phylo_deep(request: Request, query: str, limit: int = 24):
 def protein_neighbors(query: str, offset: int = Query(32, ge=0), limit: int = Query(100, ge=1, le=500)):
     s = state()
     i = BASE.resolve(query)
-    offset = min(offset, MAX_NEIGHBORS_BROWSE)
-    limit = min(limit, MAX_NEIGHBORS_BROWSE - offset)
-    nb, total = ([], 0) if SHARD3D is None else SHARD3D.slice_neighbors(i, offset, limit, BASE, s)
+    browse = _browse_store()
+    cap = _browse_cap(browse)
+    deep_browse_available = browse is not None and cap > 0
+    offset = min(offset, cap)
+    limit = min(limit, cap - offset)
+    nb, total = browse.slice_neighbors(i, offset, limit, BASE, s) if deep_browse_available else ([], 0)
     cached = s.cached_meta([d["dom_id"] for d in nb])
     for d in nb:
         d.update(s.brief(d["dom_id"], cached.get(d["dom_id"], {})))
-    return {"neighbors": nb, "offset": offset, "limit": limit, "total": total, "browse_cap": MAX_NEIGHBORS_BROWSE,
-            "has_more": (offset + len(nb)) < min(total, MAX_NEIGHBORS_BROWSE)}
+    # Invalid targets can be skipped within the requested range of ranks.
+    browsable_count = min(total, cap)
+    consumed = min(limit, max(0, browsable_count - offset)) if browse is not None else 0
+    has_more = browse is not None and offset + consumed < browsable_count
+    return {"neighbors": nb, "offset": offset, "limit": limit, "total": total, "browse_cap": cap,
+            "has_more": has_more, "deep_browse_available": deep_browse_available}
 
 
 @app.get("/api/protein/{query}/ego_graph")
@@ -3208,10 +3360,15 @@ def phylo_counts(store: PhyloStore) -> dict:
 @app.get("/api/stats")
 def stats(request: Request, compact: bool = False):
     s = state()
+    shard_browse = SHARD3D
+    browse = shard_browse if shard_browse is not None else NEIGHBOR_BROWSE
+    browse_source = "shard3d" if shard_browse is not None else "neighbor_browse" if browse is not None else None
+    browse_total = getattr(browse, "total_edges", None)
+    stats_data = partial(_stats_data, s, compact=compact, browse_source=browse_source, browse_total=browse_total)
     if not compact:
-        return _stats_data(s, compact=False)
+        return stats_data()
     key = ("stats", s.version, s.sigs.get("continents"), s.plddt is not None,
-           PHYLO is not None, SHARD3D is not None, INCOMING_DOMAIN is not None)
+           PHYLO is not None, browse_source, id(browse), browse_total, INCOMING_DOMAIN is not None)
     headers = {}
     if s.plddt is None:
         headers["Cache-Control"] = "no-cache"
@@ -3221,12 +3378,12 @@ def stats(request: Request, compact: bool = False):
         except OSError:
             progress_version = None
         key += (progress_version,)
-    response = _json_cached_response(request, *_json_cache.get_or_build(key, lambda: _stats_data(s, compact=True)))
+    response = _json_cached_response(request, *_json_cache.get_or_build(key, stats_data))
     response.headers.update(headers)
     return response
 
 
-def _stats_data(s: State, compact: bool) -> dict:
+def _stats_data(s: State, compact: bool, browse_source: str | None, browse_total: int | None) -> dict:
     clusters = s.clusters
     phylo_stats = None if PHYLO is None else phylo_counts(PHYLO)
     if compact:
@@ -3238,7 +3395,8 @@ def _stats_data(s: State, compact: bool) -> dict:
         "n_proteins": BASE.N, "version": s.version,
         "total_pairs_screened": int(BASE.N) * int(BASE.N),
         "total_local_alignments": int(BASE.N) * 100_000,
-        "total_3d_alignments": None if SHARD3D is None else SHARD3D.total_edges,
+        "total_3d_alignments": browse_total,
+        "deep_browse_source": browse_source,
         "roles_available": s.roles_p is not None, "roles_sig": s.roles_sig,
         "continent_network_available": s.continent_net is not None,
         "phylo_available": PHYLO is not None, "phylo_stats": phylo_stats,

@@ -184,7 +184,8 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 .dist-fill { fill:var(--query); fill-opacity:.16; }
 .dist-line { fill:none; stroke:var(--query); stroke-width:1.6; vector-effect:non-scaling-stroke; }
 .dist-axis { display:flex; justify-content:space-between; margin-top:4px; font-size:11px; color:var(--muted); }
-#hit-more-wrap { padding-top:12px; border-top:1px solid var(--edge); margin-top:6px; }
+.dist-note { margin-top:7px; color:var(--muted); font-size:12px; line-height:1.45; }
+#hit-more-wrap { flex:none; padding-top:12px; border-top:1px solid var(--edge); margin-top:10px; }
 #load-more-hits { width:100%; min-height:38px; border-radius:8px; border:1px solid var(--edge); background:var(--shade);
   color:var(--accent); font-size:13.5px; font-weight:550; padding:7px 12px; }
 #load-more-hits:hover:not(:disabled) { background:var(--bright); border-color:var(--muted); }
@@ -208,11 +209,19 @@ body:not(.drawer-closed) #map-intro, body:not(.drawer-closed) #map-info, .phylo-
 .hit-row .hit-sub em::before { content:"· "; }
 .hit-row .hit-sub em:empty { display:none; }
 .hit-row small { display:block; color:var(--accent); font-size:13px; }
-#hit-picker { width:min(540px,94vw); max-height:90dvh; padding:21px; background:var(--plate); border:1px solid var(--edge); border-radius:15px; overflow:auto; box-shadow:var(--ui-shadow); }
+#hit-picker { width:min(540px,94vw); max-height:90dvh; padding:21px; background:var(--plate); border:1px solid var(--edge); border-radius:15px; box-shadow:var(--ui-shadow); }
+#hit-picker[open] { display:flex; flex-direction:column; overflow-y:auto; overflow-x:hidden; }
 #hit-picker::backdrop { background:#04070c9c; backdrop-filter:blur(5px); }
 #close-hits { height:38px; width:38px; font-size:23px; line-height:1; border-radius:7px; }
 #filter-hits { width:100%; border:1px solid var(--edge); border-radius:7px; background:var(--input); padding:9px 12px; margin:14px 0; font-size:15px; }
-#hit-list { height:clamp(140px,55dvh,550px); overflow:auto; overscroll-behavior:contain; }
+#hit-list { flex:1 1 auto; min-height:140px; height:auto; max-height:550px; overflow:auto; overscroll-behavior:contain; }
+@media (max-height:520px) {
+  #hit-picker { padding-block:14px; }
+  #hit-distribution { margin-top:6px; padding:8px 10px 6px; }
+  #filter-hits { margin-block:8px; }
+  #hit-list { min-height:72px; }
+  #hit-more-wrap { margin-top:6px; padding-top:8px; }
+}
 @media (max-height:760px) and (min-width:760px) {
   #protein-card .hits-title { margin-top:9px; }
   .hit-row { min-height:50px; padding-block:6px; }

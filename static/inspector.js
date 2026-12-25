@@ -51,7 +51,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   }
   $('open-record').onclick=()=>record(true);
   $('record-back').onclick=()=>{record(false);$('open-record').focus({preventScroll:true});};
-  function metadata(p) {
+  function metadata(p, refreshHitList = true) {
     if (q?.p!==p) return;
     const title=p.title || 'Uncharacterized protein';
     text('protein-name',label(p)==='SpCas9'?'SpCas9':title);
@@ -67,7 +67,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     renderHitsSummary();
     $('inspect-pairs').disabled=!q.hits.length;
     $('inspect-family').disabled=S.stats?.phylo_available===false;
-    if (picker.open && !$('hit-list').contains(document.activeElement)) displayHits();
+    if (refreshHitList && picker.open && !$('hit-list').contains(document.activeElement)) displayHits();
     if (S.inspectionPage==='pair') {
       const list=collection(q);
       hitTitle(list.hits[list.rank]);
@@ -96,37 +96,60 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const prof = q.p.tm_profile;
     const n05 = q.p.n_tm_ge_05;
     const total = Math.max(q.hits.length, q.totalHits || 0);
-    if ((!prof || prof.length < 4) && n05 == null && total <= q.hits.length) { el.hidden = true; return; }
+    const limited = q.p.deep_browse_available === false;
+    if (!limited && (!prof || prof.length < 4) && n05 == null && total <= q.hits.length) { el.hidden = true; return; }
     const left = n05 != null
-      ? `${fmt(n05)} same-fold (TM ≥ 0.5)` + (total > q.hits.length ? ` · ${fmt(total)} total` : '')
-      : `${fmt(total)} 3D alignments`;
+      ? limited
+        ? `${fmt(n05)} same-fold in top ${fmt(q.hits.length)} (TM ≥ 0.5)`
+        : `${fmt(n05)} same-fold (TM ≥ 0.5)` + (total > q.hits.length ? ` · ${fmt(total)} total` : '')
+      : limited ? `Top ${fmt(q.hits.length)} hits` : `${fmt(total)} 3D alignments`;
     const mini = prof && prof.length >= 4 ? sparkSvg(prof, 76, 16, null) : '';
     el.innerHTML = `<span>${esc(left)}</span>${mini}`;
-    el.title = '3D similarity distribution across all ranked hits · click to browse all matches';
+    el.title = limited
+      ? '3D similarity distribution across the loaded top hits · click to browse matches'
+      : '3D similarity distribution across all ranked hits · click to browse all matches';
     el.hidden = false;
+  }
+  function syncHitFilterPlaceholder() {
+    const input = $('filter-hits');
+    if (!q) { input.placeholder = 'Find a protein or organism…'; return; }
+    const total = Math.max(q.hits.length, q.totalHits || 0);
+    const cap = Math.min(total, q.browseCap ?? total);
+    input.placeholder = !q.projected && q.hasMore && q.hits.length < cap
+      ? 'Filter loaded matches (or load more below)…'
+      : 'Find a protein or organism…';
   }
   function renderHitDistribution() {
     const box = $('hit-distribution');
+    syncHitFilterPlaceholder();
     if (!q || q.projected) { box.hidden = true; $('hit-more-wrap').hidden = true; return; }
     const prof = q.p.tm_profile;
     const total = Math.max(q.hits.length, q.totalHits || 0);
     const n05 = q.p.n_tm_ge_05;
-    if ((!prof || prof.length < 4) && total <= q.hits.length && n05 == null) {
+    const limited = q.p.deep_browse_available === false;
+    if (!limited && (!prof || prof.length < 4) && total <= q.hits.length && n05 == null) {
       box.hidden = true;
     } else {
-      const shownText = total > q.hits.length
-        ? `Showing ${fmt(q.hits.length)} of ${fmt(total)} ranked hits`
-        : `${fmt(q.hits.length)} ranked hits`;
-      const sameText = n05 != null ? `<span class="dist-same">${fmt(n05)} same-fold (TM ≥ 0.5)</span>` : '';
+      const shownText = limited
+        ? `Top ${fmt(q.hits.length)} hits`
+        : total > q.hits.length
+          ? `Showing ${fmt(q.hits.length)} of ${fmt(total)} ranked hits`
+          : `${fmt(q.hits.length)} ranked hits`;
+      const sameText = n05 != null
+        ? `<span class="dist-same">${fmt(n05)} same-fold${limited ? ` in top ${fmt(q.hits.length)}` : ''} (TM ≥ 0.5)</span>`
+        : '';
       const cutFrac = total > q.hits.length ? q.hits.length / total : null;
       const svg = prof && prof.length >= 4
         ? sparkSvg(prof, 480, 36, cutFrac)
           + `<div class="dist-axis mono"><span>#1 · TM ${prof[0].toFixed(2)}</span><span>TM 0.5 threshold</span><span>#${fmt(total)} · TM ${prof[prof.length - 1].toFixed(2)}</span></div>`
         : '';
-      box.innerHTML = `<div class="dist-head"><strong>${esc(shownText)}</strong>${sameText}</div>${svg}`;
+      const note = limited
+        ? `<div class="dist-note">Full match index is not loaded on this server — showing top ${fmt(q.hits.length)} only.</div>`
+        : '';
+      box.innerHTML = `<div class="dist-head"><strong>${esc(shownText)}</strong>${sameText}</div>${svg}${note}`;
       box.hidden = false;
     }
-    const cap = Math.min(total, q.browseCap || total);
+    const cap = Math.min(total, q.browseCap ?? total);
     const wrap = $('hit-more-wrap'), btn = $('load-more-hits');
     if (q.hasMore && q.hits.length < cap) {
       const rem = cap - q.hits.length;
@@ -134,7 +157,9 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       btn.disabled = !!q.loadingMore;
       btn.textContent = q.loadingMore
         ? 'Loading more structures…'
-        : `Load ${fmt(step)} more (${fmt(q.hits.length)} of ${fmt(cap)} loaded)`;
+        : q.loadMoreError
+          ? "Couldn't load more — try again"
+          : `Load ${fmt(step)} more (${fmt(q.hits.length)} of ${fmt(cap)} loaded)`;
       wrap.hidden = false;
     } else {
       wrap.hidden = true;
@@ -143,6 +168,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
   async function loadMoreHits(ctx = q) {
     if (!ctx || ctx.loadingMore || !ctx.hasMore) return false;
     ctx.loadingMore = true;
+    ctx.loadMoreError = false;
     renderHitDistribution();
     try {
       const url = `/api/protein/${encodeURIComponent(ctx.p.uniprot)}/neighbors?offset=${ctx.hits.length}&limit=100`;
@@ -152,19 +178,30 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
       const added = (j.neighbors || []).filter(h => !seen.has(h.uniprot));
       ctx.hits.push(...added);
       ctx.hasMore = !!j.has_more && added.length > 0;
-      if (Number.isFinite(j.total)) ctx.totalHits = j.total;
+      if (!added.length && j.deep_browse_available === false) {
+        ctx.p.deep_browse_available = false;
+        ctx.totalHits = ctx.p.total_3d_alignments = ctx.hits.length;
+        ctx.p.n_tm_ge_05 = ctx.hits.filter(h => (h.tm_q ?? 0) >= 0.5).length;
+        ctx.p.tm_profile = ctx.hits.map(h => h.tm_q).filter(v => v != null);
+      } else if (Number.isFinite(j.total)) {
+        ctx.totalHits = j.total;
+      }
       if (Number.isFinite(j.browse_cap)) ctx.browseCap = j.browse_cap;
       ctx.loadingMore = false;
-      metadata(ctx.p);
-      renderHitDistribution();
+      metadata(ctx.p, false);
       if (picker.open && !ctx.projected) {
-        const prevScroll = $('hit-list').scrollTop;
+        const list = $('hit-list');
+        const prevScroll = list.scrollTop;
+        const focused = list.contains(document.activeElement) ? document.activeElement.dataset.uniprot : undefined;
         refreshPartnerFilter();
-        if (!$('hit-list').contains(document.activeElement)) {
-          displayHits();
-          $('hit-list').scrollTop = prevScroll;
+        displayHits();
+        list.scrollTop = prevScroll;
+        if (focused !== undefined) {
+          const row = list.querySelector(`[data-uniprot="${CSS.escape(focused)}"]`);
+          row?.focus({ preventScroll: true });
         }
       }
+      renderHitDistribution();
       // Hydrate missing descriptions for newly loaded hits in the background.
       const missing = added.filter(h => !h.title || !h.organism);
       if (missing.length) {
@@ -189,6 +226,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     } catch {
       if (q === ctx) {
         ctx.loadingMore = false;
+        ctx.loadMoreError = true;
         renderHitDistribution();
       }
       return false;
@@ -309,7 +347,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     q?.request.abort(); scene?.query(null);
     const hits = (p.neighbors||[]).slice();
     const ctx=q={p, hits, totalHits:p.total_3d_alignments||hits.length,
-      browseCap:p.browse_cap||500, hasMore:!!p.has_more, loadingMore:false,
+      browseCap:p.browse_cap??500, hasMore:!!p.has_more, loadingMore:false, loadMoreError:false,
       rank:0, pin:null, targetOnly:-1, mode:'full',
       showA:true, showB:true, request:new AbortController(), fits:new Map(), maps:new Map(),
       distances:new Map(),
@@ -366,6 +404,7 @@ function createAtlasInspector({ $, S, api, fmt, parseNewick, leadWithQuery, show
     const sk=skMeta(h);
     const el=document.createElement('button');
     el.className='hit-row';
+    el.dataset.uniprot=h.uniprot;
     el.innerHTML='<span class="hit-rank mono"></span><span class="hit-info"><span class="hit-name"></span><span class="hit-sub"><b class="mono"></b><em></em></span></span><small>Compare →</small>';
     el.firstChild.textContent=h.rank;
     const nameEl=el.querySelector('.hit-name');
