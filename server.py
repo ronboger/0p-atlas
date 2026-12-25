@@ -3118,7 +3118,9 @@ def _is_nondegenerate_3d(pts: np.ndarray) -> bool:
     return len(s) >= 2 and float(s[1]) > 1e-6
 
 
-def _compute_superpose_fixed(u1: str, u2: str, target_index: list[int], target_length: int) -> dict:
+def _compute_superpose_fixed(
+    u1: str, u2: str, target_index: list[int], target_length: int, fit_indices: list[int] | None = None
+) -> dict:
     t0 = time.time()
     p1, p2 = load_chain(u1), load_chain(u2)
     X, Y = p1["ca"], p2["ca"]
@@ -3129,17 +3131,29 @@ def _compute_superpose_fixed(u1: str, u2: str, target_index: list[int], target_l
     pairs = np.array([(i, j) for i, j in enumerate(target_index) if j >= 0], dtype=np.int64)
     if len(pairs) < 3 or np.any(np.diff(pairs[:, 1]) <= 0):
         raise HTTPException(422, "Expected at least three ordered residue pairs")
-    A, B = X[pairs[:, 0]], Y[pairs[:, 1]]
+    # Only the transform uses the subset. Report distances over the original path.
+    used = pairs if fit_indices is None else pairs[fit_indices]
+    A, B = X[used[:, 0]], Y[used[:, 1]]
     if not (_is_nondegenerate_3d(A) and _is_nondegenerate_3d(B)):
         raise HTTPException(422, "Degenerate coordinates for 3D superposition")
     length = min(len(X), len(Y))
     tm, R, t = tm_superpose(A, B, d0_of(length), length)
-    return _superposition_result(p1, p2, pairs, tm, R, t, t0, "TM-style fit on fixed residue pairs")
+    if fit_indices is None:
+        return _superposition_result(p1, p2, pairs, tm, R, t, t0, "TM-style fit on fixed residue pairs")
+    result = _superposition_result(p1, p2, pairs, tm, R, t, t0, "TM-style fit on selected fixed pairs")
+    # tm is the subset objective. All three reported scores should describe the full path.
+    result["tm_score_norm_min"] = result["tm_score_norm_a" if len(X) <= len(Y) else "tm_score_norm_b"]
+    result["fit_indices"] = fit_indices
+    return result
 
 
 @app.post("/api/superpose/{u1}/{u2}")
 async def superpose_fixed(request: Request, u1: str, u2: str):
-    """Fit an existing alignment without running DP again. Only indices cross the wire."""
+    """Fit an existing alignment without running DP again.
+
+    Optional fit_indices select at least eight zero-based positions in the
+    ordered list of aligned pairs, excluding gaps on either chain.
+    """
     cl = request.headers.get("content-length")
     if cl is not None:
         try:
@@ -3169,15 +3183,25 @@ async def superpose_fixed(request: Request, u1: str, u2: str):
         or type(target_length) is not int
     ):
         raise HTTPException(422, "Invalid alignment payload")
+    fit_indices = payload.get("fit_indices")
+    if "fit_indices" in payload:
+        n_pairs = sum(j >= 0 for j in target_index)
+        if (
+            not isinstance(fit_indices, list)
+            or not 8 <= len(fit_indices) <= n_pairs
+            or any(type(k) is not int or not 0 <= k < n_pairs for k in fit_indices)
+            or any(a >= b for a, b in zip(fit_indices, fit_indices[1:]))
+        ):
+            raise HTTPException(422, "Expected at least eight ordered pair indices")
     a1, a2 = safe_acc(u1), safe_acc(u2)
     limiter = getattr(request.app.state, "superpose_fixed_limiter", None)
     sig = STATE.content_sig if STATE is not None else None
     if sig is None:
         return await to_thread.run_sync(
-            _compute_superpose_fixed, a1, a2, target_index, target_length, limiter=limiter
+            _compute_superpose_fixed, a1, a2, target_index, target_length, fit_indices, limiter=limiter
         )
     digest = hashlib.sha256(
-        f"{target_length}:".encode("ascii") + ",".join(map(str, target_index)).encode("ascii")
+        json.dumps([target_length, target_index, fit_indices], separators=(",", ":")).encode("ascii")
     ).digest()
     key = ("superpose_fixed", sig, a1, a2, digest)
     bodies = _superpose_fixed_cache.get(key)
@@ -3185,7 +3209,7 @@ async def superpose_fixed(request: Request, u1: str, u2: str):
         bodies = await to_thread.run_sync(
             _superpose_fixed_cache.get_or_build,
             key,
-            lambda: _compute_superpose_fixed(a1, a2, target_index, target_length),
+            lambda: _compute_superpose_fixed(a1, a2, target_index, target_length, fit_indices),
             limiter=limiter,
         )
     return _json_cached_response(request, *bodies, allow_304=False)
@@ -3236,6 +3260,7 @@ def _stats_data(s: State, compact: bool) -> dict:
             phylo_stats = {k: phylo_stats[k] for k in ("n_families", "n_placed_total", "discovery_counts")}
     result = {
         "n_proteins": BASE.N, "version": s.version,
+        "region_fit": True,
         "total_pairs_screened": int(BASE.N) * int(BASE.N),
         "total_local_alignments": int(BASE.N) * 100_000,
         "total_3d_alignments": None if SHARD3D is None else SHARD3D.total_edges,
